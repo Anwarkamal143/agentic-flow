@@ -5,7 +5,8 @@
 import { z } from 'zod';
 import { ApprovalSchema } from './approvals.js';
 import type { Billing } from './billing.js';
-import type { PlanApprovalPolicy, StageId, WorkflowSnapshot } from './index.js';
+import type { PlanApprovalPolicy } from './config-levels.js';
+import type { StageId, WorkflowSnapshot } from './workflow.js';
 import { RepositorySetBySchema, RiskSchema } from './proposals.js';
 
 export const DecisionPointSchema = z.object({

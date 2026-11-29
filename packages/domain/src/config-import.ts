@@ -12,7 +12,7 @@ import { IntakeLabelSchema } from './issue-intake.js';
 import { MergeMethodSchema, MergePolicySchema } from './merge-gate.js';
 import { PackageManagerSchema, ProfileCommandsSchema } from './profile.js';
 import { SetupCommandSchema } from './setup.js';
-import { ProjectConfigSchema, type Repository } from './index.js';
+import { ProjectConfigSchema, type Repository } from './project-contracts.js';
 
 /** The `format` line every document starts with; another value is refused. */
 export const CONFIG_DOCUMENT_FORMAT = 'factory-config@1';

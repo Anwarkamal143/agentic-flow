@@ -4,7 +4,7 @@
  * when exactly one exists. Pure rules, shared by the runtime and the CLI.
  */
 import { z } from 'zod';
-import { ProjectConfigSchema, type ProjectConfig } from './index.js';
+import { ProjectConfigSchema, type ProjectConfig } from './project-contracts.js';
 
 export type ProjectChoice<P> =
   | { ok: true; project: P }

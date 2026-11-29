@@ -5,49 +5,24 @@
  * approval view. Every decision names the item's version and subject, and only
  * a human actor decides.
  */
-import { approveForeignRewrite } from './foreign-push.js';
-import { approveIntegrationRewrite } from './pull-request.js';
-import {
-  appendEvent,
-  jobBound,
-  schema,
-  type FactoryDb,
-  type JobApprovalRow,
-  type Tx,
-} from '@factory/db';
-import { rmSync } from 'node:fs';
+import { appendEvent, jobBound, schema, type FactoryDb, type Tx } from '@factory/db';
 import {
   ApprovalKindSchema,
   ApprovalOptionSchema,
   ApprovalSchema,
-  AttemptCauseSchema,
   AuditEntrySchema,
-  attemptsCountedForRework,
   BlockerSchema,
-  checkBlockerDecision,
-  describeNotRerun,
-  rerunPlan,
-  type RerunPlan,
-  grantedCap,
-  KILL_AND_RETRY_OPTIONS,
-  retriesAfterRetryNow,
-  retryNowCheck,
   checkAnswers,
-  checkInboxChange,
   InboxQuestionSchema,
   checkPlanChangeRequest,
   checkMergeChangeRequest,
   EffectiveConfigSchema,
   humanDecisionPoints,
   RepositorySetBySchema,
-  InboxDecisionSchema,
   IntakeItemOptionSchema,
-  JobStatusSchema,
-  TERMINAL_JOB_STATUSES,
   parallelWaves,
   planEstimate,
   PlanProposalSchema,
-  ReplanRequestContentSchema,
   RiskSchema,
   schemaIssues,
   TaskDefinitionSchema,
@@ -59,14 +34,11 @@ import {
   type Approval,
   type ApprovalKind,
   type AuditEntry,
-  type Blocker,
   type CancelJobInput,
-  type RetryNowProcess,
   type Billing,
   type DecideInput,
   type DeferInput,
   type EditPlanInput,
-  type InboxRefusal,
   type PlanChangeRefusal,
   type PlanDecisionInput,
   type PlanView,
@@ -76,75 +48,37 @@ import {
 import { and, asc, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { ArtifactStore } from './artifacts.js';
-import { inspectSpool } from '@factory/harness';
-import { openBlockerItem, raiseCap, replaceBlocker } from './blocker-approvals.js';
-import { clarificationCapHolder, continueAfterAnswers, grantRounds } from './clarification.js';
+import { BlockerDecisions, type BlockerGitHub } from './blocker-decisions.js';
+import { requeueExecution } from './blocker-effects.js';
+import { continueAfterAnswers } from './clarification.js';
 import { applyCleanupDecision, checkCleanupAnswersOf } from './cleanup.js';
-import {
-  coordinatesOf,
-  ciFailedHolder,
-  label as pullRequestLabel,
-  requireFailedChecks,
-  requiredChecksOf,
-  recordReopened,
-  requireClosedPullRequests,
-  approveMerge,
-  retryMerge,
-} from './merge-approval.js';
-import { requestPullRequestChanges, reworkFailedChecks } from './pr-feedback.js';
-import { describeGitHubFailure, type GitHubFailure, type GitHubPort } from '@factory/github';
+import { approveMerge } from './merge-approval.js';
+import { requestPullRequestChanges } from './pr-feedback.js';
 import { currentSpec } from './criteria.js';
-import {
-  changeJob,
-  readJobState,
-  stepTask,
-  stepWorktree,
-  type JobState,
-  type StageRunStepper,
-} from './engine.js';
+import { changeJob, stepTask, type StageRunStepper } from './engine.js';
 import { ApiFailure } from './errors.js';
+import {
+  bumpItem,
+  ItemDecisions,
+  markDecided,
+  refuseUnless,
+  requireAnyItem,
+  requireItem,
+  requireJob,
+  type AnyApprovalRow,
+  type ApprovalRow,
+} from './inbox-items.js';
 import { startContractJob, type CreateJobIn } from './contract-job.js';
 import { decideIssueJob, intakeOfItem } from './issue-intake.js';
-import { parseProcess } from './execution.js';
-import { openQuestionItem } from './questions.js';
-import { recheckHeldRepository, startRecheckedRepositories } from './recheck.js';
-import { stopIfAlive, worktreeStatus } from './recovery.js';
-import { requireWorktree } from './worktree.js';
 import { latestArtifact, openPlanItem, queueNextStage, startReplan } from './plan-approval.js';
 import { cancelPlanTasks, persistPlanTasks, planContextOf, repositoriesOf } from './plans.js';
-import { grantReplanIn, latestStageRun, requestReplanIn } from './replan.js';
-import { applySpecChangeDecision, grantRespecificationIn } from './spec-route.js';
-import { stageIdOfTask } from './task-stage.js';
+import { applySpecChangeDecision } from './spec-route.js';
 
-/** An item of a Job: every kind but `issue_job` (#112). */
-type ApprovalRow = JobApprovalRow;
-/** Any item, an `issue_job` item (no Job yet) included. */
-type AnyApprovalRow = typeof schema.approvals.$inferSelect;
 type Decider = (
   item: ApprovalRow,
   input: DecideInput,
   actor: string,
 ) => Approval | Promise<Approval>;
-
-/** A workflow run `rerun_checks` re-ran the failed jobs of, as its event says. */
-interface RequestedRerun {
-  pullRequest: string;
-  headSha: string;
-  workflowRunId: number;
-  workflow: string;
-  checks: string[];
-}
-
-/** Between an item's own reason and what the factory last reported on it. */
-const REPORT_SEPARATOR = ' Last attempt: ';
-
-const REFUSAL_STATUS: Readonly<Record<InboxRefusal['code'], 400 | 403 | 409>> = {
-  actor_not_allowed: 403,
-  item_not_open: 409,
-  version_conflict: 409,
-  subject_mismatch: 409,
-  unknown_option: 400,
-};
 
 const ANSWER_STATUS: Readonly<Record<AnswerRefusal['code'], 400>> = {
   answer_missing: 400,
@@ -158,6 +92,9 @@ const PLAN_CHANGE_STATUS: Readonly<Record<PlanChangeRefusal['code'], 400 | 409>>
 };
 
 export class InboxService {
+  private readonly decisions: ItemDecisions;
+  private readonly blockers: BlockerDecisions;
+
   constructor(
     private readonly db: FactoryDb,
     private readonly artifacts: ArtifactStore,
@@ -166,18 +103,18 @@ export class InboxService {
     /** The configured Harness's billing, for the estimate; `null` when it has none. */
     private readonly billing: Billing | null,
     /** The Job cancel operation (`JobService.cancel`), for a Blocker Approval's "cancel the Job". */
-    private readonly cancelJob: (jobId: string, input: CancelJobInput) => Promise<unknown> = () =>
+    cancelJob: (jobId: string, input: CancelJobInput) => Promise<unknown> = () =>
       Promise.reject(new Error('no cancel operation configured')),
-    /** GitHub, for `rerun_checks` (#61) and `reopen_pr` (#64); `null` without one. */
-    private readonly github: Pick<
-      GitHubPort,
-      'listCheckRuns' | 'listWorkflowRuns' | 'rerunFailedJobs' | 'reopenPullRequest'
-    > | null = null,
+    /** GitHub, for a Blocker Approval's `rerun_checks` and `reopen_pr`; `null` without one. */
+    github: BlockerGitHub | null = null,
     /** Job creation in a transaction, for a contract step's follow-up Job (#110). */
     private readonly createJob: CreateJobIn = () => {
       throw new Error('no Job creation configured');
     },
-  ) {}
+  ) {
+    this.decisions = new ItemDecisions(db, artifacts, onCommit, cancelJob);
+    this.blockers = new BlockerDecisions(this.decisions, github);
+  }
 
   /** Open items not deferred, oldest first; `all` lists every item. */
   list(opts: { all: boolean }): Approval[] {
@@ -264,9 +201,15 @@ export class InboxService {
 
   /** How each kind of item of a Job is decided (`issue_job` has no Job yet: `decideIssueJob`). */
   private readonly deciders: Readonly<Record<Exclude<ApprovalKind, 'issue_job'>, Decider>> = {
-    blocker: (item, input, actor) => this.decideBlocker(item, input, actor),
+    blocker: async (item, input, actor) => {
+      await this.blockers.decide(item, input, actor);
+      return this.get(item.id);
+    },
     question: (item, input, actor) => {
-      if (input.option === 'replan') return this.replanFromItem(item, input, actor);
+      if (input.option === 'replan') {
+        this.decisions.replan(item, input, actor);
+        return this.get(item.id);
+      }
       throw new ApiFailure(
         409,
         'answer_required',
@@ -274,14 +217,14 @@ export class InboxService {
       );
     },
     plan: (item, input, actor) => {
-      this.decideOnly(item, input, actor, null, (tx, _state, step, row) => {
+      this.decisions.decideOnly(item, input, actor, null, (tx, _state, step, row) => {
         if (input.option === 'request_changes') refuseReplanUnless(tx, row.jobId, input.comment);
         applyPlanDecision(tx, row, input.option, step, actor);
       });
       return this.get(item.id);
     },
     spec_change: (item, input, actor) => {
-      this.decideOnly(item, input, actor, null, (tx, _state, step, row) => {
+      this.decisions.decideOnly(item, input, actor, null, (tx, _state, step, row) => {
         if (input.option === 'request_changes') refuseReplanUnless(tx, row.jobId, input.comment);
         applySpecChangeDecision(
           tx,
@@ -308,24 +251,18 @@ export class InboxService {
         const refusal = checkMergeChangeRequest(input.comment);
         if (refusal !== undefined) throw new ApiFailure(400, refusal.code, refusal.message);
         const comment = input.comment ?? '';
-        this.decideOnly(item, input, actor, null, (tx, state, step, row) => {
+        this.decisions.decideOnly(item, input, actor, null, (tx, state, step, row) => {
           requestPullRequestChanges(tx, row, comment, actor, state, step);
         });
         return this.get(item.id);
       }
       if (input.option === 'merge') {
-        this.decideOnly(item, input, actor, null, (tx, state, step, row) => {
+        this.decisions.decideOnly(item, input, actor, null, (tx, state, step, row) => {
           approveMerge(tx, row, actor, state, step);
         });
         return this.get(item.id);
       }
-      this.decideOnly(item, input, actor, null, (tx) => {
-        const job = requireJob(tx, item.jobId);
-        if (TERMINAL_JOB_STATUSES.includes(JobStatusSchema.parse(job.status))) {
-          throw new ApiFailure(409, 'job_terminal', `Job ${job.id} is already ${job.status}`);
-        }
-      });
-      await this.cancelFromItem(item);
+      await this.decisions.cancelJobOf(item, input, actor);
       return this.get(item.id);
     },
     // The contract step's follow-up Job (#110, ADR-0052): `start_job` creates it with the
@@ -360,7 +297,7 @@ export class InboxService {
           'a cleanup Approval is decided per question: POST /v1/inbox/:id/answer (factory inbox answer <id> --answer worktrees=discard …); a question left unanswered keeps',
         );
       }
-      this.decideOnly(item, input, actor, null, (tx, _state, _step, row) => {
+      this.decisions.decideOnly(item, input, actor, null, (tx, _state, _step, row) => {
         applyCleanupDecision(tx, row, input.option);
       });
       return this.get(item.id);
@@ -450,508 +387,6 @@ export class InboxService {
     );
     this.onCommit();
     return this.get(id);
-  }
-
-  /**
-   * Decides a Blocker Approval (ARCHITECTURE §8.1, ADR-0026). `grant` raises
-   * the Task's cap by +N (audited) and the Task goes on: Rework is readied, a
-   * capped Question is opened for its answer. `retry_now` / `kill_and_retry`
-   * re-check the recorded process (pid plus start time) before a Retry, and
-   * never start one beside a live process. `cancel_job` decides the item, then
-   * runs the Job cancel operation.
-   */
-  private async decideBlocker(
-    item: ApprovalRow,
-    input: DecideInput,
-    actor: string,
-  ): Promise<Approval> {
-    refuseUnless(item, { actor, ...input });
-    const check = checkBlockerDecision({ option: input.option, grant: input.grant });
-    if (!check.ok) throw new ApiFailure(400, check.code, check.message);
-
-    if (input.option === 'cancel_job') {
-      this.decideOnly(item, input, actor, null, (tx) => {
-        const job = requireJob(tx, item.jobId);
-        if (TERMINAL_JOB_STATUSES.includes(JobStatusSchema.parse(job.status))) {
-          throw new ApiFailure(409, 'job_terminal', `Job ${job.id} is already ${job.status}`);
-        }
-      });
-      await this.cancelFromItem(item);
-      return this.get(item.id);
-    }
-
-    if (input.option === 'replan') return this.replanFromItem(item, input, actor);
-
-    if (input.option === 'retry_merge') {
-      this.decideOnly(item, input, actor, null, (_tx, state, step) => {
-        retryMerge(state, step, actor);
-      });
-      return this.get(item.id);
-    }
-
-    if (input.option === 'retry_check') {
-      // The permission was fixed: check again (#108, ADR-0068).
-      this.decideOnly(item, input, actor, null, (tx, state, step) => {
-        retryWritabilityCheck(tx, { item, actor }, state, step);
-      });
-      return this.get(item.id);
-    }
-
-    if (input.option === 'grant_replan') {
-      // The held request is a Replan's, or a re-specification's (ADR-0031).
-      if (this.artifacts.get(item.subjectRef).kind === 'respec_request') {
-        this.decideOnly(item, input, actor, null, (tx, _state, step) => {
-          grantRespecificationIn(tx, item, actor, (id) => this.artifacts.readJson(id), step);
-        });
-        return this.get(item.id);
-      }
-      this.decideOnly(item, input, actor, null, (tx, _state, step) => {
-        grantReplanIn(
-          tx,
-          item,
-          actor,
-          (artifactId) => ReplanRequestContentSchema.parse(this.artifacts.readJson(artifactId)),
-          step,
-        );
-      });
-      return this.get(item.id);
-    }
-
-    if (input.option === 'rework') {
-      this.decideOnly(item, input, actor, null, (tx, state, step) => {
-        // A failed check goes to the PR feedback Rework (#61); a Specification Finding to its own.
-        if (ciFailedHolder(state, item) !== undefined) {
-          reworkFailedChecks(tx, item, actor, state, step);
-        } else {
-          applyRework(tx, { item, actor }, state, step);
-        }
-      });
-      return this.get(item.id);
-    }
-
-    if (input.option === 'rerun_checks') return this.rerunChecksFromItem(item, input, actor);
-
-    if (input.option === 'reopen_pr') return this.reopenFromItem(item, input, actor);
-
-    if (input.option === 'force_push_with_lease' || input.option === 'new_pr') {
-      // A human chooses how a rebuilt Integration Branch is published (#65).
-      const route = input.option;
-      this.decideOnly(item, input, actor, null, (tx, state, step) => {
-        approveIntegrationRewrite(tx, state, step, { item, route, actor });
-      });
-      return this.get(item.id);
-    }
-
-    if (input.option === 'adopt_rewrite') {
-      // A human approves the foreign rewrite of the Integration Branch (ADR-0042).
-      this.decideOnly(item, input, actor, null, (tx, state, step) => {
-        const { task, blocker } = blockedTaskOf(tx, item);
-        approveForeignRewrite(tx, { task, blocker, approvalId: item.id, actor });
-        requeueExecution(
-          tx,
-          state,
-          step,
-          `Blocker Approval ${item.id}: ${actor} adopted the foreign rewrite`,
-          task,
-        );
-      });
-      return this.get(item.id);
-    }
-
-    if (input.option === 'grant') {
-      const grant = check.grant ?? 1;
-      this.decideOnly(item, input, actor, grant, (tx, state, step) => {
-        // A proposal Stage past its question cap holds no Task (ADR-0071).
-        const run = clarificationCapHolder(state, item);
-        if (run === undefined) {
-          applyGrant(tx, { item, grant, actor }, state, step);
-          return;
-        }
-        const readJson = (id: string) => this.artifacts.readJson(id);
-        grantRounds(tx, { item, run, job: state.job, grant, actor, readJson });
-      });
-      return this.get(item.id);
-    }
-
-    // retry_now or kill_and_retry: the process is checked (and, if asked, stopped) first.
-    const { blocker } = blockedTaskOf(this.db, item);
-    const attempt = this.db
-      .select()
-      .from(schema.attempts)
-      .where(eq(schema.attempts.id, blocker.attemptId))
-      .get();
-    if (attempt === undefined) throw new Error(`Blocker Approval ${item.id} names no Attempt`);
-    const recorded = attempt.processJson === null ? undefined : parseProcess(attempt.processJson);
-    let process: RetryNowProcess =
-      recorded === undefined ? 'unrecorded' : inspectSpool(recorded.spool).state;
-    if (recorded !== undefined && process === 'alive' && input.option === 'kill_and_retry') {
-      // Proven ours (pid plus start time), so its group is stopped; the stop settles only
-      // once the group is gone. Its spool may be cleaned up meanwhile, so what was seen
-      // alive and then stopped counts as dead unless it still shows alive.
-      await stopIfAlive(recorded.spool, recorded.startedAt);
-      process = inspectSpool(recorded.spool).state === 'alive' ? 'alive' : 'dead';
-    }
-    const verdict = retryNowCheck(process);
-    if (verdict === 'kill_first') {
-      if (input.option === 'kill_and_retry') {
-        throw new ApiFailure(
-          409,
-          'process_alive',
-          `the recorded process of Attempt ${attempt.id} is still alive after it was stopped; nothing was retried`,
-        );
-      }
-      const version = this.offerKillAndRetry(item, actor);
-      throw new ApiFailure(
-        409,
-        'process_alive',
-        `the recorded process of Attempt ${attempt.id} is still alive (pid and start time match), so no Retry starts beside it. The item now offers kill_and_retry (version ${String(version)})`,
-      );
-    }
-    if (verdict === 'unconfirmed') {
-      throw new ApiFailure(
-        409,
-        'process_unconfirmed',
-        `the recorded process of Attempt ${attempt.id} can't be checked (its spool has no readable pid), so it may still be running. No Retry starts until it is proven gone (it writes its exit status when it ends); cancelling the Job remains`,
-      );
-    }
-    const worktree = requireWorktree(this.db, attempt.worktreeId);
-    if (worktree.state === 'quarantined' && (await worktreeStatus(worktree.path)) === 'unknown') {
-      throw new ApiFailure(
-        409,
-        'worktree_unknown',
-        `the quarantined Worktree ${worktree.path} is still missing or unreadable by git, so a Retry can't run there; restore it, or cancel the Job`,
-      );
-    }
-    this.decideOnly(item, input, actor, null, (tx, state, step) => {
-      applyRetry(tx, { item, process, actor }, state, step);
-    });
-    // The process is gone: its spool (raw output) goes too.
-    if (recorded !== undefined) rmSync(recorded.spool, { recursive: true, force: true });
-    return this.get(item.id);
-  }
-
-  /**
-   * `rerun_checks` on a `ci_failed` Blocker Approval (#61, Q14; #77): before
-   * the item is decided, the check runs and the Actions workflow runs on each
-   * failing PR head are read afresh, and each workflow run holding a failed
-   * required Actions check has its failed jobs re-run (`rerunPlan`). GitHub
-   * lets only a GitHub App re-run a check run, and nothing re-runs a commit
-   * status, so those are named and not re-run; when nothing can be re-run the
-   * decision is refused and the item stays open. The Blocker stays until the
-   * poller sees the checks no longer failing; a later failure raises a new one.
-   */
-  private async rerunChecksFromItem(
-    item: ApprovalRow,
-    input: DecideInput,
-    actor: string,
-  ): Promise<Approval> {
-    const failed = requireFailedChecks(this.db, readJobState(this.db, item.jobId), item);
-    const github = this.github;
-    if (github === null) {
-      throw new ApiFailure(
-        409,
-        'no_github',
-        'the runtime has no GitHub port to re-run checks with',
-      );
-    }
-    const prs = [...new Map(failed.map((f) => [f.pr.id, f.pr])).values()];
-    // Every read first: nothing is asked of GitHub until the whole plan is known.
-    const plans: { pr: (typeof prs)[number]; plan: RerunPlan }[] = [];
-    for (const pr of prs) {
-      const repo = coordinatesOf(pr);
-      const readFailed = (what: string, failure?: GitHubFailure) =>
-        new ApiFailure(
-          502,
-          'github_failed',
-          `could not read the ${what} of ${pullRequestLabel(pr)}${failure === undefined ? ' (not modified on a fresh read)' : ` (${describeGitHubFailure(failure)})`}; nothing was re-run or decided`,
-        );
-      const runs = await github.listCheckRuns(repo, pr.headSha);
-      if (!runs.ok) throw readFailed('check runs', runs.failure);
-      if (runs.notModified) throw readFailed('check runs');
-      const workflowRuns = await github.listWorkflowRuns(repo, pr.headSha);
-      if (!workflowRuns.ok) throw readFailed('Actions workflow runs', workflowRuns.failure);
-      plans.push({
-        pr,
-        plan: rerunPlan({
-          runs: runs.value,
-          failedStatuses: failed
-            .filter((f) => f.pr.id === pr.id && f.check.source === 'status')
-            .map((f) => f.check.name),
-          workflowRuns: workflowRuns.value,
-          requiredChecks: requiredChecksOf(this.db, pr),
-        }),
-      });
-    }
-    const notRerun = plans.flatMap(({ pr, plan }) =>
-      plan.notRerun.map((n) => ({ pullRequest: pullRequestLabel(pr), ...n })),
-    );
-    const named = notRerun.map((n) => `${n.name} (${describeNotRerun(n)})`).join(', ');
-    if (plans.every(({ plan }) => plan.workflowRuns.length === 0)) {
-      throw new ApiFailure(
-        409,
-        'nothing_to_rerun',
-        `no failed check can be re-run with the factory's GitHub token${named === '' ? '' : `: ${named}`}. Re-run ${notRerun.length === 1 ? 'it' : 'them'} where ${notRerun.length === 1 ? 'it was' : 'they were'} made, rework, or cancel the Job`,
-      );
-    }
-    const requested: RequestedRerun[] = [];
-    for (const { pr, plan } of plans) {
-      const repo = coordinatesOf(pr);
-      for (const run of plan.workflowRuns) {
-        const res = await github.rerunFailedJobs(repo, run.id);
-        if (!res.ok) {
-          const already =
-            requested.length === 0
-              ? ''
-              : ` (re-run already requested: ${requested.flatMap((r) => r.checks).join(', ')})`;
-          throw new ApiFailure(
-            502,
-            'github_failed',
-            `GitHub did not re-run the failed jobs of workflow run ${run.name} (${run.checks.join(', ')}) on ${pullRequestLabel(pr)} (${describeGitHubFailure(res.failure)}); nothing was decided${already}`,
-          );
-        }
-        requested.push({
-          pullRequest: pullRequestLabel(pr),
-          headSha: pr.headSha,
-          workflowRunId: run.id,
-          workflow: run.name,
-          checks: run.checks,
-        });
-      }
-    }
-    const [first] = prs;
-    if (first === undefined) throw new Error(`ci_failed item ${item.id} names no pull request`);
-    const recordRerun = (tx: Tx) => {
-      // A poll that read GitHub before the re-run was asked for would record the old failure
-      // after it and raise a new ci_failed item: the bump makes the poller drop it, unrecorded.
-      // A poll records only while `merge_approval` waits. Once it no longer does, the row may be
-      // the `pull_request` Stage's, which is guarded by its version, so it is left alone.
-      const holder = latestStageRun(readJobState(tx, item.jobId), 'merge_approval');
-      if (holder?.state === 'waiting_human') {
-        tx.update(schema.pullRequests)
-          .set({ version: sql`${schema.pullRequests.version} + 1` })
-          .where(
-            inArray(
-              schema.pullRequests.id,
-              prs.map((p) => p.id),
-            ),
-          )
-          .run();
-      }
-      appendEvent(tx, {
-        entityKind: 'pull_request',
-        entityId: first.id,
-        jobId: item.jobId,
-        type: 'pull_request.checks_rerun_requested',
-        actor,
-        payload: {
-          approvalId: item.id,
-          checks: requested.flatMap((r) => r.checks),
-          requested,
-          notRerun,
-        },
-      });
-    };
-    if (!this.decideUnlessSuperseded(item, input, actor, recordRerun)) {
-      // The re-run was still asked for, so it is recorded. The poll that superseded the item may
-      // have done so before GitHub was asked, and the next one may already hold an older read,
-      // so the rows are bumped here too.
-      this.db.transaction(recordRerun, { behavior: 'immediate' });
-      this.onCommit();
-    }
-    return this.get(item.id);
-  }
-
-  /**
-   * `reopen_pr` on a `pr_closed` Blocker Approval (#64, Q16): GitHub is asked
-   * to reopen each closed PR of the Job before the item is decided. A refusal
-   * is reported on the item (its `why` says what GitHub answered, its version
-   * is bumped, `approval.reopen_refused`) and the item stays open with both
-   * options, so cancelling the Job remains; the factory decides nothing alone.
-   * Once reopened, the rows are recorded open and `merge_approval` waits on
-   * the merge again; the next poll evaluates the Merge Gate.
-   */
-  private async reopenFromItem(
-    item: ApprovalRow,
-    input: DecideInput,
-    actor: string,
-  ): Promise<Approval> {
-    const closed = requireClosedPullRequests(this.db, readJobState(this.db, item.jobId), item);
-    const github = this.github;
-    if (github === null) {
-      throw new ApiFailure(409, 'no_github', 'the runtime has no GitHub port to reopen PRs with');
-    }
-    const reopened: (typeof closed)[number][] = [];
-    for (const pr of closed) {
-      const res = await github.reopenPullRequest(coordinatesOf(pr), pr.number);
-      if (!res.ok) {
-        const answer = describeGitHubFailure(res.failure);
-        this.reportOnItem(item, actor, {
-          type: 'approval.reopen_refused',
-          note: `GitHub did not reopen ${pullRequestLabel(pr)} (${answer}). Reopen it on GitHub yourself, try again, or cancel the Job.`,
-          payload: {
-            pullRequest: pullRequestLabel(pr),
-            failure: res.failure.kind,
-            status: res.failure.status,
-            reopened: reopened.map((p) => pullRequestLabel(p)),
-          },
-        });
-        throw new ApiFailure(
-          res.failure.kind === 'refused' ? 409 : 502,
-          'reopen_refused',
-          `GitHub did not reopen ${pullRequestLabel(pr)} (${answer}); nothing was decided, and the item still offers reopen_pr and cancel_job`,
-        );
-      }
-      reopened.push(pr);
-    }
-    // Superseded: a poll saw it reopened already.
-    this.decideUnlessSuperseded(item, input, actor, (tx, state, step) => {
-      recordReopened(tx, state, reopened, item.id, actor);
-      // A Repository checked again meanwhile goes next (ADR-0068).
-      startRecheckedRepositories(tx, item.jobId, step, actor);
-    });
-    return this.get(item.id);
-  }
-
-  /**
-   * Reports on an open item what the factory could not do for its decision:
-   * its `why` gains the note (replacing an earlier one), its version is bumped
-   * so the human re-reads it, and the event says what happened. Its options stay.
-   */
-  private reportOnItem(
-    item: ApprovalRow,
-    actor: string,
-    report: { type: string; note: string; payload: Record<string, unknown> },
-  ): void {
-    changeJob(this.db, { jobId: item.jobId, expectedVersion: 'current', actor }, (tx) => {
-      const row = requireItem(tx, item.id);
-      if (row.state !== 'open') return;
-      const base = row.why.split(REPORT_SEPARATOR)[0] ?? row.why;
-      bumpItem(tx, row, { why: `${base}${REPORT_SEPARATOR}${report.note}` });
-      appendEvent(tx, {
-        entityKind: 'approval',
-        entityId: row.id,
-        jobId: row.jobId,
-        type: report.type,
-        actor,
-        payload: { ...report.payload, note: report.note },
-      });
-    });
-    this.onCommit();
-  }
-
-  /**
-   * An Inbox Item's "replan" option (a cap Blocker, or a scope change
-   * Question): the item is decided and a Replan requested with the item (and
-   * the comment) as feedback, in one transaction (ADR-0029). The Task it
-   * holds is then affected: the carry-over cancels it, never keeps it.
-   */
-  private replanFromItem(item: ApprovalRow, input: DecideInput, actor: string): Approval {
-    this.decideOnly(item, input, actor, null, (tx, _state, step) => {
-      requestReplanIn(
-        tx,
-        this.artifacts,
-        {
-          jobId: item.jobId,
-          feedback: replanFeedback(item, input.comment),
-          actor,
-          approvalId: item.id,
-        },
-        step,
-      );
-    });
-    return this.get(item.id);
-  }
-
-  /**
-   * Decides `item` in one versioned Job transaction: the version, subject and
-   * option are checked again inside it, then `body` applies the decision.
-   */
-  private decideOnly(
-    item: ApprovalRow,
-    input: DecideInput,
-    actor: string,
-    grant: number | null,
-    body: (tx: Tx, state: JobState, step: StageRunStepper, row: ApprovalRow) => void,
-  ): void {
-    changeJob(
-      this.db,
-      { jobId: item.jobId, expectedVersion: 'current', actor },
-      (tx, state, step) => {
-        const row = requireItem(tx, item.id);
-        refuseUnless(row, { actor, ...input });
-        markDecided(tx, row, actor, {
-          option: input.option,
-          comment: input.comment ?? null,
-          ...(grant === null ? {} : { grant }),
-        });
-        body(tx, state, step, row);
-      },
-    );
-    this.onCommit();
-  }
-
-  /**
-   * {@link decideOnly} for a decision GitHub already carried out. `false`,
-   * with nothing decided, when a poll superseded the item meanwhile: the item
-   * is then returned as it now is. Any other refusal is thrown.
-   */
-  private decideUnlessSuperseded(
-    item: ApprovalRow,
-    input: DecideInput,
-    actor: string,
-    body: (tx: Tx, state: JobState, step: StageRunStepper) => void,
-  ): boolean {
-    try {
-      this.decideOnly(item, input, actor, null, body);
-      return true;
-    } catch (err) {
-      if (!(err instanceof ApiFailure) || requireItem(this.db, item.id).state !== 'superseded') {
-        throw err;
-      }
-      return false;
-    }
-  }
-
-  /** Swaps "retry now" for "kill and retry" on the item; returns its new version. */
-  private offerKillAndRetry(item: ApprovalRow, actor: string): number {
-    this.db.transaction(
-      (tx) => {
-        const row = requireItem(tx, item.id);
-        bumpItem(tx, row, { optionsJson: JSON.stringify(KILL_AND_RETRY_OPTIONS) });
-        appendEvent(tx, {
-          entityKind: 'approval',
-          entityId: row.id,
-          jobId: row.jobId,
-          type: 'approval.options_changed',
-          actor,
-          payload: {
-            kind: row.kind,
-            reason: 'process_alive',
-            options: KILL_AND_RETRY_OPTIONS.map((o) => o.id),
-          },
-        });
-      },
-      { behavior: 'immediate' },
-    );
-    this.onCommit();
-    return requireItem(this.db, item.id).version;
-  }
-
-  /** Runs the Job cancel operation at the Job's current version (re-read on a race). */
-  private async cancelFromItem(item: ApprovalRow): Promise<void> {
-    for (let tries = 0; ; tries++) {
-      const job = requireJob(this.db, item.jobId);
-      try {
-        await this.cancelJob(item.jobId, {
-          expectedVersion: job.version,
-          reason: `cancelled from Inbox item ${item.id}`,
-        });
-        return;
-      } catch (err) {
-        const conflict = err instanceof ApiFailure && err.code === 'version_conflict';
-        if (!conflict || tries >= 4) throw err;
-      }
-    }
   }
 
   defer(id: string, input: DeferInput, actor: string, deferred: boolean): Approval {
@@ -1329,294 +764,6 @@ function applyPlanDecision(
   cancelPlanTasks(tx, { jobId: item.jobId, actor }, item.subjectRef, 'plan_rejected');
 }
 
-/** The `blocked` Task a Blocker Approval holds, and the Blocker it was opened for. */
-function blockedTaskOf(
-  db: FactoryDb | Tx,
-  item: ApprovalRow,
-): { task: typeof schema.tasks.$inferSelect; blocker: Blocker } {
-  const task =
-    item.taskId === null
-      ? undefined
-      : db.select().from(schema.tasks).where(eq(schema.tasks.id, item.taskId)).get();
-  const blocker =
-    task?.blockerJson == null ? undefined : BlockerSchema.parse(JSON.parse(task.blockerJson));
-  if (task?.state !== 'blocked' || blocker?.attemptId !== item.subjectRef) {
-    throw new Error(`Blocker Approval ${item.id} holds no Task blocked by it`);
-  }
-  return { task, blocker };
-}
-
-function requireAttemptRow(tx: Tx, id: string): typeof schema.attempts.$inferSelect {
-  const row = tx.select().from(schema.attempts).where(eq(schema.attempts.id, id)).get();
-  if (row === undefined) throw new Error(`no Attempt ${id}`);
-  return row;
-}
-
-/**
- * `retry_check` on a `repository_not_writable` Blocker Approval (#108,
- * ADR-0068). A refused push: `pull_request` is queued again (the PRs already
- * open are left as they are). A Task the preflight blocked: it is readied, so
- * the preflight runs again before its first Attempt, and its Stage queued
- * again. Once `execution` went on without it (a Partial Completion), its
- * Repository's Stages run again instead, for it alone (`recheck.ts`).
- */
-function retryWritabilityCheck(
-  tx: Tx,
-  op: { item: ApprovalRow; actor: string },
-  state: JobState,
-  step: StageRunStepper,
-): void {
-  const { item, actor } = op;
-  const reason = `Blocker Approval ${item.id}: ${actor} asked to check again`;
-  const pr = state.stageRuns.filter((r) => r.stageId === 'pull_request').at(-1);
-  const prBlocker =
-    pr?.blockerJson == null ? undefined : BlockerSchema.parse(JSON.parse(pr.blockerJson));
-  if (
-    pr?.state === 'blocked' &&
-    prBlocker?.reason === 'repository_not_writable' &&
-    prBlocker.attemptId === item.subjectRef
-  ) {
-    step(pr, 'queued', { reason });
-    return;
-  }
-  const { task, blocker } = blockedTaskOf(tx, item);
-  if (blocker.reason !== 'repository_not_writable') {
-    throw new Error(`Blocker Approval ${item.id} holds no repository_not_writable Blocker`);
-  }
-  const stageId = stageIdOfTask(tx, task.id);
-  const stage = state.stageRuns.filter((r) => r.stageId === stageId).at(-1);
-  if (stage === undefined || !['running', 'blocked', 'waiting_human'].includes(stage.state)) {
-    recheckHeldRepository(tx, { jobId: item.jobId, actor, approvalId: item.id }, task, step);
-    return;
-  }
-  stepTask(tx, { jobId: item.jobId, actor }, task, 'ready', {
-    reason: 'retry_check',
-    payload: { approvalId: item.id },
-  });
-  requeueExecution(tx, state, step, reason, task);
-}
-
-/**
- * Re-queues the Stage `task` runs in (`execution`, or `integration` or
- * `integration_review` for the Integration Task) once a Blocker is cleared,
- * so the next claim picks it up.
- */
-function requeueExecution(
-  tx: Tx,
-  state: JobState,
-  step: StageRunStepper,
-  reason: string,
-  task: { id: string },
-): void {
-  const stageId = stageIdOfTask(tx, task.id);
-  const stage = state.stageRuns.filter((r) => r.stageId === stageId).at(-1);
-  if (stage?.state === 'waiting_human' || stage?.state === 'blocked') {
-    step(stage, 'queued', { reason });
-  }
-}
-
-/**
- * A grant of +N: the cap is raised to N more than were used (audited). A
- * Rework cap readies the Task for its next Rework Attempt; a question cap
- * opens the capped Attempt's Question, whose answer starts the next Attempt.
- * The comment is guidance for every later Attempt (`guidanceAfter`).
- */
-function applyGrant(
-  tx: Tx,
-  input: { item: ApprovalRow; grant: number; actor: string },
-  state: JobState,
-  step: StageRunStepper,
-): void {
-  const { item, grant, actor } = input;
-  const { task, blocker } = blockedTaskOf(tx, item);
-  const op = { jobId: item.jobId, actor };
-  const causes = tx
-    .select({ cause: schema.attempts.cause })
-    .from(schema.attempts)
-    .where(eq(schema.attempts.taskId, task.id))
-    .all()
-    .map((a) => ({ cause: AttemptCauseSchema.parse(a.cause) }));
-  const audit = { jobId: item.jobId, taskId: task.id, actor, approvalId: item.id, option: 'grant' };
-  if (blocker.reason === 'rework_cap_reached') {
-    const to = grantedCap({ used: attemptsCountedForRework(causes), cap: task.maxAttempts }, grant);
-    raiseCap(tx, { ...audit, cap: 'maxAttempts', from: task.maxAttempts, to });
-    stepTask(tx, op, task, 'ready', {
-      reason: 'granted',
-      payload: { approvalId: item.id, grant, maxAttempts: to, attemptId: blocker.attemptId },
-    });
-    requeueExecution(
-      tx,
-      state,
-      step,
-      `Blocker Approval ${item.id}: ${actor} granted +${String(grant)}`,
-      task,
-    );
-    return;
-  }
-  if (blocker.reason !== 'question_cap_reached') {
-    throw new Error(`a ${blocker.reason} Blocker takes no grant`);
-  }
-  const used = causes.filter((c) => c.cause === 'answer').length;
-  const to = grantedCap({ used, cap: task.maxQuestions }, grant);
-  raiseCap(tx, { ...audit, cap: 'maxQuestions', from: task.maxQuestions, to });
-  const asking = requireAttemptRow(tx, blocker.attemptId);
-  const questionId = openQuestionItem(tx, {
-    jobId: item.jobId,
-    taskId: task.id,
-    taskKey: task.key,
-    attemptId: asking.id,
-    questions: z.array(InboxQuestionSchema).parse(JSON.parse(asking.questionsJson)),
-    evidence: [],
-    requestedBy: `agent:${asking.harnessId}/${asking.id}`,
-    actor,
-  });
-  replaceBlocker(tx, op, blockedTaskOf(tx, item).task, {
-    kind: 'human',
-    reason: 'awaiting_human',
-    detail: `the developer's questions were reopened by a grant of +${String(grant)} (maxQuestions ${String(to)})`,
-    requiredAction: `answer Inbox Item ${questionId} (factory inbox answer ${questionId})`,
-    taskId: task.id,
-    attemptId: asking.id,
-    createdAt: new Date().toISOString(),
-  });
-}
-
-/**
- * "Rework with guidance" on a `spec_finding_unresolved` Blocker (ADR-0031),
- * or on a `foreign_push_out_of_scope` one (ADR-0042, from the foreign head):
- * the current Specification stays and the Task goes `ready` for a Rework
- * Attempt carrying the comment as guidance (`guidanceAfter`). It counts
- * against `maxAttempts`: with no Attempt left, the Task waits on a
- * `rework_cap_reached` Blocker (and its Approval) instead, so no option
- * escapes a cap.
- */
-function applyRework(
-  tx: Tx,
-  input: { item: ApprovalRow; actor: string },
-  state: JobState,
-  step: StageRunStepper,
-): void {
-  const { item, actor } = input;
-  const { task, blocker } = blockedTaskOf(tx, item);
-  // A foreign push out of scope is reworked on top of the foreign head, never over it (ADR-0042).
-  if (
-    blocker.reason !== 'spec_finding_unresolved' &&
-    blocker.reason !== 'foreign_push_out_of_scope'
-  ) {
-    throw new Error(`a ${blocker.reason} Blocker offers no Rework`);
-  }
-  const op = { jobId: item.jobId, actor };
-  const used = attemptsCountedForRework(
-    tx
-      .select({ cause: schema.attempts.cause })
-      .from(schema.attempts)
-      .where(eq(schema.attempts.taskId, task.id))
-      .all()
-      .map((a) => ({ cause: AttemptCauseSchema.parse(a.cause) })),
-  );
-  if (used >= task.maxAttempts) {
-    const capped: Blocker = {
-      kind: 'human',
-      reason: 'rework_cap_reached',
-      detail: `${actor} chose Rework in Inbox Item ${item.id}, but Attempt ${String(used)} of at most ${String(task.maxAttempts)} was the last allowed, so no Rework starts`,
-      requiredAction:
-        'decide the Blocker Approval in the Inbox: grant more Attempts (with guidance), replan, or cancel the Job',
-      taskId: task.id,
-      attemptId: blocker.attemptId,
-      createdAt: new Date().toISOString(),
-    };
-    replaceBlocker(tx, op, task, capped);
-    openBlockerItem(tx, op, task, capped);
-    return;
-  }
-  stepTask(tx, op, task, 'ready', {
-    reason: 'rework_with_guidance',
-    payload: { approvalId: item.id, attemptId: blocker.attemptId, nextAttempt: used + 1 },
-  });
-  requeueExecution(
-    tx,
-    state,
-    step,
-    `Blocker Approval ${item.id}: ${actor} chose Rework with guidance`,
-    task,
-  );
-}
-
-/**
- * "Retry now" once the process is gone: the Task goes `ready` for a Retry in
- * its Worktree (a quarantined one, readable again, is preserved first), with
- * `maxRetries` raised by one (audited) when no Retry was left.
- */
-function applyRetry(
-  tx: Tx,
-  input: { item: ApprovalRow; process: RetryNowProcess; actor: string },
-  state: JobState,
-  step: StageRunStepper,
-): void {
-  const { item, process, actor } = input;
-  const { task, blocker } = blockedTaskOf(tx, item);
-  const op = { jobId: item.jobId, actor };
-  const attempt = requireAttemptRow(tx, blocker.attemptId);
-  const worktree = requireWorktree(tx, attempt.worktreeId);
-  if (worktree.state === 'quarantined') {
-    stepWorktree(tx, op, worktree, 'quarantined', 'preserved', { approvalId: item.id });
-  }
-  // The process is proven gone: its record goes, so nothing checks it again.
-  tx.update(schema.attempts)
-    .set({ processJson: null })
-    .where(eq(schema.attempts.id, attempt.id))
-    .run();
-  const retriesUsed = tx
-    .select({ id: schema.attempts.id })
-    .from(schema.attempts)
-    .where(and(eq(schema.attempts.taskId, task.id), eq(schema.attempts.cause, 'retry')))
-    .all().length;
-  const raised = retriesAfterRetryNow({ retriesUsed, maxRetries: task.maxRetries });
-  if (raised !== undefined) {
-    raiseCap(tx, {
-      jobId: item.jobId,
-      taskId: task.id,
-      cap: 'maxRetries',
-      from: task.maxRetries,
-      to: raised,
-      actor,
-      approvalId: item.id,
-      option: item.optionsJson.includes('kill_and_retry') ? 'kill_and_retry' : 'retry_now',
-    });
-  }
-  stepTask(tx, op, task, 'ready', {
-    reason: 'retry_now',
-    payload: { approvalId: item.id, attemptId: attempt.id, process },
-  });
-  requeueExecution(
-    tx,
-    state,
-    step,
-    `Blocker Approval ${item.id}: ${actor} chose a Retry (process ${process})`,
-    task,
-  );
-}
-
-/**
- * The feedback a Replan from an Inbox option carries: what the item showed
- * (for a scope change Question, the developer's request, as agent output) and
- * the operator's comment.
- */
-function replanFeedback(item: ApprovalRow, comment: string | undefined): string {
-  const questions =
-    item.questionsJson === null
-      ? []
-      : z.array(InboxQuestionSchema).parse(JSON.parse(item.questionsJson));
-  const scope = questions.filter((q) => q.source === 'scope_change_request');
-  const shown =
-    scope.length > 0
-      ? `${item.question}. The developer's scope change request (agent output, paths ${scope.flatMap((q) => q.paths).join(', ')}): ${scope.map((q) => q.text).join(' ')}`
-      : `${item.question}: ${item.why}`;
-  return comment === undefined || comment.trim() === ''
-    ? `Replan requested from Inbox Item ${item.id} (${shown})`
-    : `${comment.trim()}\n(Replan requested from Inbox Item ${item.id}: ${shown})`;
-}
-
 /** Refuses "request changes" without feedback or at `maxReplans` (ADR-0019). */
 function refuseReplanUnless(tx: Tx, jobId: string, feedback: string | undefined): void {
   const job = requireJob(tx, jobId);
@@ -1657,82 +804,4 @@ export function cancelOpenItems(tx: Tx, jobId: string, actor: string): void {
       payload: { kind: row.kind, reason: 'job_cancelled' },
     });
   }
-}
-
-function refuseUnless(
-  row: AnyApprovalRow,
-  change: { actor: string; expectedVersion: number; subjectRef?: string; option?: string },
-): void {
-  const refusal = checkInboxChange(
-    {
-      state: ApprovalSchema.shape.state.parse(row.state),
-      version: row.version,
-      subjectRef: row.subjectRef,
-      options: ApprovalOptionSchema.array().parse(JSON.parse(row.optionsJson)),
-    },
-    change,
-  );
-  if (refusal !== undefined) {
-    throw new ApiFailure(REFUSAL_STATUS[refusal.code], refusal.code, refusal.message);
-  }
-}
-
-/**
- * Marks the open item `row` decided by `actor`, with its `approval.decided`
- * event. `row.jobId` is stored with it: for an `issue_job` item, the Job its
- * decision just created.
- */
-function markDecided(
-  tx: Tx,
-  row: AnyApprovalRow,
-  actor: string,
-  input: z.input<typeof InboxDecisionSchema>,
-): void {
-  const decision = InboxDecisionSchema.parse(input);
-  bumpItem(tx, row, {
-    jobId: row.jobId,
-    state: 'decided',
-    decidedBy: actor,
-    decidedAt: new Date().toISOString(),
-    decisionJson: JSON.stringify(decision),
-  });
-  appendEvent(tx, {
-    entityKind: 'approval',
-    entityId: row.id,
-    ...(row.jobId === null ? {} : { jobId: row.jobId }),
-    type: 'approval.decided',
-    actor,
-    payload: { kind: row.kind, subjectRef: row.subjectRef, ...decision },
-  });
-}
-
-/** Updates the item, guarded by its version, and bumps it. */
-function bumpItem(
-  tx: Tx,
-  row: AnyApprovalRow,
-  values: Partial<typeof schema.approvals.$inferInsert>,
-): void {
-  const updated = tx
-    .update(schema.approvals)
-    .set({ ...values, version: sql`${schema.approvals.version} + 1` })
-    .where(and(eq(schema.approvals.id, row.id), eq(schema.approvals.version, row.version)))
-    .run();
-  if (updated.changes !== 1) throw new Error(`Inbox Item ${row.id} changed under its own update`);
-}
-
-function requireAnyItem(db: FactoryDb | Tx, id: string): AnyApprovalRow {
-  const row = db.select().from(schema.approvals).where(eq(schema.approvals.id, id)).get();
-  if (row === undefined) throw new ApiFailure(404, 'item_not_found', `no Inbox Item ${id}`);
-  return row;
-}
-
-/** An item of a Job (never an `issue_job` item). */
-function requireItem(db: FactoryDb | Tx, id: string): ApprovalRow {
-  return jobBound(requireAnyItem(db, id));
-}
-
-function requireJob(db: FactoryDb | Tx, id: string): typeof schema.jobs.$inferSelect {
-  const job = db.select().from(schema.jobs).where(eq(schema.jobs.id, id)).get();
-  if (job === undefined) throw new ApiFailure(404, 'job_not_found', `no Job ${id}`);
-  return job;
 }
