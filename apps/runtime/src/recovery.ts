@@ -28,7 +28,9 @@ import { and, eq, inArray } from 'drizzle-orm';
 import { takeOverClaim } from './claim.js';
 import { changeJob, stepAttempt, stepTask, stepWorktree } from './engine.js';
 import { leaseExpiry, parseProcess, settleExecution, type Resumption } from './execution.js';
-import { openRuns, type HarnessRuns } from './harness-runs.js';
+import { openRuns } from './harness-accounts.js';
+import { releaseAllPlaces } from './harness-admission.js';
+import type { HarnessRuns } from './harness-runs.js';
 import { latestStageRunOfTask } from './task-stage.js';
 import { releaseAttemptTokens, requireWorktree } from './worktree.js';
 
@@ -49,6 +51,7 @@ export interface RecoveryOptions {
 export async function recoverTasks(opts: RecoveryOptions): Promise<Resumption[]> {
   const { db } = opts;
   const resumptions: Resumption[] = [];
+  releaseAllPlaces(db);
   const tasks = db
     .select()
     .from(schema.tasks)
@@ -73,6 +76,15 @@ export async function recoverTasks(opts: RecoveryOptions): Promise<Resumption[]>
         });
       });
       opts.onCommit();
+      continue;
+    }
+
+    if (attempt.waitJson !== null && attempt.processJson === null && !cancelled) {
+      // It waits for its next Harness Run, with nothing running: it is claimed again for it.
+      const { portBase } = requireWorktree(db, attempt.worktreeId);
+      db.transaction((tx) => {
+        releaseAttemptTokens(tx, task.id, portBase);
+      });
       continue;
     }
 

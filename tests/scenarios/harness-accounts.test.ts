@@ -252,8 +252,7 @@ describe('Harness Accounts and usage', { timeout: 120_000 }, () => {
     const developers = (await jobUsage(rt, first.id)).runs.filter((r) => r.role === 'developer');
     expect(developers).toMatchObject([{ state: 'finished', usage: { inputTokens: 7 } }]);
 
-    // This one dies with the runtime before it changes anything: its record says unknown, and
-    // the Retry's is another.
+    // This one dies with the runtime: its record says unknown.
     const second = await createJob(rt, repo.id, 'Add sum() again');
     const dying = await started(rt, second.id, 'developer');
     await rt.kill();

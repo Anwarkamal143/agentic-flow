@@ -17,7 +17,7 @@
  * database file through {@link claimNextTask} and {@link claimNextProposalStage}.
  * In production only the runtime's schedulers call them: one writer.
  */
-import { schema, type FactoryDb, type Tx } from '@factory/db';
+import { appendEvent, schema, type FactoryDb, type Tx } from '@factory/db';
 import {
   CAPACITY_RESOURCE,
   claimCapacity,
@@ -25,7 +25,19 @@ import {
   type CapacityDecision,
   type HeldCapacityToken,
 } from '@factory/domain';
-import { and, asc, eq, inArray, like, sql } from 'drizzle-orm';
+import {
+  and,
+  asc,
+  eq,
+  exists,
+  inArray,
+  isNotNull,
+  like,
+  or,
+  sql,
+  type SQLWrapper,
+} from 'drizzle-orm';
+import { nextAttemptUsesHarness } from './attempt-plan.js';
 import {
   fairly,
   jobPriorityWeight,
@@ -35,6 +47,7 @@ import {
   TASK_READY_TS,
 } from './dispatch.js';
 import { changeJob, stepTask } from './engine.js';
+import { harnessWaitReasons, reservePlace, stagePlace } from './harness-admission.js';
 import { newId } from './ids.js';
 import {
   holdProjectSlot,
@@ -94,6 +107,8 @@ export interface ClaimedProjectSlot {
 export interface Claim {
   jobId: string;
   taskId: string;
+  /** The Attempt to go on with, which waited for its next Harness Run; unset for a new one. */
+  attemptId?: string;
   leaseId: string;
   /** Released with the Task lease. */
   tokens: HeldCapacityToken[];
@@ -104,7 +119,8 @@ export interface Claim {
 /** Why one claim was refused. Thrown inside the transaction, so nothing is written. */
 class ClaimRefused extends Error {
   constructor(
-    readonly why: 'not_ready' | 'leased' | 'token_taken' | 'full' | 'project_full',
+    readonly why:
+      'not_ready' | 'leased' | 'token_taken' | 'full' | 'project_full' | 'harness_waits',
     readonly decision?: Extract<CapacityDecision, { kind: 'full' }>,
   ) {
     super(`claim refused: ${why}`);
@@ -141,9 +157,13 @@ export function claimNextTask(db: FactoryDb, opts: ClaimOptions): Claim | undefi
     .innerJoin(schema.jobs, eq(schema.jobs.id, schema.tasks.jobId))
     .where(
       and(
-        eq(schema.tasks.state, 'ready'),
         inArray(schema.stageRuns.state, ['queued', 'running']),
-        eq(schema.jobs.replanRequested, false),
+        or(
+          and(eq(schema.tasks.state, 'ready'), eq(schema.jobs.replanRequested, false)),
+          // An Attempt in progress that waits for its next Harness Run is in flight: it goes
+          // on, and a requested Replan waits for it like any other (ADR-0093).
+          exists(waitingAttempt(db, schema.tasks.id)),
+        ),
       ),
     )
     .orderBy(asc(TASK_READY_SEQ), asc(sql`"tasks"."rowid"`))
@@ -164,6 +184,20 @@ export function claimNextTask(db: FactoryDb, opts: ClaimOptions): Claim | undefi
   return undefined;
 }
 
+/** The Attempt in progress of a Task that waits for its next Harness Run (ADR-0093). */
+function waitingAttempt(db: FactoryDb | Tx, taskId: string | SQLWrapper) {
+  return db
+    .select({ id: schema.attempts.id })
+    .from(schema.attempts)
+    .where(
+      and(
+        eq(schema.attempts.taskId, taskId),
+        inArray(schema.attempts.state, ['running', 'in_review']),
+        isNotNull(schema.attempts.waitJson),
+      ),
+    );
+}
+
 function claimTask(
   db: FactoryDb,
   candidate: { jobId: string; taskId: string },
@@ -175,7 +209,15 @@ function claimTask(
     { jobId, expectedVersion: 'current', actor: opts.actor },
     (tx, state, step) => {
       const task = tx.select().from(schema.tasks).where(eq(schema.tasks.id, taskId)).get();
-      if (task?.state !== 'ready' || state.job.replanRequested) throw new ClaimRefused('not_ready');
+      if (task === undefined) throw new ClaimRefused('not_ready');
+      const waiting = waitingAttempt(tx, taskId).get();
+      if (waiting === undefined && (task.state !== 'ready' || state.job.replanRequested)) {
+        throw new ClaimRefused('not_ready');
+      }
+      const usesHarness = waiting !== undefined || nextAttemptUsesHarness(tx, task);
+      if (usesHarness && harnessWaitReasons(tx, { jobId, taskId }).length > 0) {
+        throw new ClaimRefused('harness_waits');
+      }
       const config = EffectiveConfigSchema.parse(JSON.parse(state.job.configSnapshotJson));
       const decision = claimCapacity({
         limits: {
@@ -218,17 +260,34 @@ function claimTask(
       for (const token of decision.tokens) {
         if (!lease(token.resourceKind, token.resourceId)) throw new ClaimRefused('token_taken');
       }
-      stepTask(tx, { jobId, actor: opts.actor }, task, 'claimed', {
-        payload: {
-          leaseId,
-          capacity: decision.tokens.map((t) => `${t.resourceKind}/${t.resourceId}`),
-          projectSlot: `${CAPACITY_RESOURCE.project}/${projectSlot.resourceId} (${projectSlot.kind})`,
-        },
-      });
+      if (usesHarness) {
+        reservePlace(tx, { leaseId, holder: opts.holder, expiresAt: leaseExpiry() });
+      }
+      const payload = {
+        leaseId,
+        capacity: decision.tokens.map((t) => `${t.resourceKind}/${t.resourceId}`),
+        projectSlot: `${CAPACITY_RESOURCE.project}/${projectSlot.resourceId} (${projectSlot.kind})`,
+      };
+      if (waiting === undefined) {
+        stepTask(tx, { jobId, actor: opts.actor }, task, 'claimed', { payload });
+      } else {
+        // The Task stays where it is: the same Attempt goes on.
+        appendEvent(tx, {
+          entityKind: 'attempt',
+          entityId: waiting.id,
+          jobId,
+          type: 'attempt.resumed',
+          actor: opts.actor,
+          payload: { taskId, ...payload },
+        });
+      }
       const stageId = stageIdOfTask(tx, task.id);
       const stage = state.stageRuns.filter((r) => r.stageId === stageId).at(-1);
       if (stage?.state === 'queued') step(stage, 'running');
-      return { jobId, taskId, leaseId, tokens: decision.tokens, projectSlot };
+      return {
+        ...{ jobId, taskId, leaseId, tokens: decision.tokens, projectSlot },
+        ...(waiting === undefined ? {} : { attemptId: waiting.id }),
+      };
     },
   );
 }
@@ -297,6 +356,8 @@ export function claimNextProposalStage(
         (tx, state, step) => {
           const run = state.stageRuns.find((r) => r.id === candidate.stageRunId);
           if (run?.state !== 'queued') throw new ClaimRefused('not_ready');
+          const subject = { jobId: candidate.jobId, stageRunId: run.id };
+          if (harnessWaitReasons(tx, subject).length > 0) throw new ClaimRefused('harness_waits');
           const projectSlot = projectSlotOf(
             takeProjectSlot(tx, {
               jobId: candidate.jobId,
@@ -306,6 +367,9 @@ export function claimNextProposalStage(
               expiresAt: leaseExpiry(),
             }),
           );
+          reservePlace(tx, {
+            ...{ leaseId: stagePlace(run.id), holder: opts.holder, expiresAt: leaseExpiry() },
+          });
           step(run, 'running');
           return { jobId: candidate.jobId, stageRunId: run.id, projectSlot };
         },
@@ -340,7 +404,7 @@ function heldTokens(tx: Tx): HeldCapacityToken[] {
 }
 
 /** The `lease_id` of the Task's lease, which its capacity tokens share; `undefined` when unleased. */
-function taskLeaseId(tx: Tx, taskId: string): string | undefined {
+export function taskLeaseId(tx: Tx | FactoryDb, taskId: string): string | undefined {
   return tx
     .select({ leaseId: schema.leases.leaseId })
     .from(schema.leases)
@@ -353,6 +417,7 @@ const CLAIM_TOKEN_KINDS = [
   CAPACITY_RESOURCE.global,
   CAPACITY_RESOURCE.repository,
   CAPACITY_RESOURCE.job,
+  CAPACITY_RESOURCE.account,
 ];
 
 /**

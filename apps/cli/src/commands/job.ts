@@ -22,6 +22,7 @@ import type {
 import {
   API_KEY_BILLING_NOTE,
   costTagOf,
+  describeHarnessWait,
   describeRunUsage,
   describeSecretMatch,
   describeSecretScan,
@@ -601,7 +602,10 @@ function writeAttempts(
 
 /** Every Harness Run's usage (ADR-0092); what isn't known is never counted as zero. */
 function writeUsage(usage: JobUsage): void {
-  const lines = [`Usage: ${describeUsageTotals(usage.totals)}`];
+  const lines = [
+    ...usage.waits.map((w) => oneLine(describeHarnessWait(w))),
+    `Usage: ${describeUsageTotals(usage.totals)}`,
+  ];
   for (const r of usage.runs) {
     lines.push(`  ${`${r.role} #${String(r.n)}`.padEnd(14)} ${describeRunUsage(r)}`);
   }

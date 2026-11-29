@@ -11,6 +11,7 @@ import {
   HarnessExitSchema,
   HarnessRunRecordSchema,
   HarnessRunStateSchema,
+  OPEN_HARNESS_RUN_STATES,
   usageTotals,
   type AccountSettings,
   type AuditEntry,
@@ -22,18 +23,33 @@ import {
 import { and, asc, eq, inArray, isNotNull, sql } from 'drizzle-orm';
 import { parseProcess } from './attempt-process.js';
 import { ApiFailure } from './errors.js';
+import { jobHarnessWaits, placesInUse } from './harness-admission.js';
 import { newId } from './ids.js';
 import { stageIdOfTask } from './task-stage.js';
 
 type AccountRow = typeof schema.harnessAccounts.$inferSelect;
+type HarnessRunRow = typeof schema.harnessRuns.$inferSelect;
 
-/** The account Harness Runs use. */
-export function requireActiveAccount(db: FactoryDb | Tx): AccountRow {
-  const row = db
+/** The account Harness Runs use; `undefined` before a Harness is configured. */
+export function activeAccount(db: FactoryDb | Tx): AccountRow | undefined {
+  return db
     .select()
     .from(schema.harnessAccounts)
     .where(eq(schema.harnessAccounts.active, true))
     .get();
+}
+
+/** The Harness Runs whose process may still be running. */
+export function openRuns(db: FactoryDb | Tx): HarnessRunRow[] {
+  return db
+    .select()
+    .from(schema.harnessRuns)
+    .where(inArray(schema.harnessRuns.state, [...OPEN_HARNESS_RUN_STATES]))
+    .all();
+}
+
+export function requireActiveAccount(db: FactoryDb | Tx): AccountRow {
+  const row = activeAccount(db);
   if (row === undefined) throw new Error('no Harness Account is active');
   return row;
 }
@@ -58,6 +74,7 @@ export class HarnessAccountService {
           id: newId('hac'),
           name: defaultAccountName(settings),
           ...settings,
+          maxConcurrentRuns: null,
           active: true,
           createdAt: new Date().toISOString(),
           version: 1,
@@ -138,7 +155,7 @@ export class HarnessAccountService {
       .orderBy(asc(sql`"harness_runs"."rowid"`))
       .all()
       .map(toRecord);
-    return { runs, totals: usageTotals(runs) };
+    return { runs, totals: usageTotals(runs), waits: jobHarnessWaits(this.db, jobId) };
   }
 
   private show(row: AccountRow): HarnessAccount {
@@ -150,6 +167,7 @@ export class HarnessAccountService {
     return {
       ...row,
       billing: row.billing === null ? null : BillingSchema.parse(row.billing),
+      runsInUse: placesInUse(this.db, row.id),
       usage: usageTotals(
         runs.map((r) => ({ state: HarnessRunStateSchema.parse(r.state), usage: r })),
       ),
@@ -237,6 +255,7 @@ function adoptRunning(tx: Tx, accountId: string): void {
         n: process.run ?? 1,
         state: 'running',
         spool: process.spool,
+        pid: process.pid ?? null,
         startedAt: new Date(process.startedAt).toISOString(),
       })
       .run();

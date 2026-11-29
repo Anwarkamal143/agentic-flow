@@ -34,6 +34,11 @@ export default async function AccountPage() {
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-1 text-sm">
+            <p>
+              {a.maxConcurrentRuns === null
+                ? `${String(a.runsInUse)} Harness Runs in use (no limit)`
+                : `${String(a.runsInUse)} of ${String(a.maxConcurrentRuns)} Harness Runs in use`}
+            </p>
             <p>{describeUsageTotals(a.usage)}</p>
             <p className="font-mono text-xs text-muted-foreground">{a.id}</p>
           </CardContent>

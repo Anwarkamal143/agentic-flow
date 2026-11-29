@@ -340,7 +340,12 @@ export function stepAttempt(
   if (row?.state !== from) throw new Error(`Attempt ${id} is ${String(row?.state)}, not ${from}`);
   const updated = tx
     .update(schema.attempts)
-    .set({ ...values, version: sql`${schema.attempts.version} + 1` })
+    .set({
+      ...values,
+      // An ended Attempt waits for nothing (ADR-0093).
+      ...(['running', 'verifying', 'in_review'].includes(values.state) ? {} : { waitJson: null }),
+      version: sql`${schema.attempts.version} + 1`,
+    })
     .where(and(eq(schema.attempts.id, id), eq(schema.attempts.version, row.version)))
     .run();
   if (updated.changes !== 1)

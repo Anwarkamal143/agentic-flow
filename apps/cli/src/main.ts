@@ -38,7 +38,8 @@ Commands:
   doctor [--json]                 Check tools and credential presence (via the runtime)
   account list [--json]           Show each Harness Account and what it used
   account set <account> <key> <value> [--expect-version <n>]
-                                  Change one Harness Account setting (name)
+                                  Change one Harness Account setting: name, or
+                                  maxConcurrentRuns (1-64, or unlimited)
   config show [--json]            Show the Factory Level (factory-wide configuration):
                                   its version, each key's value and source
   config set <key> <value> [--expect-version <n>]

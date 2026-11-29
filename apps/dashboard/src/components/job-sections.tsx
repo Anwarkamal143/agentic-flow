@@ -16,6 +16,7 @@ import type {
 } from '@factory/domain';
 import {
   describeSecretMatch,
+  describeHarnessWait,
   describeRunUsage,
   describeSecretScan,
   describeUsageTotals,
@@ -378,7 +379,12 @@ export function HarnessRunUsage({ usage }: { usage: JobUsage }) {
         <CardTitle>Usage</CardTitle>
         <CardDescription>{describeUsageTotals(usage.totals)}</CardDescription>
       </CardHeader>
-      <CardContent>
+      <CardContent className="space-y-2">
+        {usage.waits.map((wait) => (
+          <p key={wait.taskId ?? wait.stageId} className="text-sm">
+            {describeHarnessWait(wait)}
+          </p>
+        ))}
         <ul className="space-y-1 text-sm">
           {usage.runs.map((run) => (
             <li key={run.id}>

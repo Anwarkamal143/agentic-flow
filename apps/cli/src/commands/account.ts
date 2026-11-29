@@ -1,8 +1,8 @@
 import {
   ACCOUNT_LOGIN_NOTE,
   describeUsageTotals,
+  SetAccountInputSchema,
   type HarnessAccount,
-  type SetAccountInput,
 } from '@factory/domain';
 import { client } from './job.js';
 import { EXIT_NOT_RUNNING } from './lifecycle.js';
@@ -24,6 +24,7 @@ export async function accountList(opts: { json: boolean }): Promise<number> {
     `${a.name}${a.active ? ' (active)' : ''}`,
     `  id:       ${a.id} (version ${String(a.version)})`,
     `  harness:  ${a.harnessId}${a.billing === null ? '' : `, billing ${a.billing}`}`,
+    `  runs:     ${describePlaces(a)}`,
     `  usage:    ${describeUsageTotals(a.usage)}`,
   ]);
   process.stdout.write([...out, ACCOUNT_LOGIN_NOTE].join('\n') + '\n');
@@ -37,19 +38,29 @@ export async function accountSet(
 ): Promise<number> {
   const api = client();
   if (api === undefined) return EXIT_NOT_RUNNING;
-  if (input.key !== 'name') {
-    process.stderr.write(`factory: unknown account setting '${input.key}' (settings: name)\n`);
+  const limit = input.value === 'unlimited' ? null : Number(input.value);
+  const body = SetAccountInputSchema.safeParse({
+    key: input.key,
+    value: input.key === 'maxConcurrentRuns' ? limit : input.value,
+    ...(input.expectVersion === undefined ? {} : { expectedVersion: input.expectVersion }),
+  });
+  if (!body.success) {
+    process.stderr.write(
+      'factory: account settings: name <text>; maxConcurrentRuns <1-64|unlimited>\n',
+    );
     return 2;
   }
-  const body: SetAccountInput = {
-    key: input.key,
-    value: input.value,
-    ...(input.expectVersion === undefined ? {} : { expectedVersion: input.expectVersion }),
-  };
   const path = `/v1/harness-accounts/${encodeURIComponent(id)}/set`;
-  const account = await api.json<HarnessAccount>('POST', path, { body });
+  const account = await api.json<HarnessAccount>('POST', path, { body: body.data });
   process.stdout.write(
     `Harness Account ${account.id}: ${input.key} = ${input.value} (version ${String(account.version)})\n`,
   );
   return 0;
+}
+
+/** How many of the account's concurrent Harness Runs are in use. */
+function describePlaces(a: HarnessAccount): string {
+  return a.maxConcurrentRuns === null
+    ? `${String(a.runsInUse)} in use, no limit`
+    : `${String(a.runsInUse)} of ${String(a.maxConcurrentRuns)} in use`;
 }

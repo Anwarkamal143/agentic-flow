@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { BillingSchema, CostTagSchema, type Billing } from './billing.js';
 import { UsageTagSchema } from './execution.js';
 import { HarnessExitSchema } from './logs.js';
+import { RuleIssueSchema } from './proposals.js';
 
 /** The Harness settings that say which account is used: never a credential. */
 export interface AccountSettings {
@@ -158,9 +159,52 @@ export function describeUsageTotals(totals: UsageTotals): string {
   ].join('; ');
 }
 
+// ---- waiting for a Harness Run --------------------------------------------------------
+
+/**
+ * Why a Harness Run can't start now (ADR-0093). `account_limit`: the account's
+ * concurrent Harness Runs are all in use. `process_unconfirmed`: an earlier
+ * one's process is not proven stopped. Waiting is capacity, never a failure.
+ */
+export const HarnessWaitReasonSchema = z.object({
+  reason: z.enum(['account_limit', 'process_unconfirmed']),
+  detail: z.string(),
+});
+export type HarnessWaitReason = z.infer<typeof HarnessWaitReasonSchema>;
+
+/** A proposal Stage Run or a Task that waits for a Harness Run, and every reason why. */
+export const HarnessWaitSchema = z.object({
+  stageId: z.string(),
+  taskId: z.string().nullable(),
+  taskKey: z.string().nullable(),
+  reasons: z.array(HarnessWaitReasonSchema),
+});
+export type HarnessWait = z.infer<typeof HarnessWaitSchema>;
+
+/**
+ * The one Harness Run a waiting Attempt or proposal Stage Run starts next.
+ * Nothing it already produced is made again.
+ */
+export const HarnessWaitStateSchema = z.object({
+  role: z.string(),
+  /** Its number; a re-prompt is 2. */
+  run: z.number().int().min(1),
+  /** A re-prompt: what was wrong with the output before it. */
+  rejected: z.array(RuleIssueSchema).optional(),
+});
+export type HarnessWaitState = z.infer<typeof HarnessWaitStateSchema>;
+
+/** One wait in words, the same in the CLI and the dashboard. Pure. */
+export function describeHarnessWait(wait: HarnessWait): string {
+  const what = wait.taskKey === null ? `Stage ${wait.stageId}` : `Task ${wait.taskKey}`;
+  return `${what} waits for a Harness Run: ${wait.reasons.map((r) => r.detail).join('; ')}`;
+}
+
 export const JobUsageSchema = z.object({
   runs: z.array(HarnessRunRecordSchema),
   totals: UsageTotalsSchema,
+  /** What waits for a Harness Run now. */
+  waits: z.array(HarnessWaitSchema),
 });
 export type JobUsage = z.infer<typeof JobUsageSchema>;
 
@@ -173,6 +217,10 @@ export const HarnessAccountSchema = z.object({
   billing: BillingSchema.nullable(),
   /** The one account Harness Runs use. */
   active: z.boolean(),
+  /** Harness Runs at once; `null`: unlimited. */
+  maxConcurrentRuns: z.number().int().nullable(),
+  /** Harness Runs in use now: running, not proven stopped, or about to start. */
+  runsInUse: z.number().int(),
   version: z.number().int(),
   createdAt: z.string(),
   usage: UsageTotalsSchema,
@@ -185,6 +233,14 @@ export const SetAccountInputSchema = z.discriminatedUnion('key', [
     .object({
       key: z.literal('name'),
       value: z.string().trim().min(1).max(100),
+      expectedVersion: z.number().int().min(1).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      key: z.literal('maxConcurrentRuns'),
+      /** `null`: unlimited. */
+      value: z.number().int().min(1).max(64).nullable(),
       expectedVersion: z.number().int().min(1).optional(),
     })
     .strict(),

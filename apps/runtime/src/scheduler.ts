@@ -19,6 +19,8 @@ import {
   SpecificationProposalSchema,
   TriageProposalSchema,
   type ArtifactKind,
+  type HarnessWaitReason,
+  type HarnessWaitState,
   type PlanContext,
   type RuleIssue,
   type StageFailure,
@@ -38,6 +40,7 @@ import { z } from 'zod';
 import { claimNextProposalStage, resumeProposalSlot } from './claim.js';
 import type { ArtifactStore } from './artifacts.js';
 import { changeJob, readJobState, stepTask, type JobState } from './engine.js';
+import { parseWait, releasePlace, stagePlace } from './harness-admission.js';
 import type { HarnessRuns } from './harness-runs.js';
 import { newId } from './ids.js';
 import { PassLoop } from './pass-loop.js';
@@ -111,7 +114,9 @@ type StageRunRow = typeof schema.stageRuns.$inferSelect;
 type Outcome =
   | { kind: 'valid'; value: unknown }
   | { kind: 'invalid'; issues: RuleIssue[] }
-  | { kind: 'harness_failed'; message: string };
+  | { kind: 'harness_failed'; message: string }
+  /** The Harness Run can't start yet. */
+  | { kind: 'waiting'; reasons: HarnessWaitReason[] };
 
 /**
  * What a proposal Harness Run is asked besides its Stage: why the previous
@@ -202,6 +207,7 @@ export class StageScheduler {
       try {
         await done;
       } finally {
+        releasePlace(this.opts.db, stagePlace(stageRunId));
         this.inflight = undefined;
       }
       return true;
@@ -298,8 +304,10 @@ export class StageScheduler {
     const profiles =
       stage.stageId === 'planning' ? this.promptProfiles(job, repositories) : undefined;
 
-    let rejected: RuleIssue[] | undefined;
-    for (let n = 1; n <= MAX_RUNS; n++) {
+    // It may have waited to start its re-prompt (ADR-0093).
+    const wait = run.waitJson === null ? undefined : parseWait(run.waitJson);
+    let rejected = wait?.rejected;
+    for (let n = wait?.run ?? 1; n <= MAX_RUNS; n++) {
       const prompt = renderPrompt(stage, {
         job,
         repositories,
@@ -322,6 +330,10 @@ export class StageScheduler {
       });
       if (this.closed) return; // shutdown: left running, resumed at the next start
       if (this.stageRun(stageRunId).state !== 'running') return; // the Job was cancelled
+      if (outcome.kind === 'waiting') {
+        this.waitForHarness(run, { role: stage.role, run: n, rejected }, outcome.reasons);
+        return;
+      }
       if (outcome.kind === 'valid') {
         this.succeed(run, stage, outcome.value, respec);
         return;
@@ -364,6 +376,7 @@ export class StageScheduler {
     const started = await this.opts.harnessRuns.start(harness, {
       owner: { stageRunId: run.id },
       n: input.n,
+      place: stagePlace(run.id),
       start: {
         role: stage.role,
         prompt: input.prompt,
@@ -390,7 +403,14 @@ export class StageScheduler {
               },
             }),
       },
+      starting: (tx) => {
+        tx.update(schema.stageRuns)
+          .set({ waitJson: null })
+          .where(eq(schema.stageRuns.id, run.id))
+          .run();
+      },
     });
+    if (started.kind === 'waiting') return started;
     if (started.kind === 'not_started') {
       return {
         kind: 'harness_failed',
@@ -420,6 +440,29 @@ export class StageScheduler {
       }),
     });
     return outcome;
+  }
+
+  /** The Stage's next Harness Run can't start yet: it is queued again, at that Harness Run (ADR-0093). */
+  private waitForHarness(
+    run: StageRunRow,
+    wait: HarnessWaitState,
+    reasons: readonly HarnessWaitReason[],
+  ): void {
+    changeJob(
+      this.opts.db,
+      { jobId: run.jobId, expectedVersion: 'current', actor: ACTOR },
+      (tx, state, step) => {
+        tx.update(schema.stageRuns)
+          .set({ waitJson: JSON.stringify(wait) })
+          .where(eq(schema.stageRuns.id, run.id))
+          .run();
+        step(requireStageRun(state, run.id, 'running'), 'queued', {
+          reason: 'waits_for_harness',
+          detail: { role: wait.role, run: wait.run, reasons },
+        });
+      },
+    );
+    this.opts.onCommit();
   }
 
   private promptProfiles(

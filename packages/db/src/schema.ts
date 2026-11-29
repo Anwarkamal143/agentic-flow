@@ -195,6 +195,8 @@ export const stageRuns = sqliteTable(
     blockerJson: text('blocker_json'),
     /** Why the Stage Run failed (`StageFailure`), when it did. */
     failureJson: text('failure_json'),
+    /** A `queued` proposal Stage Run: the Harness Run it starts next (`HarnessWaitState`, ADR-0093). */
+    waitJson: text('wait_json'),
     startedAt: text('started_at'),
     finishedAt: text('finished_at'),
     version: integer('version').notNull(),
@@ -410,6 +412,12 @@ export const attempts = sqliteTable(
      * Recovery reads it (ADR-0012).
      */
     processJson: text('process_json'),
+    /**
+     * The Harness Run an Attempt in progress starts next (`HarnessWaitState`,
+     * ADR-0093), while it waits to start it with no Lease, capacity token or
+     * process. Cleared when that Harness Run starts.
+     */
+    waitJson: text('wait_json'),
     /** How the last developer Harness Run ended (`HarnessExit`), set on `verifying`, for a resumed verification. */
     developerExitJson: text('developer_exit_json'),
     version: integer('version').notNull(),
@@ -940,6 +948,8 @@ export const harnessAccounts = sqliteTable(
     /** `subscription | api_key`; null when the Harness isn't billed. */
     billing: text('billing'),
     active: integer('active', { mode: 'boolean' }).notNull(),
+    /** Harness Runs at once; null: unlimited. */
+    maxConcurrentRuns: integer('max_concurrent_runs'),
     createdAt: text('created_at').notNull(),
     version: integer('version').notNull(),
   },
@@ -977,6 +987,8 @@ export const harnessRuns = sqliteTable(
     state: text('state').notNull(),
     /** Its process files, which show whether its process stopped. */
     spool: text('spool').notNull(),
+    /** Its process group, once it started; null when it isn't a process. */
+    pid: integer('pid'),
     startedAt: text('started_at').notNull(),
     finishedAt: text('finished_at'),
     exitJson: text('exit_json'),

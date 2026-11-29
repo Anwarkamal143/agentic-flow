@@ -235,8 +235,8 @@ export function processStartTime(pid: number): string | undefined {
   }
 }
 
-/** Whether any process is left in the group `pgid`. */
-function groupAlive(pgid: number): boolean {
+/** Whether any process is left in the group `pgid` (it could be another group that reused the id). */
+export function groupAlive(pgid: number): boolean {
   try {
     process.kill(-pgid, 0);
     return true;

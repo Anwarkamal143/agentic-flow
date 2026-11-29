@@ -286,6 +286,8 @@ export type Reviewed =
       harnessId: string;
     }
   | { kind: 'failed'; exitReason: 'review_failed' | 'invalid_output'; detail: string }
+  /** The Worktree changed while the review waited (ADR-0093): no reviewer ran. */
+  | { kind: 'stale' }
   /**
    * A base merge-in left the reviewed diff unchanged (ADR-0041): `original`, the
    * approving Review of the head before, is re-anchored to the new SHAs; no reviewer ran.
@@ -375,6 +377,8 @@ export async function runReview(
     harnessId: string;
     wallClockMs: number;
     firstRun: number;
+    /** What was wrong with the output before `firstRun`, when that is a re-prompt that waited. */
+    rejected: RuleIssue[] | undefined;
     /** `integration`: the Integration Review (ADR-0035). */
     scope: ReviewPacket['scope'];
   },
@@ -408,7 +412,7 @@ export async function runReview(
       ? { otherRepositories: await otherRepositoryChanges(db, reviewed) }
       : {}),
   });
-  let rejected: RuleIssue[] | undefined;
+  let rejected = input.rejected;
   for (let n = input.firstRun; n <= REVIEW_RUNS; n++) {
     let evaluation: ReviewEvaluation | undefined;
     const evaluate = (r: HarnessRawResult) => {

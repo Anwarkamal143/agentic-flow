@@ -8,6 +8,7 @@ export type { FakeScript, FakeResponse, FakeReviewResponse, FakeTaskResponse } f
 export {
   ENV_ALLOWLIST,
   attachGuarded,
+  groupAlive,
   guardrailEnv,
   inspectSpool,
   processStartTime,

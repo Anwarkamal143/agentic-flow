@@ -19,8 +19,10 @@ import {
   UNKNOWN_USAGE,
   type HarnessRunState,
   type HarnessRunUsage,
+  type HarnessWaitReason,
 } from '@factory/domain';
 import {
+  groupAlive,
   inspectSpool,
   type AgentHarness,
   type HarnessRawResult,
@@ -31,7 +33,8 @@ import {
 import { and, eq, inArray } from 'drizzle-orm';
 import { parseProcess } from './attempt-process.js';
 import type { Clock } from './clock.js';
-import { requireActiveAccount } from './harness-accounts.js';
+import { openRuns, requireActiveAccount } from './harness-accounts.js';
+import { harnessWaitReasons, releasePlace } from './harness-admission.js';
 import { newId } from './ids.js';
 
 const ACTOR = 'system:scheduler';
@@ -47,7 +50,10 @@ export interface HarnessRunDeps {
 export type HarnessRunOwner = { taskId: string; attemptId: string } | { stageRunId: string };
 
 export type StartedHarnessRun =
-  { kind: 'started'; id: string; run: HarnessRun } | { kind: 'not_started'; message: string };
+  | { kind: 'started'; id: string; run: HarnessRun }
+  /** It can't start yet: nothing was started or recorded. */
+  | { kind: 'waiting'; reasons: HarnessWaitReason[] }
+  | { kind: 'not_started'; message: string };
 
 type HarnessRunRow = typeof schema.harnessRuns.$inferSelect;
 
@@ -68,6 +74,8 @@ export class HarnessRuns {
       /** Its number in its Attempt or Stage Run. */
       n: number;
       start: HarnessStartInput;
+      /** The lease id its claim reserved a place in the account under, if it did. */
+      place: string | undefined;
       /** What the event says besides the Harness and its Session. */
       payload: Record<string, unknown>;
       /** With the row, before the process starts, so a later runtime can find it. */
@@ -80,9 +88,14 @@ export class HarnessRuns {
     const { start } = input;
     const { jobId, stageId } = start.subject;
     const id = newId('hr');
+    this.settleStopped(input.owner);
     this.watched.add(id);
-    db.transaction(
+    const reasons = db.transaction(
       (tx) => {
+        const waiting = harnessWaitReasons(tx, { jobId, ...input.owner }, input.place);
+        // Its place becomes its row, or goes back: waiting holds nothing.
+        if (input.place !== undefined) releasePlace(tx, input.place);
+        if (waiting.length > 0) return waiting;
         tx.insert(schema.harnessRuns)
           .values({
             id,
@@ -98,9 +111,14 @@ export class HarnessRuns {
           })
           .run();
         input.starting?.(tx, id);
+        return waiting;
       },
       { behavior: 'immediate' },
     );
+    if (reasons.length > 0) {
+      this.watched.delete(id);
+      return { kind: 'waiting', reasons };
+    }
     rmSync(start.spool, { recursive: true, force: true });
     let run: HarnessRun;
     try {
@@ -112,6 +130,10 @@ export class HarnessRuns {
       return { kind: 'not_started', message: err instanceof Error ? err.message : String(err) };
     }
     db.transaction((tx) => {
+      tx.update(schema.harnessRuns)
+        .set({ pid: run.pid ?? null })
+        .where(eq(schema.harnessRuns.id, id))
+        .run();
       const recorded = input.started?.(tx, id, run);
       appendEvent(tx, {
         entityKind: 'harness_run',
@@ -206,10 +228,28 @@ export class HarnessRuns {
    * after recovery, before any spool is removed, and on each heartbeat.
    */
   check(): void {
+    this.settle(
+      openRuns(this.deps.db).filter(
+        (row) => !this.watched.has(row.id) && !awaited(this.deps.db, row),
+      ),
+    );
+  }
+
+  /** The owner's earlier Harness Runs: what one left by a crash proves is read before the next starts. */
+  private settleStopped(owner: HarnessRunOwner): void {
+    this.settle(
+      openRuns(this.deps.db).filter(
+        (row) =>
+          !this.watched.has(row.id) &&
+          ('taskId' in owner ? row.taskId === owner.taskId : row.stageRunId === owner.stageRunId),
+      ),
+    );
+  }
+
+  private settle(rows: readonly HarnessRunRow[]): void {
     let changed = false;
-    for (const row of openRuns(this.deps.db)) {
-      if (this.watched.has(row.id) || awaited(this.deps.db, row)) continue;
-      const state: HarnessRunState = processStopped(row.spool) ? 'lost' : 'uncertain';
+    for (const row of rows) {
+      const state: HarnessRunState = processStopped(row) ? 'lost' : 'uncertain';
       if (state === row.state) continue;
       this.deps.db.transaction((tx) => {
         if (state === 'lost') {
@@ -271,15 +311,6 @@ export class HarnessRuns {
   }
 }
 
-/** The Harness Runs whose process may still be running. */
-export function openRuns(db: FactoryDb | Tx): HarnessRunRow[] {
-  return db
-    .select()
-    .from(schema.harnessRuns)
-    .where(inArray(schema.harnessRuns.state, [...OPEN_HARNESS_RUN_STATES]))
-    .all();
-}
-
 /** Whether its Attempt, still in progress, waits on it: it is (or will be) re-attached. */
 function awaited(db: FactoryDb, row: HarnessRunRow): boolean {
   if (row.attemptId === null) return false;
@@ -297,13 +328,16 @@ function awaited(db: FactoryDb, row: HarnessRunRow): boolean {
 
 /**
  * Whether the Harness Run's process is proven stopped. With no spool it never
- * started, or it ran inside a runtime that is gone. One with no readable pid
- * proves nothing, unless the computer has restarted since.
+ * started, or it ran inside a runtime that is gone. A spool with no readable
+ * pid proves nothing by itself: the process may have been killed before it
+ * wrote one. Then its process group must be gone, or the computer must have
+ * restarted since. A group that exists proves nothing: its id may be reused.
  */
-function processStopped(spool: string): boolean {
+function processStopped({ spool, pid }: Pick<HarnessRunRow, 'spool' | 'pid'>): boolean {
   if (!existsSync(spool)) return true;
   const { state } = inspectSpool(spool);
   if (state === 'dead' || state === 'finished') return true;
+  if (pid !== null && !groupAlive(pid)) return true;
   return statSync(spool).mtimeMs < Date.now() - uptime() * 1000;
 }
 
