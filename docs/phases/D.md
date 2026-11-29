@@ -132,6 +132,7 @@ pnpm exec vitest run --maxWorkers=4 <the 8 exit test files>
   - **Standards: it sampled the diff and wasn't exhaustive.** Code it didn't sample had no separate Standards review.
   - **Spec:** the behaviour against spec #93.
 - **The fixes** for H1–H3, S1–S6 and T1–T5 were checked against their report, and the commit-rewriting code was read. **The full fix diff had no second independent review.**
+- **Source of this account.** The account of the code review above (the sampled Standards pass, the Spec pass, how the review fixes were checked, and that the full fix diff had no second independent review) comes from the session that ran Phase D and has no saved record this gate could check.
 - **At this gate** the exit test assertions and the crash window were checked. The gate was not another code review.
 
 ## Human decisions already made
