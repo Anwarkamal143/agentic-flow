@@ -70,7 +70,7 @@ pnpm format        # Prettier --write
 pnpm --filter @factory/db db:generate   # write a migration after editing packages/db/src/schema.ts
 pnpm factory <cmd> # run the built CLI: init | start | status | stop | doctor | config show | config set <key> <value> [--expect-version <n>]
                    #   | config set redaction.secretVariables '["NAME"]'   (variables to redact: names only, never values)
-                   #   | account list | account set <account> name <text> | account set <account> maxConcurrentRuns <1-64|unlimited>
+                   #   | account list | account set <account> name <text> | account set <account> maxConcurrentRuns <1-64|unlimited> | account resume <account>
                    #   | config export | config import <file> [--apply --expect-version <n>]   (YAML of every level by name; diff first, then one audited apply)
                    #   | project create <name> | project list | project show <project> | project config set <project> <key> <value>
                    #   | repo add [--project <existing>] [--github owner/name] [--required-check <name>]... [--merge-policy never_auto|human_approval] [--merge-method merge|squash|rebase] [--setup <cmd>] [--intake-label <label>] [--yes] | repo profile detect <repo> [--yes] | repo profile set <repo> <key> <value>
