@@ -60,7 +60,7 @@ import { Merger } from './merger.js';
 import { GitHubPauseGate } from './github-pause.js';
 import { GitHubPoller } from './poller.js';
 import { createFromIssue, IssueIntakePoller } from './issue-intake.js';
-import { secretScansOf } from './secret-scan.js';
+import { secretScansOf, type SecretScanDeps } from './secret-scan.js';
 import { learnSecretVariables } from './secret-variables.js';
 import { applyLeaseKnobs, parseLeaseKnobs } from './sweeper.js';
 
@@ -318,6 +318,14 @@ const tasks = new TaskScheduler({
   log,
 });
 if (tasks.leaseHolder !== holder) throw new Error('lease holders disagree');
+// The secret-scan Gate outside Attempts and pushes: open PRs, merges and decisions (ADR-0090).
+const scan: SecretScanDeps = {
+  db: database.db,
+  knownSecrets: redaction.known,
+  onCommit: () => {
+    notify();
+  },
+};
 // Polls each open PR whose Job waits in merge_approval (ADR-0037).
 const poller = new GitHubPoller({
   db: database.db,
@@ -325,6 +333,7 @@ const poller = new GitHubPoller({
   pause: githubPause,
   artifacts,
   redact,
+  scan,
   pollIntervalMs: github.pollIntervalMs,
   checksGraceMs: github.checksGraceMs,
   onCommit: () => {
@@ -347,6 +356,7 @@ const intake = new IssueIntakePoller({
 const merger = new Merger({
   db: database.db,
   github: githubPort,
+  scan,
   retryMs: github.pollIntervalMs,
   onCommit: () => {
     notify();
@@ -445,7 +455,7 @@ const app = createApp({
     githubPort,
     // A contract step's follow-up Job (#110): created with the decision, by its decider.
     (tx, input, opts) => jobs.createIn(tx, input, opts),
-    { db: database.db, knownSecrets: redaction.known, onCommit: notify },
+    scan,
   ),
   artifacts,
   logs: (jobId) => jobLogs(database.db, artifacts, jobId),

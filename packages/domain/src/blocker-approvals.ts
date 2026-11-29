@@ -160,6 +160,14 @@ const RESCAN: ApprovalOption = {
   agentProposed: false,
 };
 
+const CHECK_AGAIN: ApprovalOption = {
+  id: 'check_again',
+  label: 'Check again',
+  description:
+    "Once the secret is rotated and you have cleaned up the branch on GitHub: scan every commit the Job's branches have there now. Changing only the newest file contents is not enough. If none holds a secret, the Job goes on from that branch. A rewritten branch needs its own Approval and is scanned again. The factory never rewrites it. Cleaning up does not undo the exposure.",
+  agentProposed: false,
+};
+
 const REBUILD: ApprovalOption = {
   id: 'rebuild',
   label: 'Rebuild from a clean base',
@@ -199,7 +207,8 @@ const OPTIONS: Partial<Record<BlockerReason, readonly ApprovalOption[]>> = {
   // these, with what it would undo, when that is possible (ADR-0089).
   secret_found: [CANCEL_JOB],
   secret_found_approved: [CANCEL_JOB],
-  secret_exposed: [CANCEL_JOB],
+  // Never a rebuild: a published branch is the human's to clean up.
+  secret_exposed: [CHECK_AGAIN, CANCEL_JOB],
   secret_scan_failed: [RESCAN, CANCEL_JOB],
 };
 

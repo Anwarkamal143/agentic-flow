@@ -701,6 +701,24 @@ export async function remoteBranches(
 }
 
 /**
+ * Fetches `branch` of the remote `url` into `repo`'s object store, where it
+ * must bring `sha`. Writes no ref, not even `FETCH_HEAD`, so it needs no lock.
+ * Runs with the runtime's environment, so git's own credentials work, and no hooks.
+ */
+export async function fetchRemoteBranch(
+  repo: string,
+  url: string,
+  branch: string,
+  sha: string,
+): Promise<void> {
+  const ref = `refs/heads/${branch}`;
+  await fetchGit(repo, ['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', url, ref]);
+  if ((await resolveCommit(repo, sha)) === undefined) {
+    throw new Error(`${branch} moved while it was fetched`);
+  }
+}
+
+/**
  * Fetches `branch` of the remote `url` into `repo`'s object store (no ref is
  * written but `FETCH_HEAD`) and returns the commit it points at; `undefined`
  * when the remote has no such branch. Runs with the runtime's environment, so

@@ -117,7 +117,7 @@ Every blocked or waiting stage run stores `resume_stage_id` (usually itself) and
 | `verifying` | Factory-run verification commands and path gate in progress |
 | `in_review` | Independent review in progress |
 | `changes_requested` | A gate failed and routes back to this task, creating a new attempt |
-| `approved` | **All task gates passed on `head_sha` X.** Not yet integrated. Feedback on the open PR sends the Integration Task back to `changes_requested` (ADR-0039). |
+| `approved` | **All task gates passed on `head_sha` X.** Not yet integrated. [Phase E] An approved rebuild sends it back to `pending` or `ready`, and its passed Attempts become `invalidated` (ADR-0089). Feedback on the open PR sends the Integration Task back to `changes_requested` (ADR-0039). |
 | `integrated` | Merged into the job integration branch. **Terminal success.** |
 | `blocked` | A Blocker holds the Task (e.g. `awaiting_human` for a Question, a cap reached, `base_merge_conflict`, `recovery_uncertain`). No process is alive; the Worktree is kept. |
 | `failed` | A non-routable end, such as `invalid_output` after its one re-prompt or `factory_error`. Hitting a cap is never `failed`; it is a human Blocker (§4.6). |
@@ -171,7 +171,8 @@ projects(id, name, config_json, created_at)
 repositories(id, project_id, name, source /*path or URL given at registration*/,
              remote_url?, clone_path /*factory clone*/, default_branch, profile_json /*Repository Profile v2, ADR-0060*/,
              github_owner?, github_name? /*Phase C, ADR-0033*/,
-             merge_policy /*never_auto|human_approval*/, merge_method /*merge|squash|rebase; Phase C, ADR-0038*/)
+             merge_policy /*never_auto|human_approval*/, merge_method /*merge|squash|rebase; Phase C, ADR-0038*/,
+             fetched_base_sha? /*Phase E, ADR-0088*/)
 jobs(id, project_id, title, description, type, priority, status, workflow_snapshot_json,
      config_snapshot_json, created_by, created_at, version,
      replan_requested_json? /*Phase B, §4.7*/, replans_used)
@@ -183,7 +184,7 @@ artifacts(id, job_id, task_id?, attempt_id?, kind, content_hash, path, schema_ve
 acceptance_criteria(id, job_id, code /*AC-01*/, text, mandatory)
 tasks(id, job_id, repository_id, key, title, packet_json, state, priority /*low|normal|high*/,
       max_attempts, max_retries, max_questions, cancel_reason?, plan_artifact_id,
-      base_merge_requested /*Phase C, ADR-0041*/, version)
+      base_merge_requested /*Phase C, ADR-0041*/, rebuild_approval_id? /*Phase E, ADR-0089*/, version)
 task_dependencies(task_id, depends_on_task_id)
 attempts(id, task_id, n, state, harness_id, session_ref, worktree_id,
          base_sha, head_sha, started_at, finished_at, exit_reason, usage_json)
@@ -200,7 +201,8 @@ reviews(id, attempt_id, reviewer_harness_id, head_sha, outcome, artifact_id,
 review_findings(id, review_id, severity, fault_origin, location, problem, why,
                 recommendation, blocking)
 approvals(id, job_id, task_id?, kind, subject_ref, question, options_json, recommended,
-          state, deferred, decided_by, decided_at, decision_json, expires_policy, version)
+          state, deferred, decided_by, decided_at, decision_json, expires_policy,
+          rebuild_json? /*Phase E, ADR-0089*/, version)
          -- kind: question | plan | spec_change | blocker | cleanup | merge [Phase C] | contract_job | issue_job [Phase D]   (an "Inbox Item"; job_id null only for issue_job, ADR-0072)
          --   a PR closed without merging: the `pr_closed` Blocker Approval [Phase C, ADR-0043]
          --   cleanup: questions worktrees | pull_request | remote_branch, each default keep [ADR-0043]
@@ -238,6 +240,15 @@ pr_feedback(id, job_id, pull_request_id, source, external_id, author, review_sta
          -- one per (pull request, source, external id); source: review | issue_comment |
          --   review_comment | inbox | ci (a failed check sent to Rework, ADR-0040); kind: trigger | context; body redacted, untrusted
          --   GitHub text; attempt_id: the Rework Attempt that carried it (ADR-0039)
+```
+
+Added in Phase E: secret_scans.
+
+```
+secret_scans(id, job_id, task_id, attempt_id?, purpose, head_sha, base_sha, remote_base_sha?,
+             rules_version, status, matches_json, match_count, error?, created_at)
+         -- purpose: approval | push | published; status: passed | found | failed (only passed passes)
+         -- matches_json: rule and place only, never a value (ADR-0088)
 ```
 
 Added in v1: organizations, users, memberships, budgets, usage_records, skills, recipes (as DB rows), notifications. Write a table's migration only in the phase that uses it.
@@ -305,7 +316,7 @@ TaskResult = {
 **The factory trusts none of it.** After the agent exits:
 1. Check that the worktree is clean apart from the result file. If not, commit the leftovers as a `wip` commit on the task branch and flag them for review (never discard them).
 2. Read the actual `head_sha` from git. Commits that are listed but missing are a protocol violation.
-3. **Path gate:** `git diff --name-only base_sha..head_sha` must be inside `writable` and outside `forbidden`. A violation fails the gate, with the offending paths attached A Task's `forbidden` includes its Repository's Sensitive Paths, frozen in the Job's per-Repository section; forbidden beats writable (ADR-0051, ADR-0061). [Phase E] A Scope Grant that names a Sensitive Path explicitly is a recorded exception (ADR-0081). The secret-scan Gate also scans every commit the Job adds (ADR-0080).
+3. **Path gate:** `git diff --name-only base_sha..head_sha` must be inside `writable` and outside `forbidden`. A violation fails the gate, with the offending paths attached A Task's `forbidden` includes its Repository's Sensitive Paths, frozen in the Job's per-Repository section; forbidden beats writable (ADR-0051, ADR-0061). [Phase E] A Scope Grant that names a Sensitive Path explicitly is a recorded exception (ADR-0081). The secret-scan Gate runs first, on every commit the Job adds, and again before every push and merge the factory makes (ADR-0080, ADR-0088, ADR-0090).
 4. Run every `verification` command in the worktree. [Phase D] Each entry names a Repository Profile command (with validated arguments when the command accepts them), resolved from the Job's frozen Effective Configuration, never a planner-written shell command: plan validation refuses an entry that names no profile command (`plan.verification_command`, ADR-0051, ADR-0064). Only a Plan accepted before that refusal can still hold free shell; it runs as written, since a stored Plan is never re-validated. Store the exit code and the redacted output as evidence tied to `head_sha`.
 5. Missing or invalid result → the attempt is `failed` with `invalid_output`. The commits are preserved.
 
@@ -342,7 +353,9 @@ Every human-kind Blocker opens an Inbox Approval (kind `blocker`) with fixed opt
 | `repository_not_writable` [Phase D] | check again (a Task the preflight blocked is readied and checked again before its first Attempt; a refused push re-queues `pull_request`), cancel the Job. Kind `infrastructure`, so the Job is `blocked`. Raised by the preflight before a Task's first Attempt (the Factory Clone not writable, or the token without push permission on GitHub) and by a push GitHub refuses for lack of permission, with the exact reason. Checking again after a Partial Completion runs the Stages from `execution` again (`attempt + 1`) for the held Repository only, in Delivery Order; what was delivered is not touched, and the next closure writes a new Delivery Report (ADR-0068) |
 | `container_resources` [Phase E] | retry now, grant this Job specific resources (audited, within the Factory ceiling and available memory), cancel the Job (ADR-0078) |
 | `hook_unconfirmed` [Phase E] | retry now, cancel the Job (ADR-0086) |
-| secret found [Phase E] | rebuild from a clean base (after seeing every affected Task and Integration Branch), cancel the Job; once pushed: check again, cancel the Job, with no rebuild (ADR-0080) |
+| `secret_found`, `secret_found_approved` [Phase E] | rebuild from a clean base (the decision names the version and every affected Task's head; offered only while nothing affected is published), cancel the Job (ADR-0089) |
+| `secret_exposed` [Phase E] | check again (scans every commit the Job's branches have on the remote now), cancel the Job. Never a rebuild: the human rotates the secret and cleans up the branch (ADR-0090) |
+| `secret_scan_failed` [Phase E] | scan again (`rescan`: no developer Harness Run), cancel the Job (ADR-0088) |
 
 [Phase E] Each Blocker has one owner: the Task for its Attempts and their reviews (the Integration Task for its Integration Review, ADR-0035), the Stage Run for a proposal Stage, or the follow-up for a retrospective. The follow-up's Blocker offers retry or dismiss, never cancelling the Job, and never affects `job.status`. A retry runs only the interrupted step, once the old process or container is confirmed stopped; otherwise it is `recovery_uncertain`. Waiting for Docker, an image, a budget or a Usage Window adds no "retry now" Approval.
 

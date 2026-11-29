@@ -13,6 +13,8 @@ import {
   integrationBranch,
   namesRebuild,
   REBUILD_OPTIONS,
+  secretBlocker,
+  type Blocker,
   RebuildPreviewSchema,
   TaskKindSchema,
   TaskStateSchema,
@@ -22,7 +24,8 @@ import {
 } from '@factory/domain';
 import { isAncestor, releaseBranch, remoteBranches, resolveCommit, updateRef } from '@factory/git';
 
-import { and, asc, desc, eq, inArray, ne, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
+import { openBlockerItem, replaceBlocker } from './blocker-approvals.js';
 import {
   changeJob,
   readJobState,
@@ -35,10 +38,12 @@ import {
 import { ApiFailure } from './errors.js';
 import { newId } from './ids.js';
 import { bumpItem, requireItem, type ApprovalRow, type ItemDecisions } from './inbox-items.js';
+import { replaceStageBlocker } from './merge-approval.js';
 import { latestArtifact } from './plan-approval.js';
 import { githubRemoteUrl } from './pull-request.js';
 import { addStageRun, latestStageRun } from './replan.js';
-import { findSecrets, type SecretScanDeps } from './secret-scan.js';
+import { fetchJobBranches } from './secret-exposure.js';
+import { findSecrets, secretScansOf, secretStageOf, type SecretScanDeps } from './secret-scan.js';
 
 type TaskRow = typeof schema.tasks.$inferSelect;
 type RepositoryRow = typeof schema.repositories.$inferSelect;
@@ -293,7 +298,9 @@ export async function decideRebuild(
   }
   const published = await publishedOn(deps.db, item.jobId, shown);
   if (published !== undefined) {
-    updateOffer(decisions, item, actor, null);
+    if (!(await becomeExposed(decisions, deps, item, actor))) {
+      updateOffer(decisions, item, actor, null);
+    }
     throw new ApiFailure(
       409,
       'already_published',
@@ -352,6 +359,60 @@ async function publishedOn(
     if (branch !== undefined) return `${branch} of ${name}`;
   }
   return undefined;
+}
+
+/**
+ * The work was published since the item opened. If its secret is among what
+ * the remote has now, the Blocker becomes `secret_exposed`, with its own
+ * Approval. `false` when it isn't, or the remote can't be read.
+ */
+async function becomeExposed(
+  decisions: ItemDecisions,
+  deps: SecretScanDeps,
+  item: ApprovalRow,
+  actor: string,
+): Promise<boolean> {
+  const { db } = deps;
+  const scan = secretScansOf(db, item.jobId)
+    .filter((s) => s.taskId === item.taskId && s.status === 'found')
+    .at(-1);
+  const task =
+    item.taskId === null
+      ? undefined
+      : db.select().from(schema.tasks).where(eq(schema.tasks.id, item.taskId)).get();
+  if (scan === undefined || task === undefined) return false;
+  const repo = requireRepository(db, task.repositoryId);
+  let heads: string[];
+  try {
+    heads = [...(await fetchJobBranches(repo, item.jobId)).values()];
+  } catch {
+    return false;
+  }
+  if ((await secretStageOf(db, scan, repo.id, heads)) !== 'pushed') return false;
+  const { jobId } = item;
+  const op = { jobId, actor };
+  changeJob(db, { jobId, expectedVersion: 'current', actor }, (tx, state) => {
+    if (requireItem(tx, item.id).state !== 'open') return;
+    const blocker: Blocker = {
+      ...secretBlocker(scan, 'pushed'),
+      taskId: task.id,
+      attemptId: item.subjectRef,
+      createdAt: new Date().toISOString(),
+    };
+    supersedeOtherItems(tx, op, task.id, null, 'its commits are on GitHub now');
+    const run = state.stageRuns.find((r) => r.id === item.stageRunId);
+    if (run?.stageId === 'pull_request') {
+      replaceStageBlocker(tx, run, blocker, actor);
+      openBlockerItem(tx, op, task, blocker, { stageRunId: run.id });
+      return;
+    }
+    const current = tx.select().from(schema.tasks).where(eq(schema.tasks.id, task.id)).get();
+    if (current?.state !== 'blocked') throw new Error(`Task ${task.id} is not blocked`);
+    replaceBlocker(tx, op, current, blocker);
+    openBlockerItem(tx, op, current, blocker);
+  });
+  decisions.onCommit();
+  return true;
 }
 
 /** Updates what the open item offers; its version changes, so a decision must read it again. */
@@ -515,15 +576,17 @@ function supersedeOtherItems(
   tx: Tx,
   op: { jobId: string; actor: string },
   taskId: string,
-  itemId: string,
+  /** The item being decided, which is kept; `null` supersedes them all. */
+  itemId: string | null,
   reason: string,
 ): void {
   const { approvals } = schema;
   const rows = tx
     .select()
     .from(approvals)
-    .where(and(eq(approvals.taskId, taskId), eq(approvals.state, 'open'), ne(approvals.id, itemId)))
-    .all();
+    .where(and(eq(approvals.taskId, taskId), eq(approvals.state, 'open')))
+    .all()
+    .filter((row) => row.id !== itemId);
   for (const row of rows) {
     bumpItem(tx, row, { state: 'superseded' });
     appendEvent(tx, {

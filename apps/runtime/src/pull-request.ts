@@ -61,6 +61,7 @@ import { ApiFailure } from './errors.js';
 import { integrationSources } from './integration.js';
 import { latestArtifact } from './plan-approval.js';
 import { openMergeApproval, publishedBranchNumber, skipMergeStages } from './merge-approval.js';
+import { fetchJobBranches } from './secret-exposure.js';
 import { offerRebuild, previewRebuild } from './secret-rebuild.js';
 import { scanForSecrets, secretStageOf, type SecretScanDeps } from './secret-scan.js';
 import { openBlockerItem } from './blocker-approvals.js';
@@ -777,7 +778,11 @@ async function blockOnSecrets(
   const { job, task, attempt, stageRunId, repo } = target;
   const jobId = job.id;
   const found = scan.status === 'found';
-  const stage = found ? await secretStageOf(deps.db, scan, repo.id) : 'approved';
+  // The remote itself too: a push whose pull request was never recorded is published all the same.
+  const published = found ? await fetchJobBranches(repo, jobId).catch(() => new Map()) : new Map();
+  const stage = found
+    ? await secretStageOf(deps.db, scan, repo.id, [...published.values()])
+    : 'approved';
   const preview =
     found && stage !== 'pushed' ? await previewRebuild(deps.scan, jobId, task.id) : null;
   changeJob(deps.db, { jobId, expectedVersion: 'current', actor: ACTOR }, (tx, state, step) => {
