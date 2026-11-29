@@ -57,3 +57,22 @@ export async function requireSandboxLogin(): Promise<void> {
         `precondition: the gh login lacks the '${scope}' scope. Run \`gh auth refresh -s ${scope}\`.`,
       );
 }
+
+/**
+ * A test issue in the sandbox (`closing-keywords.test.ts`, allowed by the human
+ * on 2026-11-29), and the one way to close it: only the issue this call made
+ * can be closed, never one given by number.
+ */
+export async function openSandboxIssue(
+  title: string,
+  body: string,
+): Promise<{ number: number; close: () => Promise<void> }> {
+  const api = sandboxApi({ fullName: SANDBOX, apiBaseUrl: GITHUB_API, token: ghToken });
+  const { number } = await api<{ number: number }>('POST', '/issues', { title, body });
+  return {
+    number,
+    close: async () => {
+      await api('PATCH', `/issues/${String(number)}`, { state: 'closed' });
+    },
+  };
+}
