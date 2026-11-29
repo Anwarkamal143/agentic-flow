@@ -562,7 +562,7 @@ The API is served at `http://127.0.0.1:7420/v1`, and every request needs `Author
 > Tier 0 is **not a sandbox**. The agent runs as your OS user, and the `gh` login on disk stays readable to it.
 
 Also:
-- **Secrets** are never read, printed, logged or passed to agents. Detection reports presence only. Output is **redacted** before anything is persisted or streamed.
+- **Secrets** are never read, printed, logged or passed to agents. Detection reports presence only. Output is **redacted** before anything is persisted or streamed; mark more variables with `factory config set redaction.secretVariables '["NAME"]'` (names only). Every commit a job adds is scanned for secrets before approval, before every push and before every merge the factory makes. A match blocks the work, and there is no way to ignore it, so generate fake keys in tests when they run instead of committing them. Encoded secrets can be missed.
 - **Untrusted input.** Repository content, issues, PR comments and tool output can inform the work. They can never grant permissions or change policy.
 - The runtime listens on **loopback only** and needs the bearer token on every request.
 - Dangerous operations (force-push, writes to protected branches, destructive SQL, `curl | sh`, publishing, credential changes, deploys) need an approval or are denied.
@@ -643,7 +643,7 @@ PROGRESS.md     the durable implementation status
 | **B** Human in the loop + parallel DAG | plan approval, the Inbox, questions, a concurrent DAG, leases, rework routing, caps, live activity, cancel cleanup | ✅ Accepted 2026-11-14 | 8 / 8 |
 | **C** GitHub delivery | the integration branch, the integration review, PRs, CI polling, staleness, the Merge Gate, the PR feedback loop | ✅ Accepted 2026-11-17 | 8 / 8 (C7 `[real]` on the sandbox repo) |
 | **D** Multi-project, multi-repo, onboarding | the config hierarchy, fair scheduling, profile detection, multi-repo jobs, the clarification engine, GitHub Issues intake, config export/import, the onboarding wizard | ✅ Accepted 2026-11-29 | 5 / 5 (Fake harness and fake GitHub only) |
-| **E** Policy hardening, budgets, evals | Tier 1 containers, the dangerous-operation policy, budgets, the redaction corpus, `pnpm eval`, backup/restore | Not started | — |
+| **E** Policy hardening, budgets, evals | Tier 1 containers, the dangerous-operation policy, budgets, the redaction corpus, `pnpm eval`, backup/restore | Slice 1 of 9 (redaction and secret scanning) built, waiting for review | — |
 | **F** Later | deploys, more harnesses, Linear/Jira/Slack, webhooks, GitLab, Postgres, … | Each item needs an explicit go-ahead | — |
 
 ```mermaid

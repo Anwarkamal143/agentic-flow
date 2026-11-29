@@ -25,6 +25,7 @@ import { asc, eq, sql } from 'drizzle-orm';
 import { assertNarrowing, bumpConfigVersion } from './config-tree.js';
 import { ApiFailure } from './errors.js';
 import { newId } from './ids.js';
+import { assertNamesOnly } from './secret-variables.js';
 
 const ROW_ID = 'factory';
 const TARGET = 'factory';
@@ -169,6 +170,7 @@ function setKeysIn(
     if (!change.ok) throw new ApiFailure(400, change.code, change.message);
     config = change.config;
   }
+  assertNamesOnly(config);
   assertNarrowing(tx, { factory: config });
   const level: FactoryLevel = {
     config,

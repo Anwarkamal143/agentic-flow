@@ -5,7 +5,14 @@
  * runtime server-side (ADR-0022). Options are rendered from the item, so any
  * kind's options show the same way; an agent-proposed option says so.
  */
-import { GRANT_DEFAULT, GRANT_MAX, type Approval, type PlanView } from '@factory/domain';
+import {
+  GRANT_DEFAULT,
+  GRANT_MAX,
+  REBUILD_REASONS,
+  rebuildHeads,
+  type Approval,
+  type PlanView,
+} from '@factory/domain';
 import Link from 'next/link';
 import { CleanupChoices } from '@/components/cleanup-choices';
 import { Field, State } from '@/components/job-sections';
@@ -100,6 +107,7 @@ export function InboxItemCard({ item, context }: { item: Approval; context: Item
           </ul>
           <p className="mt-1">Recommended: {item.recommended ?? 'none'}</p>
         </div>
+        {item.rebuild !== null && <RebuildDetails rebuild={item.rebuild} />}
         <div className="text-sm">
           <p className="text-xs text-muted-foreground">Risks</p>
           {item.kind === 'plan' && context.plan !== null ? (
@@ -226,6 +234,31 @@ function Questions({ item }: { item: Approval }) {
           );
         })}
       </ol>
+    </div>
+  );
+}
+
+/** Everything a rebuild would undo (ADR-0089). The decision names these heads. */
+function RebuildDetails({ rebuild }: { rebuild: NonNullable<Approval['rebuild']> }) {
+  return (
+    <div className="text-sm" data-testid="rebuild">
+      <p className="text-xs text-muted-foreground">
+        A rebuild would set this work aside. It is kept, never deleted.
+      </p>
+      <ul className="space-y-1">
+        {rebuild.tasks.map((t) => (
+          <li key={t.taskId}>
+            Task {t.key}: {REBUILD_REASONS[t.why]}{' '}
+            <span className="font-mono text-xs break-all">{t.headSha ?? 'no head yet'}</span>
+          </li>
+        ))}
+        {rebuild.branches.map((b) => (
+          <li key={b.repositoryId}>
+            Unpublished {b.branch}, built again{' '}
+            <span className="font-mono text-xs break-all">{b.headSha ?? 'no head yet'}</span>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }
@@ -376,6 +409,9 @@ function ItemActions({ item, returnTo }: { item: Approval; returnTo: string }) {
         <input type="hidden" name="expectedVersion" value={version} />
         <input type="hidden" name="subjectRef" value={item.subjectRef} />
         <input type="hidden" name="return" value={returnTo} />
+        {item.rebuild !== null && (
+          <input type="hidden" name="heads" value={JSON.stringify(rebuildHeads(item.rebuild))} />
+        )}
         <label htmlFor={commentId} className="block text-xs text-muted-foreground">
           {commentLabel}
         </label>

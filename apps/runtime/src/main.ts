@@ -60,6 +60,8 @@ import { Merger } from './merger.js';
 import { GitHubPauseGate } from './github-pause.js';
 import { GitHubPoller } from './poller.js';
 import { createFromIssue, IssueIntakePoller } from './issue-intake.js';
+import { secretScansOf, type SecretScanDeps } from './secret-scan.js';
+import { learnSecretVariables } from './secret-variables.js';
 import { applyLeaseKnobs, parseLeaseKnobs } from './sweeper.js';
 
 const ACTOR = 'system:runtime';
@@ -159,6 +161,22 @@ function claudeCodeBilling(billing: Billing): ClaudeCodeBilling {
   return { kind: 'api_key', apiKey };
 }
 
+const database = openDatabase(home.dbPath, { redact });
+// The Factory Level (ADR-0056): created on the first start, `config.json`'s concurrency.global copied in once.
+const factoryLevel = new FactoryLevelService(database.db, () => {
+  configChanged();
+});
+factoryLevel.ensure(config);
+/** The variables a human marked secret, learned before a Harness is probed and on each change (ADR-0087). */
+const learnMarked = () => {
+  learnSecretVariables(factoryLevel.show().config, process.env, redaction.learn);
+};
+learnMarked();
+const configChanged = () => {
+  learnMarked();
+  notify();
+};
+
 /** The Harness comes from runtime configuration only; there is no other switch. */
 function configuredHarness(): AgentHarness | undefined {
   const harness = config?.harness;
@@ -202,12 +220,6 @@ if (harness !== undefined && detection !== undefined) {
   }
 }
 
-const database = openDatabase(home.dbPath, { redact });
-// The Factory Level (ADR-0056): created on the first start, `config.json`'s concurrency.global copied in once.
-const factoryLevel = new FactoryLevelService(database.db, () => {
-  notify();
-});
-factoryLevel.ensure(config);
 const startedAt = new Date();
 let state: RuntimeStatus['state'] = 'running';
 let port = 0;
@@ -299,12 +311,22 @@ const tasks = new TaskScheduler({
   ...(crashAt === undefined ? {} : { crashAt }),
   github: githubPort,
   redact,
+  knownSecrets: redaction.known,
   onCommit: () => {
     notify();
   },
   log,
 });
 if (tasks.leaseHolder !== holder) throw new Error('lease holders disagree');
+// The secret-scan Gate outside Attempts and pushes: open PRs, merges and decisions (ADR-0090).
+const scan: SecretScanDeps = {
+  db: database.db,
+  knownSecrets: redaction.known,
+  onCommit: () => {
+    notify();
+  },
+  log,
+};
 // Polls each open PR whose Job waits in merge_approval (ADR-0037).
 const poller = new GitHubPoller({
   db: database.db,
@@ -312,6 +334,8 @@ const poller = new GitHubPoller({
   pause: githubPause,
   artifacts,
   redact,
+  scan,
+  crashAt,
   pollIntervalMs: github.pollIntervalMs,
   checksGraceMs: github.checksGraceMs,
   onCommit: () => {
@@ -334,6 +358,7 @@ const intake = new IssueIntakePoller({
 const merger = new Merger({
   db: database.db,
   github: githubPort,
+  scan,
   retryMs: github.pollIntervalMs,
   onCommit: () => {
     notify();
@@ -406,7 +431,7 @@ const app = createApp({
   doctor,
   factoryLevel,
   onboarding,
-  configImport: new ConfigImportService(database.db, notify),
+  configImport: new ConfigImportService(database.db, configChanged),
   projects: new ProjectService(database.db, notify),
   repositories,
   jobs,
@@ -432,10 +457,13 @@ const app = createApp({
     githubPort,
     // A contract step's follow-up Job (#110): created with the decision, by its decider.
     (tx, input, opts) => jobs.createIn(tx, input, opts),
+    scan,
   ),
   artifacts,
   logs: (jobId) => jobLogs(database.db, artifacts, jobId),
-  activity: new ActivityService(database.db, redact),
+  secretScans: (jobId) => secretScansOf(database.db, jobId),
+  activity: new ActivityService(database.db, redaction.redactUnfinished),
+  redact,
   outbox,
   requestShutdown: () => {
     shutdown('api');

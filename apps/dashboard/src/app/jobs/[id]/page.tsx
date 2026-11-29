@@ -4,6 +4,7 @@ import {
   AcceptanceCriteria,
   JobOverview,
   PullRequests,
+  SecretScans,
   StageRuns,
   Tasks,
 } from '@/components/job-sections';
@@ -37,7 +38,7 @@ export default async function JobPage({ params }: { params: Promise<{ id: string
       return <RuntimeUnavailableNotice message={err.message} />;
     throw err;
   }
-  const { job, criteria, tasks, attempts, reviews, pullRequests, events } = detail;
+  const { job, criteria, tasks, attempts, reviews, pullRequests, secretScans, events } = detail;
 
   return (
     <div className="space-y-6">
@@ -45,6 +46,7 @@ export default async function JobPage({ params }: { params: Promise<{ id: string
       <JobOverview job={job} />
       <StageRuns job={job} />
       <PullRequests pullRequests={pullRequests} />
+      <SecretScans scans={secretScans} />
       <AcceptanceCriteria criteria={criteria} />
       <EffectiveConfigCard
         config={job.effectiveConfig}

@@ -18,6 +18,7 @@ import { and, eq, gt, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { readJobState, stepTask, type JobState, type StageRunStepper } from './engine.js';
 import {
+  heldOnSecret,
   supersedeHeldBlockerItems,
   supersedeMergeItems,
   type Observation,
@@ -201,7 +202,8 @@ function nothingInDelivery(state: JobState, closing: boolean): boolean {
   if (waiting?.state === 'waiting_human') {
     const blocker =
       waiting.blockerJson === null ? null : BlockerSchema.parse(JSON.parse(waiting.blockerJson));
-    return blocker?.reason !== 'pr_closed';
+    // A secret on the remote is decided first too: its Blocker names what to clean up.
+    return blocker?.reason !== 'pr_closed' && !heldOnSecret(state);
   }
   const closure = latestStageRun(state, 'closure')?.state;
   return closure === 'blocked' || (closing && closure === 'running');

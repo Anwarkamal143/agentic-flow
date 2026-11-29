@@ -267,6 +267,27 @@
       "when": 1795863943979,
       "tag": "0037_remarkable_stepford_cuckoos",
       "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "6",
+      "when": 1795975456668,
+      "tag": "0038_ambiguous_expediter",
+      "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "6",
+      "when": 1795976794597,
+      "tag": "0039_salty_exodus",
+      "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "6",
+      "when": 1795978977018,
+      "tag": "0040_wealthy_kingpin",
+      "breakpoints": true
     }
   ]
 }

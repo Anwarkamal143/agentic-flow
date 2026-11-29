@@ -42,6 +42,7 @@ export async function configShow(opts: { json: boolean }): Promise<number> {
     'concurrency.perRepository': RECIPE_DEFAULTS.concurrency.perRepository,
     'concurrency.perJob': RECIPE_DEFAULTS.concurrency.perJob,
     'concurrency.perProjectJobs': 'unlimited',
+    [SECRET_VARIABLES]: 'none besides *_TOKEN, *_SECRET, *_PASSWORD, *_API_KEY and the like',
     'scheduling.agingStep': FAIRNESS_DEFAULTS.agingStep,
     'scheduling.agingIntervalSeconds': FAIRNESS_DEFAULTS.agingIntervalSeconds,
   };
@@ -64,6 +65,8 @@ export const READ_AT_CLAIM = new Set([
   'scheduling.agingIntervalSeconds',
 ]);
 
+const SECRET_VARIABLES = 'redaction.secretVariables';
+
 /**
  * `factory config set <key> <value> [--expect-version <n>]`. The value is read as
  * JSON when it parses (`5`), else as text; the runtime validates it.
@@ -84,9 +87,12 @@ export async function configSet(
   const value = new Map(configEntries(level.config)).get(key);
   process.stdout.write(
     `Factory Level: ${key} = ${shown(value)} (version ${String(level.version)})\n` +
-      (READ_AT_CLAIM.has(key)
-        ? `The schedulers use the new ${key} from their next claim, for every Job.\n`
-        : 'Jobs created from now on use it; existing Jobs keep the value they froze.\n'),
+      (key === SECRET_VARIABLES
+        ? "The runtime redacts these variables' values from now on, when they are set in its environment and have at least 8 characters.\n" +
+          'Encoded or transformed values can be missed. What is already stored is redacted when shown, not on disk.\n'
+        : READ_AT_CLAIM.has(key)
+          ? `The schedulers use the new ${key} from their next claim, for every Job.\n`
+          : 'Jobs created from now on use it; existing Jobs keep the value they froze.\n'),
   );
   return 0;
 }
@@ -119,7 +125,8 @@ export async function configImport(
 ): Promise<number> {
   let document: unknown;
   try {
-    document = YAML.parse(readFileSync(file, 'utf8'));
+    // No code frame in an error: it would print the file's own lines.
+    document = YAML.parse(readFileSync(file, 'utf8'), { prettyErrors: false });
   } catch (err) {
     process.stderr.write(
       `factory: cannot read ${file} as YAML: ${err instanceof Error ? err.message : String(err)}\n`,

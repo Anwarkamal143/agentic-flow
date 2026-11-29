@@ -152,6 +152,33 @@ const RETRY_CHECK: ApprovalOption = {
   agentProposed: false,
 };
 
+const RESCAN: ApprovalOption = {
+  id: 'rescan',
+  label: 'Scan again',
+  description:
+    "Once its cause is fixed, repeat the secret scan. Before approval, the factory's own checks run again on the same work, with no developer Harness Run; before a push, delivery is tried again and scans first. Nothing passes until a scan finishes and finds nothing.",
+  agentProposed: false,
+};
+
+const CHECK_AGAIN: ApprovalOption = {
+  id: 'check_again',
+  label: 'Check again',
+  description:
+    "Once the secret is rotated and you have cleaned up the branch on GitHub: scan every commit the Job's branches have there now. Changing only the newest file contents is not enough. If none holds a secret, the Job goes on from that branch. A rewritten branch needs its own Approval and is scanned again. The factory never rewrites it. Cleaning up does not undo the exposure.",
+  agentProposed: false,
+};
+
+const REBUILD: ApprovalOption = {
+  id: 'rebuild',
+  label: 'Rebuild from a clean base',
+  description:
+    'Redo every Task listed here without the commits that hold the secret, in order, and build the unpublished Integration Branch again. Each new Attempt starts in a new Worktree from its clean base and is told only the rule and place, with no old diff, Session or files. It uses no Retry or Rework. Replaced approvals are marked invalidated. Old results, Worktrees and commits (under a quarantine ref) are kept. The decision names the version and every head shown. It is refused if anything changed or was published. Written to the audit log.',
+  agentProposed: false,
+};
+
+/** A secret Blocker Approval's options when its work can be rebuilt (ADR-0089). */
+export const REBUILD_OPTIONS: readonly ApprovalOption[] = [REBUILD, CANCEL_JOB];
+
 /** The Blocker reasons that open a Blocker Approval, with their options (§8.1). */
 const OPTIONS: Partial<Record<BlockerReason, readonly ApprovalOption[]>> = {
   rework_cap_reached: [GRANT, REPLAN, CANCEL_JOB],
@@ -176,6 +203,13 @@ const OPTIONS: Partial<Record<BlockerReason, readonly ApprovalOption[]>> = {
   integration_rewrite: [FORCE_PUSH_WITH_LEASE, NEW_PR, CANCEL_JOB],
   // A permission, not the work (#108): a human fixes it and checks again.
   repository_not_writable: [RETRY_CHECK, CANCEL_JOB],
+  // There is no option to ignore a secret (ADR-0080). `rebuild` is offered beside
+  // these, with what it would undo, when that is possible (ADR-0089).
+  secret_found: [CANCEL_JOB],
+  secret_found_approved: [CANCEL_JOB],
+  // Never a rebuild: a published branch is the human's to clean up.
+  secret_exposed: [CHECK_AGAIN, CANCEL_JOB],
+  secret_scan_failed: [RESCAN, CANCEL_JOB],
 };
 
 /** The option a Blocker Approval recommends, if any (§8.1). */
@@ -210,6 +244,10 @@ const TITLES: Partial<Record<BlockerReason, string>> = {
   base_merge_conflict: "can't start: its Dependency Base conflicts",
   spec_finding_unresolved: 'has a Specification Finding to decide',
   repository_not_writable: "can't start: its Repository is not writable",
+  secret_found: 'has a secret in its commits',
+  secret_found_approved: 'has a secret in approved commits',
+  secret_exposed: 'has a secret that is already on GitHub: rotate it',
+  secret_scan_failed: "can't go on: its secret scan didn't finish",
 };
 
 /** The option that starts a Replan from an Inbox Item (a Blocker Approval or a scope change Question). */

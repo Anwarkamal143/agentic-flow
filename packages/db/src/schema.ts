@@ -101,6 +101,12 @@ export const repositories = sqliteTable(
      * ADR-0072); null: no intake. Only with GitHub coordinates.
      */
     intakeLabel: text('intake_label'),
+    /**
+     * The default branch's head when the factory last fetched it (ADR-0088). The
+     * secret-scan Gate leaves out its history. Kept here because a Harness can
+     * move the clone's own refs; null until the first fetch.
+     */
+    fetchedBaseSha: text('fetched_base_sha'),
     createdAt: text('created_at').notNull(),
   },
   (t) => [
@@ -305,6 +311,12 @@ export const tasks = sqliteTable(
      * Cleared once the `foreign_push` Attempt that adopts it is recorded.
      */
     foreignRewriteApprovedSha: text('foreign_rewrite_approved_sha'),
+    /**
+     * The Inbox Item whose approved rebuild this Task's next Attempt carries out
+     * (ADR-0089): from its clean base, in a new Worktree. Cleared in the
+     * transaction that records that Attempt, so a crash before then starts it again.
+     */
+    rebuildApprovalId: text('rebuild_approval_id'),
     version: integer('version').notNull(),
   },
   // A key is unique within its Plan: a replaced Plan's Task may share a key with the new one (ADR-0019).
@@ -422,7 +434,7 @@ export const leases = sqliteTable(
   (t) => [primaryKey({ columns: [t.resourceKind, t.resourceId] })],
 );
 
-/** A Worktree of a Factory Clone, for one Task. */
+/** A Worktree of a Factory Clone, for one Task. A rebuilt Task has several (ADR-0089). */
 export const worktrees = sqliteTable(
   'worktrees',
   {
@@ -444,7 +456,7 @@ export const worktrees = sqliteTable(
     portBase: integer('port_base').notNull(),
     createdAt: text('created_at').notNull(),
   },
-  (t) => [uniqueIndex('worktrees_task').on(t.taskId), uniqueIndex('worktrees_path').on(t.path)],
+  (t) => [index('worktrees_task').on(t.taskId), uniqueIndex('worktrees_path').on(t.path)],
 );
 
 /** One factory-run verification command, against one `(head_sha, base_sha)`. */
@@ -514,6 +526,41 @@ export const setupRuns = sqliteTable(
     index('setup_runs_attempt').on(t.attemptId),
     index('setup_runs_worktree').on(t.worktreeId),
   ],
+);
+
+/**
+ * One run of the secret-scan Gate (ADR-0088), tied to `(head_sha, base_sha)`
+ * and the rules it used. It holds each match's rule and place, never a value.
+ */
+export const secretScans = sqliteTable(
+  'secret_scans',
+  {
+    id: text('id').primaryKey(),
+    jobId: text('job_id')
+      .notNull()
+      .references(() => jobs.id),
+    taskId: text('task_id')
+      .notNull()
+      .references(() => tasks.id),
+    attemptId: text('attempt_id').references(() => attempts.id),
+    /** `approval | push | published` (`SecretScanPurpose`). */
+    purpose: text('purpose').notNull(),
+    headSha: text('head_sha').notNull(),
+    baseSha: text('base_sha').notNull(),
+    remoteBaseSha: text('remote_base_sha'),
+    rulesVersion: text('rules_version').notNull(),
+    /** `passed | found | failed`: only `passed` lets anything through. */
+    status: text('status').notNull(),
+    /** JSON array of `SecretMatch`, at most `MAX_STORED_MATCHES`. */
+    matchesJson: text('matches_json').notNull(),
+    matchCount: integer('match_count').notNull(),
+    /** JSON array of `SecretCommit`: every matched commit, however many. */
+    commitsJson: text('commits_json').notNull().default('[]'),
+    /** Why it couldn't finish; null unless `failed`. */
+    error: text('error'),
+    createdAt: text('created_at').notNull(),
+  },
+  (t) => [index('secret_scans_job').on(t.jobId), index('secret_scans_attempt').on(t.attemptId)],
 );
 
 /** A recorded verdict, valid only for its `(head_sha, base_sha)`. */
@@ -626,6 +673,13 @@ export const approvals = sqliteTable(
     why: text('why').notNull(),
     /** JSON array of `InboxQuestion`: a `question` item's (agent-proposed, redacted) or a `cleanup` item's (the factory's, ADR-0043); null otherwise. */
     questionsJson: text('questions_json'),
+    /** What its `rebuild` option would undo (`RebuildPreview`, ADR-0089); null when it offers none. */
+    rebuildJson: text('rebuild_json'),
+    /**
+     * JSON array of the commits a secret Blocker Approval is about (ADR-0089): a
+     * Task blocked by the same ones joins it. Null for every other item.
+     */
+    secretCommitsJson: text('secret_commits_json'),
     /** JSON array of `ApprovalOption`. */
     optionsJson: text('options_json').notNull(),
     recommended: text('recommended'),

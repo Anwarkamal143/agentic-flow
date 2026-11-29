@@ -51,7 +51,9 @@ interface LogEntryBody {
 
 describe('redaction', () => {
   it('a secret printed by the Harness and by a verification command is never stored or streamed', async () => {
-    const secret = `s3cr3t-${randomBytes(12).toString('hex')}`;
+    // Committed, so it is in the reviewer's diff. It is under the 16 characters the
+    // secret-scan Gate looks for (ADR-0088), which would otherwise block the Task first.
+    const secret = `s3cr3t-${randomBytes(4).toString('hex')}`;
     const patternSecret = `ghp_${randomBytes(18).toString('hex')}`;
 
     const triage = { ...validOutput('triage'), summary: `Add sum(); debug token ${secret}` };

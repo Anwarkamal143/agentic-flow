@@ -9,7 +9,29 @@ import { z } from 'zod';
 import { DEFAULT_GLOBAL_CONCURRENCY } from './capacity.js';
 import { LEVEL_CONFIG_SHAPE } from './config-levels.js';
 import { ProjectJobLimitSchema, SchedulingConfigSchema } from './scheduling.js';
+import { createRedactor } from './redaction.js';
 import { configLeafKeys, setConfigKey, type ConfigKeyChange } from './projects.js';
+
+const looksSecret = (() => {
+  const redact = createRedactor([]);
+  return (text: string) => redact(text) !== text;
+})();
+
+/**
+ * Environment variables marked secret by name (#125, ADR-0087), besides those
+ * whose name already says so (`secretsFromEnv`). Never a value: an entry that
+ * can't be a variable's name, or looks like a secret, is refused without being
+ * repeated.
+ */
+export const SecretVariablesSchema = z
+  .array(
+    z
+      .string('give a list of variable names, for example ["PAYMENTS_DSN"]')
+      .regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/, "must be a variable's name, never its value")
+      .refine((name) => !looksSecret(name), "must be a variable's name; this looks like a secret"),
+    'give a list of variable names, for example ["PAYMENTS_DSN"]',
+  )
+  .max(100);
 
 /**
  * Operator-set Factory Level configuration. Every field is optional: unset
@@ -33,6 +55,8 @@ export const FactoryLevelConfigSchema = z
       .optional(),
     /** The fair-scheduling aging constants (ADR-0050), read at each claim. */
     scheduling: SchedulingConfigSchema.optional(),
+    /** Read by the runtime's redactor at start and on each change, never frozen into a Job. */
+    redaction: z.object({ secretVariables: SecretVariablesSchema.optional() }).strict().optional(),
   })
   .strict();
 export type FactoryLevelConfig = z.infer<typeof FactoryLevelConfigSchema>;

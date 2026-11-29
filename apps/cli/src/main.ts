@@ -117,6 +117,7 @@ Commands:
   inbox [--all] [--json]          List open Inbox Items (--all: every item, deferred too)
   inbox show <id> [--json]        Show an Inbox Item, its version and options
   inbox decide <id> <option> --expect-version <n> [--subject <ref>] [--comment <text>] [--grant <n>]
+               [--head <task>=<sha|none>]...   (rebuild only: every head 'inbox show' lists)
                                   Decide an item (a stale version or subject is refused)
   inbox answer <id> (--answer [<q>=]<text>... | --file <answers.json>) [--expect-version <n>]
                                   Answer a Question (an option or free text per question);
@@ -561,6 +562,7 @@ function inbox(argv: string[]): Promise<number> | number {
       subject: { type: 'string' },
       comment: { type: 'string' },
       grant: { type: 'string' },
+      head: { type: 'string', multiple: true },
       answer: { type: 'string', multiple: true },
       file: { type: 'string' },
     },
@@ -622,7 +624,14 @@ function inbox(argv: string[]): Promise<number> | number {
         );
         return 2;
       }
+      const heads = Object.fromEntries(
+        (values.head ?? []).map((h): [string, string] => {
+          const eq = h.indexOf('=');
+          return eq === -1 ? [h, ''] : [h.slice(0, eq), h.slice(eq + 1)];
+        }),
+      );
       return inboxDecide(id, option, {
+        heads: values.head === undefined ? undefined : heads,
         expectVersion: version,
         subject: values.subject,
         comment: values.comment,

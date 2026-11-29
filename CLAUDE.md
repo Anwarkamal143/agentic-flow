@@ -69,6 +69,7 @@ pnpm test:real     # on demand only, never CI: [real] tests with the real Claude
 pnpm format        # Prettier --write
 pnpm --filter @factory/db db:generate   # write a migration after editing packages/db/src/schema.ts
 pnpm factory <cmd> # run the built CLI: init | start | status | stop | doctor | config show | config set <key> <value> [--expect-version <n>]
+                   #   | config set redaction.secretVariables '["NAME"]'   (variables to redact: names only, never values)
                    #   | config export | config import <file> [--apply --expect-version <n>]   (YAML of every level by name; diff first, then one audited apply)
                    #   | project create <name> | project list | project show <project> | project config set <project> <key> <value>
                    #   | repo add [--project <existing>] [--github owner/name] [--required-check <name>]... [--merge-policy never_auto|human_approval] [--merge-method merge|squash|rebase] [--setup <cmd>] [--intake-label <label>] [--yes] | repo profile detect <repo> [--yes] | repo profile set <repo> <key> <value>
@@ -78,6 +79,7 @@ pnpm factory <cmd> # run the built CLI: init | start | status | stop | doctor | 
                    #   | plan show <job> [--raw] | plan edit <job> --file <plan.json>
                    #   | plan request-changes <job> --feedback <text> | inbox [--all] | inbox show|defer|undefer <id> | inbox decide <id> <option> --expect-version <n>
                    #   | inbox answer <id> --answer [<q>=]<text>... | --file <answers.json> [--expect-version <n>]
+                   #   inbox decide <id> rebuild --expect-version <n> --head <task>=<sha|none>...   (work that holds a secret; inbox show prints the exact command)
                    #   job cancel prints the Job's cleanup Approval and its questions (answer it:
                    #   inbox answer <id> --answer worktrees=discard --answer pull_request=close --answer remote_branch=delete; unanswered keeps;
                    #   a multi-repo Job prefixes each key with the repo: --answer web.pull_request=close)

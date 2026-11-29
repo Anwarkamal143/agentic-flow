@@ -34,6 +34,7 @@ import {
   type JobBody,
 } from '../support/api.js';
 import { scriptWith, validOutput } from '../support/scripts.js';
+import { fakePlainValue } from '../support/secrets.js';
 
 const FULL_NAME = 'acme/tiny-ts';
 const GH_ACCESS = 'fake-gh-access-0123456789';
@@ -148,7 +149,7 @@ function task(key: string) {
  * src/a.ts, so a Task writing it would conflict again). `reviews`: the
  * Integration Reviews, in order.
  */
-function script(reviews: Record<string, unknown>[]) {
+function script(reviews: Record<string, unknown>[], c = '1') {
   return scriptWith(
     {
       planning: [
@@ -159,23 +160,29 @@ function script(reviews: Record<string, unknown>[]) {
     {
       a: [writes('src/a.ts', 'export const a = 1;\n')],
       b: [writes('src/b.ts', 'export const b = 1;\n'), writes('src/b.ts', 'export const b = 1;\n')],
-      c: [writes('src/c.ts', 'export const c = 1;\n')],
+      c: [writes('src/c.ts', `export const c = ${c};\n`)],
     },
     { a: [approve()], b: [approve(), approve()], c: [approve()], integration: reviews },
   );
 }
 
-async function start(reviews: Record<string, unknown>[]) {
+async function start(reviews: Record<string, unknown>[], secret?: string) {
   const gh = await fakeGitHub();
   const src = tinyTsRepo();
   const remote = gh.addRepository(FULL_NAME, src);
   git(src, ['remote', 'add', 'origin', remote.remoteUrl]);
   const home = await initializedHome();
-  useFakeHarness(home, script(reviews));
+  useFakeHarness(home, script(reviews, secret === undefined ? '1' : `'${secret}'`));
   patchFactoryConfig(home, {
     github: { token: 'env:GH_ACCESS', apiBaseUrl: gh.url, pollIntervalMs: 250, checksGraceMs: 0 },
   });
-  const rt = await startRuntime(home, { env: { ...gh.gitEnv(), GH_ACCESS } });
+  const rt = await startRuntime(home, {
+    env: {
+      ...gh.gitEnv(),
+      GH_ACCESS,
+      ...(secret === undefined ? {} : { PAYMENTS_DSN: secret }),
+    },
+  });
   await createProject(rt, 'demo');
   await addRepository(rt, src);
   const [repo] = await json<RepoBody[]>(rt.request('/v1/repositories'));
@@ -239,8 +246,8 @@ const commentsOn = (gh: FakeGitHub, n: number) => gh.comments(FULL_NAME, n);
  * A PR is open; the base moves under it in a way that conflicts, a human
  * replans, and the rebuilt Integration Branch waits on `integration_rewrite`.
  */
-async function rebuiltWithOpenPr() {
-  const started = await start([approve(), approve()]);
+async function rebuiltWithOpenPr(secret?: string) {
+  const started = await start([approve(), approve()], secret);
   const { gh, rt, jobId } = started;
   const [pr] = await until(
     () => pullRequests(rt, jobId),
@@ -410,6 +417,41 @@ describe('rewriting a published Integration Branch (#65)', { timeout: 300_000 },
       ['integration_rewrite.new_pr', `factory/${jobId}/integration-2`, head],
     ]);
   });
+
+  it.each(['force_push_with_lease', 'new_pr'])(
+    'a human approving %s does not get a secret past the scan before the push (E7)',
+    async (option) => {
+      // Only the rebuilt branch holds it, and it is marked secret after its approval.
+      const secret = fakePlainValue();
+      const { gh, rt, jobId, pr, item } = await rebuiltWithOpenPr(secret);
+      const { current, head } = await integration(rt, jobId);
+      const names = JSON.stringify(['PAYMENTS_DSN']);
+      const marked = await rt.home.cli(['config', 'set', 'redaction.secretVariables', names]);
+      expect(marked.code, marked.stderr).toBe(0);
+      const before = gh.pullRequests(FULL_NAME);
+
+      expect((await decide(rt, item, option)).status).toBe(200);
+      const blocked = await until(
+        async () => (await itemsOf(rt, jobId)).find((i) => i.state === 'open'),
+        (i) => i !== undefined,
+        'the secret Blocker',
+      );
+      expect(blocked?.taskId).toBe(current.id);
+      expect(blocked?.why).toContain('known_secret:PAYMENTS_DSN in src/c.ts:1');
+      const [scan] = (
+        await json<{ status: string; purpose: string; headSha: string }[]>(
+          rt.request(`/v1/jobs/${jobId}/secret-scans`),
+        )
+      ).slice(-1);
+      expect(scan).toMatchObject({ status: 'found', purpose: 'push', headSha: head });
+      // GitHub is as it was: no push, no new branch, and the old PR is still open.
+      const branch = `factory/${jobId}/integration`;
+      expect(gh.branchHead(FULL_NAME, branch)).toBe(pr.pushedSha);
+      expect(gh.branchHead(FULL_NAME, `${branch}-2`)).toBeUndefined();
+      expect(gh.pullRequests(FULL_NAME)).toEqual(before);
+      expect(commentsOn(gh, pr.number)).toEqual([]);
+    },
+  );
 
   it('the lease is pinned: a push to the branch since the factory pushed refuses the force-push, and it is reported', async () => {
     const { gh, rt, jobId, pr, item } = await rebuiltWithOpenPr();

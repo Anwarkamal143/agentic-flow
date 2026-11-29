@@ -32,6 +32,7 @@ import { newId } from './ids.js';
 import { cancelOpenOffers } from './issue-intake.js';
 import { toProject } from './projects.js';
 import { toRepository } from './repositories.js';
+import { assertNamesOnly } from './secret-variables.js';
 
 const ACTOR = 'user:local';
 const TARGET = 'config';
@@ -149,6 +150,7 @@ function parseDocument(value: unknown): ConfigDocument {
       .join('; ');
     throw new ApiFailure(400, 'invalid_config_document', message);
   }
+  assertNamesOnly(parsed.data.factory);
   for (const name of Object.keys(parsed.data.projects)) {
     const valid = CreateProjectInputSchema.shape.name.safeParse(name);
     if (!valid.success) {

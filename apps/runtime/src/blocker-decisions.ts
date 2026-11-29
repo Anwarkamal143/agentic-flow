@@ -3,7 +3,7 @@
  * option. What an option does to the Task is in `blocker-effects.ts`.
  */
 import { rmSync } from 'node:fs';
-import { appendEvent, schema, type Tx } from '@factory/db';
+import { appendEvent, schema, type FactoryDb, type Tx } from '@factory/db';
 import {
   checkBlockerDecision,
   KILL_AND_RETRY_OPTIONS,
@@ -18,6 +18,7 @@ import { inspectSpool } from '@factory/harness';
 import { eq } from 'drizzle-orm';
 import {
   applyGrant,
+  applyRescan,
   applyRetry,
   applyRework,
   blockedTaskOf,
@@ -51,6 +52,9 @@ import { approveIntegrationRewrite } from './pull-request.js';
 import { startRecheckedRepositories } from './recheck.js';
 import { stopIfAlive, worktreeStatus } from './recovery.js';
 import { grantReplanIn } from './replan.js';
+import { decideCheckAgain } from './secret-exposure.js';
+import { decideRebuild } from './secret-rebuild.js';
+import type { SecretScanDeps } from './secret-scan.js';
 import { grantRespecificationIn } from './spec-route.js';
 import { requireWorktree } from './worktree.js';
 
@@ -64,6 +68,7 @@ export class BlockerDecisions {
   constructor(
     private readonly decisions: ItemDecisions,
     private readonly github: BlockerGitHub | null,
+    private readonly scan: SecretScanDeps,
   ) {}
 
   /**
@@ -89,6 +94,19 @@ export class BlockerDecisions {
         return;
       case 'retry_check':
         this.retryCheck(item, input, actor);
+        return;
+      case 'rebuild':
+        return decideRebuild(this.decisions, this.scan, item, input, actor);
+      case 'check_again':
+        return decideCheckAgain(this.decisions, this.scan, item, input, actor);
+      case 'rescan':
+        if (heldByMergeApproval(this.decisions.db, item)) {
+          // What didn't finish was a scan of what is on the remote, so it is read again.
+          return decideCheckAgain(this.decisions, this.scan, item, input, actor);
+        }
+        this.decisions.decideOnly(item, input, actor, null, (tx, state, step) => {
+          applyRescan(tx, { item, actor }, state, step);
+        });
         return;
       case 'grant_replan':
         this.grantReplan(item, input, actor);
@@ -373,4 +391,11 @@ export class BlockerDecisions {
     this.decisions.onCommit();
     return requireItem(this.decisions.db, item.id).version;
   }
+}
+
+/** Whether `merge_approval` holds the item (a scan of an open PR's commits, ADR-0090). */
+function heldByMergeApproval(db: FactoryDb, item: ApprovalRow): boolean {
+  return readJobState(db, item.jobId).stageRuns.some(
+    (r) => r.id === item.stageRunId && r.stageId === 'merge_approval',
+  );
 }

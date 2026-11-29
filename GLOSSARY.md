@@ -93,7 +93,7 @@ The commit a dependent Task's Worktree starts from: the approved results of the 
 _Avoid_: Integration base, merge base
 
 **Attempt**:
-One try at a Task: implementing it, the factory's own verification, and independent review. A Retry, a Rework, or resuming after a human answer always starts a new Attempt. The Integration Task's first Attempt is a merge Attempt: the factory merges the approved Task Branches and verifies the result, and no Harness runs. When the default branch moves under the approved Integration Branch, a base merge Attempt merges it in (a merge commit, never a rebase) and verifies the result again; no Harness runs there either. When someone else pushes to the Integration Branch, a foreign push Attempt fetches that head, never overwrites it, and verifies it like the factory's own; no Harness runs, and the Integration Review runs again.
+One try at a Task: implementing it, the factory's own verification, and independent review. A Retry, a Rework, or resuming after a human answer always starts a new Attempt. The Integration Task's first Attempt is a merge Attempt: the factory merges the approved Task Branches and verifies the result, and no Harness runs. When the default branch moves under the approved Integration Branch, a base merge Attempt merges it in (a merge commit, never a rebase) and verifies the result again; no Harness runs there either. When someone else pushes to the Integration Branch, a foreign push Attempt fetches that head, never overwrites it, and verifies it like the factory's own; no Harness runs, and the Integration Review runs again. A rebuild Attempt replaces work that holds a secret, from a clean base in a new Worktree, once a human approves it; the passed Attempts it replaces are kept as invalidated. A rescan Attempt repeats the factory's checks after a secret scan that couldn't finish; no developer Harness runs.
 _Avoid_: Execution, try, iteration
 
 **Retry**:
@@ -147,7 +147,7 @@ The factory-wide stop on GitHub API calls after GitHub answered with a rate limi
 _Avoid_: GitHub outage, GitHub failure
 
 **Worktree**:
-The isolated checkout of a Repository where exactly one Task is carried out.
+The isolated checkout of a Repository where exactly one Task is carried out. A rebuilt Task gets a new one, and the old one is quarantined.
 _Avoid_: Workspace, sandbox, environment
 
 **Lease**:

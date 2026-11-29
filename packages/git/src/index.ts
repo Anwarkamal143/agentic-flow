@@ -5,6 +5,8 @@
  */
 import { execFile, spawn } from 'node:child_process';
 
+export { readAddedCommits, type AddedCommit, type AddedFile } from './added-commits.js';
+
 export class GitError extends Error {
   constructor(
     message: string,
@@ -673,6 +675,47 @@ export async function remoteBranchHead(
   const out = await git(['-C', repo, ...NO_HOOKS, 'ls-remote', url, `refs/heads/${branch}`]);
   const [sha] = out.trim().split(/\s+/);
   return sha === undefined || sha === '' ? undefined : sha;
+}
+
+/**
+ * The branches of the remote `url` that match `pattern` (a glob under
+ * `refs/heads/`), each with the commit it points at. Nothing is fetched. Runs
+ * with the runtime's environment, so git's own credentials work, and no hooks.
+ */
+export async function remoteBranches(
+  repo: string,
+  url: string,
+  pattern: string,
+): Promise<Map<string, string>> {
+  const prefix = 'refs/heads/';
+  const out = await git(['-C', repo, ...NO_HOOKS, 'ls-remote', url, prefix + pattern]);
+  return new Map(
+    out
+      .split('\n')
+      .filter((line) => line !== '')
+      .map((line): [string, string] => {
+        const [sha = '', ref = ''] = line.split('\t');
+        return [ref.slice(prefix.length), sha];
+      }),
+  );
+}
+
+/**
+ * Fetches `branch` of the remote `url` into `repo`'s object store, where it
+ * must bring `sha`. Writes no ref, not even `FETCH_HEAD`, so it needs no lock.
+ * Runs with the runtime's environment, so git's own credentials work, and no hooks.
+ */
+export async function fetchRemoteBranch(
+  repo: string,
+  url: string,
+  branch: string,
+  sha: string,
+): Promise<void> {
+  const ref = `refs/heads/${branch}`;
+  await fetchGit(repo, ['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', url, ref]);
+  if ((await resolveCommit(repo, sha)) === undefined) {
+    throw new Error(`${branch} moved while it was fetched`);
+  }
 }
 
 /**

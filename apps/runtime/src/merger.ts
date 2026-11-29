@@ -25,6 +25,7 @@ type ChangeBody = (tx: Tx, state: JobState, step: StageRunStepper) => unknown;
 import {
   coordinatesOf,
   failMerge,
+  holdMergeOnSecret,
   label,
   MERGER,
   mergeStageRuns,
@@ -34,12 +35,16 @@ import {
   repositoryOf,
   startMerge,
 } from './merge-approval.js';
+import { scanBeforeMerge } from './secret-exposure.js';
+import type { SecretScanDeps } from './secret-scan.js';
 import { PassLoop } from './pass-loop.js';
 import { defaultBranchTip, startBaseMergeIn } from './base-change.js';
 
 export interface MergerDeps {
   db: FactoryDb;
   github: GitHubPort;
+  /** The secret-scan Gate: run right before every merge (ADR-0090). */
+  scan: SecretScanDeps;
   /** How long a merge a transient failure left running waits before the next try. */
   retryMs: number;
   onCommit: () => void;
@@ -153,6 +158,14 @@ export class Merger {
       if (stale !== null) {
         this.change(jobId, (tx, state, step) => {
           failMerge(tx, state, step, `nothing was merged: ${stale}`);
+        });
+        return true;
+      }
+      // Never relies on an earlier scan: the rules may have changed since the approval.
+      const secret = await scanBeforeMerge(this.deps.scan, pr, approved);
+      if (secret !== undefined) {
+        this.change(jobId, (tx, state, step) => {
+          holdMergeOnSecret(tx, state, step, secret, MERGER);
         });
         return true;
       }

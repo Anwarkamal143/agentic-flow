@@ -31,6 +31,7 @@ const TAIL_BYTES = 256 * 1024;
 export class ActivityService {
   constructor(
     private readonly db: FactoryDb,
+    /** For text still being written: a secret's start at the end of it is redacted too. */
     private readonly redact: Redactor,
     private readonly now: () => number = Date.now,
   ) {}

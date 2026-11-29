@@ -3,6 +3,7 @@
  * (ARCHITECTURE §5, §8.1, §16; PRODUCT_SPEC §10; ADR-0016). No I/O.
  */
 import { z } from 'zod';
+import { RebuildHeadsSchema, RebuildPreviewSchema } from './secret-rebuild.js';
 import { InboxQuestionSchema, QuestionAnswerSchema, type InboxQuestion } from './questions.js';
 
 export const ApprovalKindSchema = z.enum([
@@ -80,6 +81,8 @@ export const ApprovalSchema = z.object({
   why: z.string(),
   options: z.array(ApprovalOptionSchema).min(1),
   recommended: z.string().nullable(),
+  /** What its `rebuild` option would undo (ADR-0089); `null` when it offers none. */
+  rebuild: RebuildPreviewSchema.nullable(),
   /** Artifact ids that back the item. */
   evidence: z.array(z.string()),
   state: ApprovalStateSchema,
@@ -104,6 +107,8 @@ export const DecideInputSchema = z.object({
   comment: z.string().trim().max(5000).optional(),
   /** A Blocker Approval's `grant` size: +1 (default) to +5 (ADR-0026). */
   grant: z.number().optional(),
+  /** `rebuild` only: the head of every affected Task, as the item showed them (ADR-0089). */
+  heads: RebuildHeadsSchema.optional(),
 });
 export type DecideInput = z.infer<typeof DecideInputSchema>;
 

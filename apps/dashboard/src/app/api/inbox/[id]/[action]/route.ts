@@ -9,6 +9,7 @@
  * The forms work without scripts: success is a 303 to the item's page, a
  * refusal a small HTML page with the reason and a link back.
  */
+import { RebuildHeadsSchema } from '@factory/domain';
 import { z } from 'zod';
 import { checkWriteOrigin } from '@/lib/loopback';
 import { refusal } from '@/lib/refusal';
@@ -39,6 +40,14 @@ const comment = z
   .max(5000)
   .optional()
   .transform((c) => (c === undefined || c.trim() === '' ? undefined : c));
+function parseHeads(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
 const FORMS = {
   decide: z
     .object({
@@ -51,13 +60,18 @@ const FORMS = {
         .string()
         .regex(/^\d{0,3}$/)
         .optional(),
+      /** A rebuild's heads, as JSON, exactly as the page showed them (ADR-0089). */
+      heads: z.string().max(100_000).transform(parseHeads).pipe(RebuildHeadsSchema).optional(),
     })
     // The grant field is on the whole form, so it is sent only with the grant option.
-    .transform(({ grant, ...rest }) =>
-      rest.option === 'grant' && grant !== undefined && grant !== ''
-        ? { ...rest, grant: Number(grant) }
-        : rest,
-    ),
+    // So are the heads, with the rebuild option.
+    .transform(({ grant, heads, ...rest }) => ({
+      ...rest,
+      ...(rest.option === 'grant' && grant !== undefined && grant !== ''
+        ? { grant: Number(grant) }
+        : {}),
+      ...(rest.option === 'rebuild' && heads !== undefined ? { heads } : {}),
+    })),
   answer: z.object({
     expectedVersion: version,
     subjectRef: z.string().min(1).max(200),

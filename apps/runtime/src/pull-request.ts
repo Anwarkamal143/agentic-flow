@@ -42,6 +42,8 @@ import {
   type PullRequestBodyInput,
   type PullRequestRecord,
   type Redactor,
+  secretBlocker,
+  type SecretScan,
   issueLabel,
   issueReferenceLine,
   SourceIssueSchema,
@@ -59,6 +61,9 @@ import { ApiFailure } from './errors.js';
 import { integrationSources } from './integration.js';
 import { latestArtifact } from './plan-approval.js';
 import { openMergeApproval, publishedBranchNumber, skipMergeStages } from './merge-approval.js';
+import { fetchJobBranches } from './secret-exposure.js';
+import { recordSecretItem, secretHold } from './secret-rebuild.js';
+import { scanForSecrets, secretReachOf, type SecretScanDeps } from './secret-scan.js';
 import { openBlockerItem } from './blocker-approvals.js';
 import { startRecheckedRepositories } from './recheck.js';
 import { latestStageRun } from './replan.js';
@@ -193,6 +198,8 @@ export interface PullRequestDeps {
   github: GitHubPort;
   /** The runtime's redactor: the PR body is redacted before it is sent. */
   redact: Redactor;
+  /** The secret-scan Gate: run before every push (ADR-0088). */
+  scan: SecretScanDeps;
   onCommit: () => void;
   log: (message: string) => void;
   /** `true` once the runtime is shutting down: the Stage is left `running` for the next start. */
@@ -240,6 +247,13 @@ class DeliveryFailed extends Error {}
  * waits for a human to fix the permission and check again.
  */
 class PushNotPermitted extends Error {}
+
+/** The secret scan of a head to push did not pass, so it isn't pushed (ADR-0088). */
+class SecretStopped extends Error {
+  constructor(readonly scan: SecretScan) {
+    super('the secret scan did not pass');
+  }
+}
 
 interface DeliveryTarget {
   job: typeof schema.jobs.$inferSelect;
@@ -310,7 +324,7 @@ async function openPullRequest(
         title: pullRequestTitle(job.title),
         body,
       },
-      () => push(deps.redact, repo.clonePath, coordinates, attempt.headSha, branch),
+      () => push(deps, r, branch),
     ),
   );
   if (ensured === undefined) return false; // shutting down: resumed at the next start
@@ -674,6 +688,10 @@ export async function runPullRequest(
       try {
         go = await deliverTo(deps, target, route, recorded, rewrite);
       } catch (err) {
+        if (err instanceof SecretStopped) {
+          await blockOnSecrets(deps, target, err.scan);
+          return;
+        }
         if (!(err instanceof PushNotPermitted)) throw err;
         refused.push({ task, attempt, detail: err.message });
         continue;
@@ -716,6 +734,8 @@ async function deliverTo(
 ): Promise<'next' | 'stop'> {
   const { db } = deps;
   const jobId = target.job.id;
+  // Before GitHub is asked for anything too, such as closing the PR a new one replaces.
+  await requireCleanHead(deps, target);
   if (route === 'open') {
     const opened = await openPullRequest(deps, { ...target, branch: integrationBranch(jobId) });
     return opened ? 'next' : 'stop';
@@ -744,6 +764,40 @@ async function deliverTo(
     force: route === 'force_push' && rewrite !== undefined ? rewrite : null,
   });
   return updated ? 'next' : 'stop'; // stop: shutting down, resumed at the next start
+}
+
+/**
+ * Holds `pull_request` on the Blocker of a scan that did not pass, with its
+ * Blocker Approval. The Integration Task owns it. Nothing was pushed.
+ */
+async function blockOnSecrets(
+  deps: PullRequestDeps,
+  target: DeliveryTarget,
+  scan: SecretScan,
+): Promise<void> {
+  const { job, task, attempt, stageRunId, repo } = target;
+  const jobId = job.id;
+  const found = scan.status === 'found';
+  // The remote itself too: a push whose pull request was never recorded is published all the same.
+  const published = found ? await fetchJobBranches(repo, jobId).catch(() => new Map()) : new Map();
+  const stage = found
+    ? await secretReachOf(deps.db, scan, repo.id, [...published.values()])
+    : 'approved';
+  const hold = found ? await secretHold(deps.scan, scan, stage) : undefined;
+  changeJob(deps.db, { jobId, expectedVersion: 'current', actor: ACTOR }, (tx, state, step) => {
+    const run = state.stageRuns.find((r) => r.id === stageRunId);
+    if (run?.state !== 'running') return;
+    const blocker: Blocker = {
+      ...secretBlocker(scan, stage),
+      taskId: task.id,
+      attemptId: attempt.id,
+      createdAt: new Date().toISOString(),
+    };
+    step(run, 'waiting_human', { blocker });
+    openBlockerItem(tx, { jobId, actor: ACTOR }, task, blocker, { stageRunId: run.id });
+    if (hold !== undefined) recordSecretItem(tx, task.id, hold);
+  });
+  deps.onCommit();
 }
 
 /**
@@ -826,31 +880,67 @@ function stillRunning(db: FactoryDb, stageRunId: string): boolean {
   );
 }
 
+type PushTarget = Pick<DeliveryTarget, 'job' | 'task' | 'repo' | 'coordinates' | 'attempt'>;
+
+/**
+ * Scans the head to push, and throws {@link SecretStopped} unless it passed.
+ * Never relies on an earlier scan: the rules, the known secrets or the fetched
+ * base may have changed since.
+ */
+async function requireCleanHead(
+  deps: PullRequestDeps,
+  { job, task, repo, attempt }: PushTarget,
+): Promise<void> {
+  const scan = await scanForSecrets(deps.scan, {
+    ...{ jobId: job.id, taskId: task.id, attemptId: attempt.id },
+    purpose: 'push',
+    repositoryId: repo.id,
+    ...{ headSha: attempt.headSha, baseSha: attempt.baseSha },
+  });
+  if (scan.status !== 'passed') throw new SecretStopped(scan);
+}
+
+/**
+ * The only place the factory pushes: one SHA, scanned right before, to one
+ * branch named in full. No configured refspec applies, so nothing else (such
+ * as a pinned head outside `refs/heads`) can go with it.
+ */
+async function scannedPush(
+  deps: PullRequestDeps,
+  target: PushTarget,
+  branch: string,
+  flags: readonly string[],
+): Promise<void> {
+  await requireCleanHead(deps, target);
+  const refspec = `${target.attempt.headSha}:refs/heads/${branch}`;
+  // Over what a Harness could have put in the clone's shared config: no tags, hooks or submodules.
+  const only = ['--no-follow-tags', '--no-verify', '--recurse-submodules=no'];
+  const url = githubRemoteUrl(target.coordinates);
+  await git(['push', '--porcelain', ...only, ...flags, url, refspec], {
+    cwd: target.repo.clonePath,
+  });
+}
+
 /**
  * The first push of anything: the approved head to the Integration Branch on
  * GitHub, never forced. Run from the Factory Clone with git's own credentials
  * (the token reference is the REST API's; ADR-0036). A push GitHub or git
  * refuses (for example, a branch someone else moved) fails the Stage.
  */
-async function push(
-  redact: Redactor,
-  clonePath: string,
-  repo: GitHubCoordinates,
-  sha: string,
-  branch: string,
-): Promise<void> {
+async function push(deps: PullRequestDeps, target: PushTarget, branch: string): Promise<void> {
+  const { redact } = deps;
+  const repo = target.coordinates;
   try {
-    await git(['push', '--porcelain', githubRemoteUrl(repo), `${sha}:refs/heads/${branch}`], {
-      cwd: clonePath,
-    });
+    await scannedPush(deps, target, branch, []);
   } catch (err) {
+    if (err instanceof SecretStopped) throw err;
     // git's output carries `remote:` lines GitHub wrote: untrusted, redacted, one line.
     const output = (err instanceof Error ? err.message : String(err)).replace(/\s*\n\s*/g, ' ');
     // The permission refusal is in git's `remote:` lines, not only its last line (#108).
     const stderr = err instanceof GitError ? err.stderr.replace(/\s*\n\s*/g, ' ').trim() : output;
     if (isPushPermissionRefusal(stderr)) {
       throw new PushNotPermitted(
-        `GitHub refused the push of ${branch} to ${repoLabel(repo)} for lack of permission: ${redact(stderr.slice(0, 1000))}`,
+        `GitHub refused the push of ${branch} to ${repoLabel(repo)} for lack of permission: ${redact(stderr).slice(0, 1000)}`,
       );
     }
     throw new DeliveryFailed(`could not push ${branch} to ${repoLabel(repo)}: ${redact(output)}`);
@@ -864,23 +954,17 @@ async function push(
  * refuses it and the Stage fails with what was found: nothing is overwritten.
  */
 async function forcePushWithLease(
-  redact: Redactor,
-  clonePath: string,
-  repo: GitHubCoordinates,
-  p: { sha: string; branch: string; lease: string; seen: string },
+  deps: PullRequestDeps,
+  target: PushTarget,
+  p: { branch: string; lease: string; seen: string },
 ): Promise<void> {
+  const { redact } = deps;
+  const repo = target.coordinates;
   try {
-    await git(
-      [
-        'push',
-        '--porcelain',
-        `--force-with-lease=refs/heads/${p.branch}:${p.lease}`,
-        githubRemoteUrl(repo),
-        `${p.sha}:refs/heads/${p.branch}`,
-      ],
-      { cwd: clonePath },
-    );
+    const lease = `--force-with-lease=refs/heads/${p.branch}:${p.lease}`;
+    await scannedPush(deps, target, p.branch, [lease]);
   } catch (err) {
+    if (err instanceof SecretStopped) throw err;
     const output = (err instanceof Error ? err.message : String(err)).replace(/\s*\n\s*/g, ' ');
     const moved = p.seen !== p.lease ? ` (GitHub shows ${p.seen})` : '';
     throw new DeliveryFailed(
@@ -1029,8 +1113,7 @@ async function updateInPlace(
     // The lease, not this read, decides (#65): git refuses the push unless the branch is still at
     // the head the factory last pushed. A redo after the push went through pushes nothing.
     if (onGitHub.head.sha !== attempt.headSha) {
-      await forcePushWithLease(deps.redact, repo.clonePath, coordinates, {
-        sha: attempt.headSha,
+      await forcePushWithLease(deps, r, {
         branch,
         lease: recorded.pushedSha,
         seen: onGitHub.head.sha,
@@ -1045,7 +1128,7 @@ async function updateInPlace(
         `${repoLabel(coordinates)}#${String(recorded.number)} has head ${onGitHub.head.sha}, not the ${recorded.pushedSha} the factory pushed: someone else pushed to ${branch}, so the Rework was not pushed over it`,
       );
     }
-    await push(deps.redact, repo.clonePath, coordinates, attempt.headSha, branch);
+    await push(deps, r, branch);
   }
   const changedFiles = await changedFilesOf(repo.clonePath, attempt);
   const body = renderPullRequestBody(

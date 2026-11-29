@@ -18,6 +18,7 @@
 import { appendEvent, schema, type FactoryDb, type Tx } from '@factory/db';
 import {
   BlockerSchema,
+  SECRET_REASONS,
   CheckOutcomeSchema,
   CheckSourceSchema,
   evaluateMergeGate,
@@ -52,7 +53,7 @@ import { readJobState, type JobState, type StageRunStepper } from './engine.js';
 import { openBlockerItem } from './blocker-approvals.js';
 import { ApiFailure } from './errors.js';
 import { newId } from './ids.js';
-import { latestStageRun } from './replan.js';
+import { addStageRun, latestStageRun } from './replan.js';
 import { frozenRepositoryConfig } from './repositories.js';
 import { storedDeliveryOrder } from './multi-repo.js';
 
@@ -744,7 +745,7 @@ export function recordPoll(
       );
     }
     const holder = latestStageRun(state, 'merge_approval');
-    if (holder?.state === 'waiting_human') {
+    if (holder?.state === 'waiting_human' && !heldOnSecret(state)) {
       openMergeItem(tx, pr.jobId, holder.id, current, policy, POLLER);
     }
   } else if ((gateChanged || itemsStale) && seen.state === 'open') {
@@ -756,6 +757,78 @@ export function recordPoll(
   syncPrClosedBlocker(tx, pr.jobId, opts.now);
   syncCiBlocker(tx, pr.jobId, opts.now);
   return gate;
+}
+
+// ---- secrets on the remote (#129) --------------------------------------------------------------
+
+/**
+ * Whether `merge_approval` is held by the secret-scan Gate (ADR-0090). The
+ * poller then only records facts and follows a push to the branch. No merge is
+ * offered, and no Rework or base merge-in starts.
+ */
+export function heldOnSecret(state: JobState): boolean {
+  const holder = latestStageRun(state, 'merge_approval');
+  const reason = holder?.state === 'waiting_human' ? blockerOf(holder)?.reason : undefined;
+  return reason !== undefined && SECRET_REASONS.includes(reason);
+}
+
+/**
+ * Holds the merge on `blocker`, a scan of what is on the remote that did not
+ * pass. If `merge` was already running (a human had approved it), it is
+ * superseded, and a new `merge_approval` holds it. Open merge items are
+ * superseded, and the Blocker's own Approval opens. Nothing on GitHub changes.
+ */
+export function holdMergeOnSecret(
+  tx: Tx,
+  state: JobState,
+  step: StageRunStepper,
+  blocker: Blocker,
+  actor: string,
+): void {
+  const jobId = state.job.id;
+  if (heldOnSecret(state)) return;
+  const reason = 'the secret scan of the published commits did not pass';
+  const merging = latestStageRun(state, 'merge');
+  let holder = latestStageRun(state, 'merge_approval');
+  if (merging?.state === 'running' && holder !== undefined) {
+    step(merging, 'superseded', { reason });
+    const added = addStageRun(tx, jobId, holder, actor, 'secret_scan');
+    addStageRun(tx, jobId, merging, actor, 'secret_scan');
+    const queued = stepAndReread(tx, step, added, 'queued', { reason });
+    const running = stepAndReread(tx, step, queued, 'running');
+    holder = stepAndReread(tx, step, running, 'waiting_human', { blocker });
+  } else if (holder?.state === 'waiting_human') {
+    supersedeHeldBlockerItems(tx, holder, actor, reason);
+    replaceStageBlocker(tx, holder, blocker, actor);
+  } else {
+    return; // cancelled, or moved on meanwhile: the merger scans again before it merges
+  }
+  supersedeMergeItems(tx, jobId, actor, reason);
+  const task = tx.select().from(schema.tasks).where(eq(schema.tasks.id, blocker.taskId)).get();
+  if (task === undefined) throw new Error(`no Task ${blocker.taskId}`);
+  openBlockerItem(tx, { jobId, actor }, task, blocker, { stageRunId: holder.id });
+}
+
+/**
+ * The published commits are clean: `merge_approval` waits for the merge again,
+ * with an item for each open PR that isn't approved at its current SHAs.
+ */
+export function resumeMergeApproval(tx: Tx, state: JobState, actor: string): void {
+  const holder = latestStageRun(state, 'merge_approval');
+  const open = pullRequestsOfJob(tx, state.job.id).filter((pr) => pr.state === 'open');
+  if (holder === undefined || open.length === 0) {
+    throw new ApiFailure(
+      409,
+      'no_open_pull_request',
+      'GitHub is clean, but no pull request of the Job is open: reopen it on GitHub, or cancel the Job',
+    );
+  }
+  awaitMergeAgain(tx, holder, state, actor);
+  const policy = mergePolicyOf(tx, state);
+  for (const pr of open) {
+    if (approvedMergeItem(tx, pr) !== undefined || openMergeItemsOf(tx, pr).length > 0) continue;
+    openMergeItem(tx, pr.jobId, holder.id, pr, policy, actor);
+  }
 }
 
 // ---- pr_closed (#64) -------------------------------------------------------------------------
@@ -1002,7 +1075,12 @@ function openBlockerItemsOf(tx: Tx | FactoryDb, stageRunId: string): ApprovalRow
 }
 
 /** Replaces the Blocker a waiting Stage Run shows, without moving it, with its event. */
-function replaceStageBlocker(tx: Tx, run: StageRunRow, blocker: Blocker, actor: string): void {
+export function replaceStageBlocker(
+  tx: Tx,
+  run: StageRunRow,
+  blocker: Blocker,
+  actor: string,
+): void {
   const updated = tx
     .update(schema.stageRuns)
     .set({ blockerJson: JSON.stringify(blocker), version: sql`${schema.stageRuns.version} + 1` })
@@ -1265,6 +1343,9 @@ function completeMerge(
   const approval = latestStageRun(state, 'merge_approval');
   if (approval?.state !== 'waiting_human') return;
   const mergeShas = all.map((p) => ({ pullRequest: label(p), mergeSha: p.mergeSha }));
+  if (heldOnSecret(state)) {
+    supersedeHeldBlockerItems(tx, approval, POLLER, 'a human merged it on GitHub');
+  }
   stepAndReread(tx, step, approval, 'succeeded', { reason: 'merged on GitHub' });
   const merge = latestStageRun(state, 'merge');
   if (merge?.state === 'pending') {

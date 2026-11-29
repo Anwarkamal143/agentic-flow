@@ -53,7 +53,12 @@ import {
   startApprovedMerge,
   trackedPullRequests,
   type Observation,
+  heldOnSecret,
+  holdMergeOnSecret,
 } from './merge-approval.js';
+import { scanOpenPullRequest } from './secret-exposure.js';
+import type { CrashPoint } from './closure.js';
+import type { SecretScanDeps } from './secret-scan.js';
 import { PassLoop } from './pass-loop.js';
 import {
   describeTriggers,
@@ -82,6 +87,10 @@ export interface PollerDeps {
   pause: Pick<RateLimitGate, 'current'>;
   artifacts: ArtifactStore;
   redact: Redactor;
+  /** The secret-scan Gate, for the head of each open PR (ADR-0090). */
+  scan: SecretScanDeps;
+  /** Test-only: `secret_scan.after_published` kills the runtime before it holds the merge. */
+  crashAt?: CrashPoint | undefined;
   pollIntervalMs: number;
   checksGraceMs: number;
   onCommit: () => void;
@@ -185,6 +194,8 @@ export class GitHubPoller {
   private async poll(row: PullRequestRow): Promise<void> {
     const { github } = this.deps;
     const repo = coordinatesOf(row);
+    // Before anything is read from GitHub: a scan takes time, and what is read must be fresh.
+    if (await this.heldAfterScan(row)) return;
     // First, so the window between GitHub's reads and the poll's write stays as short as before.
     const tip = await this.defaultTip(row);
     const pr = await this.read(`pr:${row.id}`, (etag) =>
@@ -231,6 +242,7 @@ export class GitHubPoller {
       this.recordWhileRechecking(before, seen, opts);
       return;
     }
+    const held = heldOnSecret(readJobState(db, row.jobId));
     const assessed = assessPoll(db, before, seen, opts);
     let gate: MergeGate = assessed.gate;
     // The default branch moved under the head the factory pushed (C2): merge it in (ADR-0041).
@@ -240,7 +252,7 @@ export class GitHubPoller {
       seen.state === 'open' &&
       foreignPushed(db, { taskId: before.taskId, pushedSha: before.pushedSha, headSha: head });
     const moved =
-      seen.state === 'open' && seen.headSha === before.pushedSha
+      !held && seen.state === 'open' && seen.headSha === before.pushedSha
         ? [tip, seen.baseSha].find((b) => b !== undefined && baseMoved(db, before.taskId, b))
         : undefined;
     const quiet =
@@ -255,7 +267,8 @@ export class GitHubPoller {
       prClosedBlockerStep(db, row.jobId).kind === 'none' &&
       // Every PR is merged or approved, but no approval is left to start the merge (ADR-0076).
       !approvedMergeReady(db, readJobState(db, row.jobId)) &&
-      unseenFeedback(db, row.id, feedback).length === 0;
+      // Left unrecorded while a secret holds the merge, so it is new once that is over.
+      (held || unseenFeedback(db, row.id, feedback).length === 0);
     if (quiet) {
       // A quiet poll: nothing new, so no event and no Job change; only when it was read.
       db.update(schema.pullRequests)
@@ -291,7 +304,9 @@ export class GitHubPoller {
             const polled = recordPoll(tx, row.id, seen, opts, step, readJobState(tx, row.jobId));
             return { gate: polled, reworked: true };
           }
-          const triggers = recordFeedback(tx, pr, unseenFeedback(tx, row.id, feedback), {
+          const stillHeld = heldOnSecret(state);
+          const news = stillHeld ? [] : unseenFeedback(tx, row.id, feedback);
+          const triggers = recordFeedback(tx, pr, news, {
             redact: this.deps.redact,
             now: opts.now,
             actor: POLLER,
@@ -307,6 +322,7 @@ export class GitHubPoller {
           // Feedback goes first; a move it left is caught by a poll after the update.
           const merging =
             !reworked &&
+            !stillHeld &&
             moved !== undefined &&
             startBaseMergeIn(tx, state, step, {
               taskId: pr.taskId,
@@ -327,6 +343,29 @@ export class GitHubPoller {
       gate = recorded.gate;
     }
     if (seen.state === 'open') await this.updateBody(row.id, gate, seen.checks);
+  }
+
+  /**
+   * Scans the PR's head if the rules changed since its last scan, and holds
+   * the merge when that doesn't pass. `true` when this poll stops here.
+   */
+  private async heldAfterScan(row: PullRequestRow): Promise<boolean> {
+    const { db, scan } = this.deps;
+    const before = readJobState(db, row.jobId);
+    if (heldOnSecret(before) || rechecking(db, before)) return false;
+    const blocker = await scanOpenPullRequest(scan, row);
+    if (blocker === undefined) return false;
+    if (this.deps.crashAt === 'secret_scan.after_published') process.kill(process.pid, 'SIGKILL');
+    changeJob(
+      db,
+      { jobId: row.jobId, expectedVersion: 'current', actor: POLLER },
+      (tx, state, step) => {
+        if (latestStageRun(state, 'merge_approval')?.state !== 'waiting_human') return;
+        holdMergeOnSecret(tx, state, step, blocker, POLLER);
+      },
+    );
+    this.deps.onCommit();
+    return true;
   }
 
   /**
