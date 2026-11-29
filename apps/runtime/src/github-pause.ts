@@ -16,14 +16,14 @@ import { appendEvent, schema, type FactoryDb } from '@factory/db';
 import type { GitHubPause } from '@factory/domain';
 import type { RateLimitGate } from '@factory/github';
 import { eq } from 'drizzle-orm';
+import type { Clock } from './clock.js';
 
 const ID = 'github';
 const ACTOR = 'system:github';
-/** setTimeout's longest delay; a later reset is checked again then. */
-const MAX_TIMER_MS = 2 ** 31 - 1;
 
 export interface GitHubPauseDeps {
   db: FactoryDb;
+  clock: Clock;
   /** After the pause started, moved or ended (committed). */
   onChange: () => void;
   log: (message: string) => void;
@@ -32,7 +32,7 @@ export interface GitHubPauseDeps {
 export class GitHubPauseGate implements RateLimitGate {
   /** The committed row's pause: read on every GitHub request, so kept in memory (one writer). */
   private pause: GitHubPause | null;
-  private timer: NodeJS.Timeout | undefined;
+  private cancelAlarm: (() => void) | undefined;
   private closed = false;
 
   constructor(private readonly deps: GitHubPauseDeps) {
@@ -62,7 +62,7 @@ export class GitHubPauseGate implements RateLimitGate {
 
   close(): void {
     this.closed = true;
-    clearTimeout(this.timer);
+    this.cancelAlarm?.();
   }
 
   /** The pause in force (for `status` and the dashboard), or null. */
@@ -79,10 +79,10 @@ export class GitHubPauseGate implements RateLimitGate {
   limited(limit: { status: number; resetAt: string }): void {
     if (this.closed) return;
     const reset = Date.parse(limit.resetAt);
-    if (!Number.isFinite(reset) || reset <= Date.now()) return; // already over: nothing to wait for
+    if (!Number.isFinite(reset) || reset <= this.deps.clock.now()) return; // already over: nothing to wait for
     const before = this.pause;
     if (before !== null && reset <= Date.parse(before.pausedUntil)) return; // within the pause in force
-    const now = new Date().toISOString();
+    const now = new Date(this.deps.clock.now()).toISOString();
     const next: GitHubPause = {
       pausedUntil: new Date(reset).toISOString(),
       pausedAt: before?.pausedAt ?? now,
@@ -128,25 +128,22 @@ export class GitHubPauseGate implements RateLimitGate {
   }
 
   private schedule(): void {
-    clearTimeout(this.timer);
+    this.cancelAlarm?.();
     if (this.closed || this.pause === null) return;
-    const wait = Date.parse(this.pause.pausedUntil) - Date.now();
-    if (wait <= 0) {
+    const resetAt = Date.parse(this.pause.pausedUntil);
+    if (resetAt <= this.deps.clock.now()) {
       this.resume();
       return;
     }
-    this.timer = setTimeout(
-      () => {
-        this.schedule();
-      },
-      Math.min(wait, MAX_TIMER_MS),
-    );
+    this.cancelAlarm = this.deps.clock.alarm(resetAt, () => {
+      this.schedule();
+    });
   }
 
   private resume(): void {
     const ended = this.pause;
     if (ended === null) return;
-    const now = new Date().toISOString();
+    const now = new Date(this.deps.clock.now()).toISOString();
     this.deps.db.transaction((tx) => {
       tx.update(schema.githubState)
         .set({ pausedUntil: null, pausedAt: null, pauseStatus: null, updatedAt: now })

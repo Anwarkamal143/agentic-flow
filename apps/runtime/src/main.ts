@@ -39,6 +39,7 @@ import {
   type Billing,
 } from '@factory/domain';
 import { GitHubPort, TokenSource } from '@factory/github';
+import { clockFromEnv } from './clock.js';
 import { createApp, type RuntimeStatus } from './app.js';
 import { InboxService } from './inbox.js';
 import { ArtifactStore } from './artifacts.js';
@@ -79,6 +80,11 @@ function fail(message: string): never {
 const leaseKnobs = parseLeaseKnobs(process.env);
 if (!leaseKnobs.ok) fail(leaseKnobs.error);
 applyLeaseKnobs(leaseKnobs.knobs);
+
+/** The clock of the long waits; a scenario may move it (ADR-0091). */
+const clockChoice = clockFromEnv(process.env);
+if (!clockChoice.ok) fail(clockChoice.error);
+const { clock } = clockChoice;
 
 const home = resolveHome();
 const config = (() => {
@@ -275,6 +281,7 @@ const scheduler = new StageScheduler({
 // A rate limit pauses every GitHub call until the reset (ADR-0045).
 const githubPause = new GitHubPauseGate({
   db: database.db,
+  clock,
   onChange: () => {
     notify();
     poller.wake();
