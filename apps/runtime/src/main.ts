@@ -445,6 +445,7 @@ const app = createApp({
     githubPort,
     // A contract step's follow-up Job (#110): created with the decision, by its decider.
     (tx, input, opts) => jobs.createIn(tx, input, opts),
+    { db: database.db, knownSecrets: redaction.known, onCommit: notify },
   ),
   artifacts,
   logs: (jobId) => jobLogs(database.db, artifacts, jobId),

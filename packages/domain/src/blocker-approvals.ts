@@ -160,6 +160,17 @@ const RESCAN: ApprovalOption = {
   agentProposed: false,
 };
 
+const REBUILD: ApprovalOption = {
+  id: 'rebuild',
+  label: 'Rebuild from a clean base',
+  description:
+    'Redo every Task listed here without the commits that hold the secret, in order, and build the unpublished Integration Branch again. Each new Attempt starts in a new Worktree from its clean base and is told only the rule and place, with no old diff, Session or files. It uses no Retry or Rework. Replaced approvals are marked invalidated. Old results, Worktrees and commits (under a quarantine ref) are kept. The decision names the version and every head shown. It is refused if anything changed or was published. Written to the audit log.',
+  agentProposed: false,
+};
+
+/** A secret Blocker Approval's options when its work can be rebuilt (ADR-0089). */
+export const REBUILD_OPTIONS: readonly ApprovalOption[] = [REBUILD, CANCEL_JOB];
+
 /** The Blocker reasons that open a Blocker Approval, with their options (§8.1). */
 const OPTIONS: Partial<Record<BlockerReason, readonly ApprovalOption[]>> = {
   rework_cap_reached: [GRANT, REPLAN, CANCEL_JOB],
@@ -184,7 +195,8 @@ const OPTIONS: Partial<Record<BlockerReason, readonly ApprovalOption[]>> = {
   integration_rewrite: [FORCE_PUSH_WITH_LEASE, NEW_PR, CANCEL_JOB],
   // A permission, not the work (#108): a human fixes it and checks again.
   repository_not_writable: [RETRY_CHECK, CANCEL_JOB],
-  // There is no option to ignore a secret (ADR-0080).
+  // There is no option to ignore a secret (ADR-0080). `rebuild` is offered beside
+  // these, with what it would undo, when that is possible (ADR-0089).
   secret_found: [CANCEL_JOB],
   secret_found_approved: [CANCEL_JOB],
   secret_exposed: [CANCEL_JOB],

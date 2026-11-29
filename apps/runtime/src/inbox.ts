@@ -57,6 +57,7 @@ import { requestPullRequestChanges } from './pr-feedback.js';
 import { currentSpec } from './criteria.js';
 import { changeJob, stepTask, type StageRunStepper } from './engine.js';
 import { ApiFailure } from './errors.js';
+import type { SecretScanDeps } from './secret-scan.js';
 import {
   bumpItem,
   ItemDecisions,
@@ -103,17 +104,16 @@ export class InboxService {
     /** The configured Harness's billing, for the estimate; `null` when it has none. */
     private readonly billing: Billing | null,
     /** The Job cancel operation (`JobService.cancel`), for a Blocker Approval's "cancel the Job". */
-    cancelJob: (jobId: string, input: CancelJobInput) => Promise<unknown> = () =>
-      Promise.reject(new Error('no cancel operation configured')),
+    cancelJob: (jobId: string, input: CancelJobInput) => Promise<unknown>,
     /** GitHub, for a Blocker Approval's `rerun_checks` and `reopen_pr`; `null` without one. */
-    github: BlockerGitHub | null = null,
+    github: BlockerGitHub | null,
     /** Job creation in a transaction, for a contract step's follow-up Job (#110). */
-    private readonly createJob: CreateJobIn = () => {
-      throw new Error('no Job creation configured');
-    },
+    private readonly createJob: CreateJobIn,
+    /** The secret-scan Gate, for a Blocker Approval's `rebuild` (ADR-0089). */
+    scan: SecretScanDeps,
   ) {
     this.decisions = new ItemDecisions(db, artifacts, onCommit, cancelJob);
-    this.blockers = new BlockerDecisions(this.decisions, github);
+    this.blockers = new BlockerDecisions(this.decisions, github, scan);
   }
 
   /** Open items not deferred, oldest first; `all` lists every item. */
@@ -712,6 +712,7 @@ export class InboxService {
       why: row.why,
       options: ApprovalOptionSchema.array().parse(JSON.parse(row.optionsJson)),
       recommended: row.recommended,
+      rebuild: row.rebuildJson === null ? null : (JSON.parse(row.rebuildJson) as unknown),
       evidence: JSON.parse(row.evidenceJson) as unknown,
       state: row.state,
       deferred: row.deferred,

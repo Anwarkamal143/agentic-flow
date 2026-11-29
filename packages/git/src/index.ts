@@ -678,6 +678,29 @@ export async function remoteBranchHead(
 }
 
 /**
+ * The branches of the remote `url` that match `pattern` (a glob under
+ * `refs/heads/`), each with the commit it points at. Nothing is fetched. Runs
+ * with the runtime's environment, so git's own credentials work, and no hooks.
+ */
+export async function remoteBranches(
+  repo: string,
+  url: string,
+  pattern: string,
+): Promise<Map<string, string>> {
+  const prefix = 'refs/heads/';
+  const out = await git(['-C', repo, ...NO_HOOKS, 'ls-remote', url, prefix + pattern]);
+  return new Map(
+    out
+      .split('\n')
+      .filter((line) => line !== '')
+      .map((line): [string, string] => {
+        const [sha = '', ref = ''] = line.split('\t');
+        return [ref.slice(prefix.length), sha];
+      }),
+  );
+}
+
+/**
  * Fetches `branch` of the remote `url` into `repo`'s object store (no ref is
  * written but `FETCH_HEAD`) and returns the commit it points at; `undefined`
  * when the remote has no such branch. Runs with the runtime's environment, so

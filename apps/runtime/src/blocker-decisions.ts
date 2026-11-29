@@ -52,6 +52,8 @@ import { approveIntegrationRewrite } from './pull-request.js';
 import { startRecheckedRepositories } from './recheck.js';
 import { stopIfAlive, worktreeStatus } from './recovery.js';
 import { grantReplanIn } from './replan.js';
+import { decideRebuild } from './secret-rebuild.js';
+import type { SecretScanDeps } from './secret-scan.js';
 import { grantRespecificationIn } from './spec-route.js';
 import { requireWorktree } from './worktree.js';
 
@@ -65,6 +67,7 @@ export class BlockerDecisions {
   constructor(
     private readonly decisions: ItemDecisions,
     private readonly github: BlockerGitHub | null,
+    private readonly scan: SecretScanDeps,
   ) {}
 
   /**
@@ -91,6 +94,8 @@ export class BlockerDecisions {
       case 'retry_check':
         this.retryCheck(item, input, actor);
         return;
+      case 'rebuild':
+        return decideRebuild(this.decisions, this.scan, item, input, actor);
       case 'rescan':
         this.decisions.decideOnly(item, input, actor, null, (tx, state, step) => {
           applyRescan(tx, { item, actor }, state, step);

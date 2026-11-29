@@ -117,7 +117,24 @@ export function startIntegration(
     .filter((repo) => !held.includes(repo.id) && !integrated.includes(repo.id))
     .map((repo) => ({ id: repo.id, planTasks: planTasksOf(tx, jobId, repo.id) }))
     .filter((repo) => repo.planTasks.length > 0);
-  if (toIntegrate.length === 0) {
+  // An Integration Task waiting for an approved rebuild of its Plan Tasks (ADR-0089).
+  const rebuilt = tx
+    .select()
+    .from(schema.tasks)
+    .where(
+      and(
+        eq(schema.tasks.jobId, jobId),
+        eq(schema.tasks.kind, 'integration'),
+        eq(schema.tasks.planArtifactId, plan.id),
+        eq(schema.tasks.state, 'pending'),
+      ),
+    )
+    .all()
+    .filter((t) => !held.includes(t.repositoryId));
+  for (const task of rebuilt) {
+    stepTask(tx, { jobId, actor }, task, 'ready', { reason: 'dependencies_approved' });
+  }
+  if (toIntegrate.length === 0 && rebuilt.length === 0) {
     const reason = 'the Repository checked again is still held: there is nothing new to integrate';
     step(integration, 'skipped', { reason });
     const review = latestStageRun(state, 'integration_review');

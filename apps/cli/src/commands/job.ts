@@ -512,6 +512,11 @@ function writeAttempts(
       `  ${task?.key ?? a.taskId} attempt ${String(a.n)}  ${a.state}` +
         (a.cause === 'rework' ? ' [rework]' : '') +
         (a.cause === 'merge' ? ' [merge: the factory merged, no Harness ran]' : '') +
+        (a.cause === 'rescan' ? ' [rescan: only the factory checks ran again]' : '') +
+        (a.cause === 'rebuild' ? ' [rebuild: from a clean base, approved by a human]' : '') +
+        (a.cause === 'rebuild_merge'
+          ? ' [rebuild: the factory merged again, no Harness ran]'
+          : '') +
         (a.cause === 'base_merge'
           ? ' [base merge: the factory merged the moved default branch in, no Harness ran]'
           : '') +

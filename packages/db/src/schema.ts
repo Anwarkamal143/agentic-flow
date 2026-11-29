@@ -311,6 +311,12 @@ export const tasks = sqliteTable(
      * Cleared once the `foreign_push` Attempt that adopts it is recorded.
      */
     foreignRewriteApprovedSha: text('foreign_rewrite_approved_sha'),
+    /**
+     * The Inbox Item whose approved rebuild this Task's next Attempt carries out
+     * (ADR-0089): from its clean base, in a new Worktree. Cleared in the
+     * transaction that records that Attempt, so a crash before then starts it again.
+     */
+    rebuildApprovalId: text('rebuild_approval_id'),
     version: integer('version').notNull(),
   },
   // A key is unique within its Plan: a replaced Plan's Task may share a key with the new one (ADR-0019).
@@ -428,7 +434,7 @@ export const leases = sqliteTable(
   (t) => [primaryKey({ columns: [t.resourceKind, t.resourceId] })],
 );
 
-/** A Worktree of a Factory Clone, for one Task. */
+/** A Worktree of a Factory Clone, for one Task. A rebuilt Task has several (ADR-0089). */
 export const worktrees = sqliteTable(
   'worktrees',
   {
@@ -450,7 +456,7 @@ export const worktrees = sqliteTable(
     portBase: integer('port_base').notNull(),
     createdAt: text('created_at').notNull(),
   },
-  (t) => [uniqueIndex('worktrees_task').on(t.taskId), uniqueIndex('worktrees_path').on(t.path)],
+  (t) => [index('worktrees_task').on(t.taskId), uniqueIndex('worktrees_path').on(t.path)],
 );
 
 /** One factory-run verification command, against one `(head_sha, base_sha)`. */
@@ -665,6 +671,8 @@ export const approvals = sqliteTable(
     why: text('why').notNull(),
     /** JSON array of `InboxQuestion`: a `question` item's (agent-proposed, redacted) or a `cleanup` item's (the factory's, ADR-0043); null otherwise. */
     questionsJson: text('questions_json'),
+    /** What its `rebuild` option would undo (`RebuildPreview`, ADR-0089); null when it offers none. */
+    rebuildJson: text('rebuild_json'),
     /** JSON array of `ApprovalOption`. */
     optionsJson: text('options_json').notNull(),
     recommended: text('recommended'),

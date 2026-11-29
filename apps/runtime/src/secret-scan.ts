@@ -72,41 +72,11 @@ export async function scanForSecrets(
   deps: SecretScanDeps,
   input: SecretScanInput,
 ): Promise<SecretScan> {
-  const known = [...deps.knownSecrets()];
-  const matches: SecretMatch[] = [];
-  let remoteBaseSha: string | null = null;
-  let error: string | null = null;
-  try {
-    const repo = deps.db
-      .select()
-      .from(schema.repositories)
-      .where(eq(schema.repositories.id, input.repositoryId))
-      .get();
-    if (repo === undefined) throw new Error(`no Repository ${input.repositoryId}`);
-    // A Job from before this Gate may not have fetched since.
-    remoteBaseSha = repo.fetchedBaseSha ?? (await fetchBase(deps.db, repo)) ?? null;
-    if (remoteBaseSha === null) {
-      throw new Error(`the Factory Clone has no ${repo.defaultBranch} to leave out`);
-    }
-    for await (const commit of readAddedCommits(repo.clonePath, input.headSha, remoteBaseSha)) {
-      const at = (rule: string, rest: Omit<SecretMatch, 'rule' | 'commit'>) =>
-        matches.push({ rule, commit: commit.sha, ...rest });
-      for (const { rule } of addedSecrets(commit.raw, [], known)) {
-        at(rule, { where: 'message', path: null, line: null });
-      }
-      for (const file of commit.files) {
-        const inName = file.parents.length === 0 ? addedSecrets(file.path, [], known) : [];
-        for (const { rule } of inName) at(rule, { where: 'file_name', path: null, line: null });
-        for (const { rule, line } of addedSecrets(file.content, file.parents, known)) {
-          // A path that holds a secret itself is never shown.
-          const path = addedSecrets(file.path, [], known).length === 0 ? file.path : null;
-          at(rule, { where: 'file', path, line });
-        }
-      }
-    }
-  } catch (err) {
-    error = err instanceof Error ? err.message : String(err);
-  }
+  const { matches, remoteBaseSha, rulesVersion, error } = await findSecrets(
+    deps,
+    input.repositoryId,
+    input.headSha,
+  );
   const scan: SecretScan = {
     id: newId('scan'),
     ...{ jobId: input.jobId, taskId: input.taskId, attemptId: input.attemptId },
@@ -114,7 +84,7 @@ export async function scanForSecrets(
     headSha: input.headSha,
     baseSha: input.baseSha,
     remoteBaseSha,
-    rulesVersion: secretScanVersion(known),
+    rulesVersion,
     // A match is certain even when the rest couldn't be read.
     status: matches.length > 0 ? 'found' : error === null ? 'passed' : 'failed',
     matches: matches.slice(0, MAX_STORED_MATCHES),
@@ -141,6 +111,58 @@ export async function scanForSecrets(
   );
   deps.onCommit();
   return scan;
+}
+
+/**
+ * Every secret in the commits `headSha` adds to the fetched base, and why the
+ * search stopped, if it did. Records nothing.
+ */
+export async function findSecrets(
+  deps: Omit<SecretScanDeps, 'onCommit'>,
+  repositoryId: string,
+  headSha: string,
+): Promise<{
+  matches: SecretMatch[];
+  remoteBaseSha: string | null;
+  rulesVersion: string;
+  error: string | null;
+}> {
+  const known = [...deps.knownSecrets()];
+  const matches: SecretMatch[] = [];
+  let remoteBaseSha: string | null = null;
+  let error: string | null = null;
+  try {
+    const repo = deps.db
+      .select()
+      .from(schema.repositories)
+      .where(eq(schema.repositories.id, repositoryId))
+      .get();
+    if (repo === undefined) throw new Error(`no Repository ${repositoryId}`);
+    // A Job from before this Gate may not have fetched since.
+    remoteBaseSha = repo.fetchedBaseSha ?? (await fetchBase(deps.db, repo)) ?? null;
+    if (remoteBaseSha === null) {
+      throw new Error(`the Factory Clone has no ${repo.defaultBranch} to leave out`);
+    }
+    for await (const commit of readAddedCommits(repo.clonePath, headSha, remoteBaseSha)) {
+      const at = (rule: string, rest: Omit<SecretMatch, 'rule' | 'commit'>) =>
+        matches.push({ rule, commit: commit.sha, ...rest });
+      for (const { rule } of addedSecrets(commit.raw, [], known)) {
+        at(rule, { where: 'message', path: null, line: null });
+      }
+      for (const file of commit.files) {
+        const inName = file.parents.length === 0 ? addedSecrets(file.path, [], known) : [];
+        for (const { rule } of inName) at(rule, { where: 'file_name', path: null, line: null });
+        for (const { rule, line } of addedSecrets(file.content, file.parents, known)) {
+          // A path that holds a secret itself is never shown.
+          const path = addedSecrets(file.path, [], known).length === 0 ? file.path : null;
+          at(rule, { where: 'file', path, line });
+        }
+      }
+    }
+  } catch (err) {
+    error = err instanceof Error ? err.message : String(err);
+  }
+  return { matches, remoteBaseSha, rulesVersion: secretScanVersion(known), error };
 }
 
 /**

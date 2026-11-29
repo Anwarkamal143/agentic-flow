@@ -42,8 +42,10 @@ export type TaskState = z.infer<typeof TaskStateSchema>;
 
 /** Allowed Task transitions. Everything else is refused by the engine. */
 export const TASK_TRANSITIONS: Readonly<Record<TaskState, readonly TaskState[]>> = {
+  // `→ pending` (and `approved → ready`): a human approved rebuilding work that holds a
+  // secret, and the Task waits for its dependencies to be rebuilt, or starts (ADR-0089).
   pending: ['ready', 'cancelled'],
-  ready: ['claimed', 'cancelled'],
+  ready: ['claimed', 'pending', 'cancelled'],
   // `claimed → ready`: recovery gives back a claim whose Attempt never started.
   claimed: ['running', 'ready', 'failed', 'blocked', 'cancelled'],
   // `→ ready` from an Attempt in progress: recovery requeues it as a Retry.
@@ -63,8 +65,8 @@ export const TASK_TRANSITIONS: Readonly<Record<TaskState, readonly TaskState[]>>
   // longer holds); its approved head stays on record (ADR-0029).
   // `→ changes_requested`: feedback on the open PR sends the approved Integration Task back
   // for Rework on the Integration Branch (#60, ADR-0039); the runtime allows it for that Task only.
-  approved: ['integrated', 'changes_requested', 'cancelled'],
-  blocked: ['ready', 'cancelled'],
+  approved: ['integrated', 'changes_requested', 'pending', 'ready', 'cancelled'],
+  blocked: ['ready', 'pending', 'cancelled'],
   integrated: [],
   failed: [],
   cancelled: [],
@@ -87,13 +89,15 @@ export function initialTaskState(dependsOn: readonly string[]): TaskState {
  * `passed`: every Gate passed and the Task is approved. `failed`: see the exit
  * reason. `needs_decision`: it ended asking a human (ADR-0023); its Task
  * waits, and the answer starts a fresh Attempt. `interrupted` and `cancelled`
- * are set by recovery and cancellation.
+ * are set by recovery and cancellation. `invalidated`: it had passed, but a
+ * rebuild replaced its work (ADR-0089); it is kept and never counts again.
  */
 export const AttemptStateSchema = z.enum([
   'running',
   'verifying',
   'in_review',
   'passed',
+  'invalidated',
   'failed',
   'needs_decision',
   'interrupted',
@@ -152,6 +156,9 @@ export type AttemptExitReason = z.infer<typeof AttemptExitReasonSchema>;
  * verifies and reviews it like its own; no Harness runs (ADR-0042).
  * `rescan`: a human asked to repeat a secret scan that couldn't finish: the
  * factory's own checks run again on the same work, with no developer Run (ADR-0088).
+ * `rebuild`: a human approved rebuilding work that holds a secret, from a clean
+ * base in a new Worktree; `rebuild_merge`: the same for the Integration Branch,
+ * merged again by the factory with no Harness (ADR-0089).
  */
 export const AttemptCauseSchema = z.enum([
   'initial',
@@ -162,6 +169,8 @@ export const AttemptCauseSchema = z.enum([
   'base_merge',
   'foreign_push',
   'rescan',
+  'rebuild',
+  'rebuild_merge',
 ]);
 export type AttemptCause = z.infer<typeof AttemptCauseSchema>;
 
@@ -171,7 +180,8 @@ export type AttemptCause = z.infer<typeof AttemptCauseSchema>;
  * answer Attempt, which `max_questions` caps instead, a base merge, which
  * the default branch moving caused, not a verdict on the work (ADR-0041), and
  * a foreign push, which someone else's commits caused (ADR-0042), and a
- * rescan, which repeats only the factory's checks (ADR-0088). Pure.
+ * rescan, which repeats only the factory's checks (ADR-0088), and a rebuild a
+ * human approved (ADR-0089). Pure.
  */
 export function attemptsCountedForRework(attempts: readonly { cause: AttemptCause }[]): number {
   return attempts.filter((a) => !UNCOUNTED.has(a.cause)).length;
@@ -183,6 +193,8 @@ const UNCOUNTED = new Set<AttemptCause>([
   'base_merge',
   'foreign_push',
   'rescan',
+  'rebuild',
+  'rebuild_merge',
 ]);
 
 /** How far a usage value can be trusted (ARCHITECTURE §13). */

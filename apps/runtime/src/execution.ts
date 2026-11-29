@@ -162,6 +162,12 @@ import {
   passedAttemptOf,
 } from './base-change.js';
 import { blockOnForeignRewrite } from './foreign-push.js';
+import {
+  offerRebuild,
+  previewRebuild,
+  quarantineBranch,
+  rebuildFinding,
+} from './secret-rebuild.js';
 import { frozenRepositoryConfig } from './repositories.js';
 import {
   fetchBase,
@@ -199,7 +205,12 @@ const TIER: SecurityTier = 'local';
 /** A merge Attempt's `harness_id`: the factory merged, no Harness ran (ADR-0034). */
 const MERGE_HARNESS_ID = 'factory';
 /** The Attempts the factory makes itself, with no Harness: verified again in place when interrupted. */
-const FACTORY_MADE = new Set<AttemptCause>(['merge', 'base_merge', 'foreign_push']);
+const FACTORY_MADE = new Set<AttemptCause>([
+  'merge',
+  'base_merge',
+  'foreign_push',
+  'rebuild_merge',
+]);
 /** A merge Attempt sends no prompt: its template is recorded as none. */
 const MERGE_TEMPLATE = { id: 'none', hash: 'none' };
 
@@ -292,6 +303,20 @@ type TaskRow = typeof schema.tasks.$inferSelect;
 
 /** What the setup step found (ADR-0047). */
 type SetupStep = { kind: 'ready' } | { kind: 'stopped' } | { kind: 'failed'; detail: string };
+
+/** The Finding of a secret scan: rules and places, never a value. */
+function secretFinding(attempt: { id: string; n: number }, problem: string): AttemptFinding {
+  return gateFinding(attempt, 'secret_scan', problem, {
+    why: 'a secret in any commit stays in git history, even when a later commit deletes it',
+    recommendation:
+      'never write a secret to a file, a file name or a commit message: read it from the environment, and generate fake ones when tests run',
+  });
+}
+
+/** The approved rebuild is carried out by the Attempt recorded in this transaction. */
+function clearRebuild(tx: Tx, taskId: string): void {
+  tx.update(schema.tasks).set({ rebuildApprovalId: null }).where(eq(schema.tasks.id, taskId)).run();
+}
 
 function scanFailedOutcome(
   scan: Pick<SecretScan, 'status' | 'matches' | 'matchCount' | 'error'>,
@@ -704,14 +729,20 @@ export class TaskScheduler {
       throw new Error(`Task ${taskId} has no Job or Repository`);
 
     // The Task's earlier Attempt, if any: this one is then Rework, in the same Worktree.
-    const previous = db
+    const latest = db
       .select()
       .from(schema.attempts)
       .where(eq(schema.attempts.taskId, taskId))
       .orderBy(desc(schema.attempts.n))
       .get();
+    // An approved rebuild starts over (ADR-0089): nothing of the earlier Attempts reaches this one.
+    const replaced =
+      latest === undefined || task.rebuildApprovalId === null
+        ? undefined
+        : { ...latest, approvalId: task.rebuildApprovalId };
+    const previous = replaced === undefined ? latest : undefined;
     // Before the first Attempt, the factory checks it can deliver to the Repository (#108).
-    if (previous === undefined) {
+    if (latest === undefined) {
       const writable = await checkWritable(repo, this.opts.github);
       if (writable.kind === 'not_writable') {
         // The exact reason, never an Attempt (ADR-0068): a human fixes it and checks again.
@@ -725,7 +756,8 @@ export class TaskScheduler {
     }
     // The Integration Task's first Attempt merges and verifies; no Harness runs (ADR-0034).
     if (task.kind === 'integration' && previous === undefined) {
-      await this.runMerge(harness, { task, definition, job, repo, n: 1 }, slot);
+      const n = (latest?.n ?? 0) + 1;
+      await this.runMerge(harness, { task, definition, job, repo, n, replaced }, slot);
       return;
     }
     // The default branch moved under the approved Integration Branch: merge it in (ADR-0041).
@@ -740,7 +772,7 @@ export class TaskScheduler {
     }
     const clone = repo.clonePath;
     const attemptId = newId('att');
-    const n = (previous?.n ?? 0) + 1;
+    const n = (latest?.n ?? 0) + 1;
     // A Retry redoes an interrupted Attempt, and an answer Attempt goes on from one that
     // asked: both carry its packet's Findings, none of its own (it raised none).
     // A merge Attempt interrupted before its Gates finished is verified again in its own
@@ -760,7 +792,9 @@ export class TaskScheduler {
     const rescan = scanFailed && !remerge ? previous : undefined;
     const cause: AttemptCause =
       previous === undefined
-        ? 'initial'
+        ? replaced === undefined
+          ? 'initial'
+          : 'rebuild'
         : remerge
           ? AttemptCauseSchema.parse(previous.cause)
           : rescan !== undefined
@@ -772,7 +806,9 @@ export class TaskScheduler {
                 : 'rework';
     const priorFindings =
       previous === undefined
-        ? []
+        ? replaced === undefined
+          ? []
+          : [secretFinding(replaced, rebuildFinding(db, replaced.approvalId))]
         : cause === 'retry' || cause === 'answer' || cause === 'rescan'
           ? TaskPacketSchema.parse(JSON.parse(previous.packetJson)).context.priorFindings
           : attemptFindings(db, previous);
@@ -811,6 +847,13 @@ export class TaskScheduler {
         this.opts.onCommit();
         return;
       }
+      // Approved work can turn out to hold a secret, so nothing starts on top of it (ADR-0088).
+      if (
+        base.dependencies.length > 0 &&
+        !(await this.scanBase({ job, task, repo, baseSha: base.sha }))
+      ) {
+        return;
+      }
       const at = taskWorktree({
         workspaceRoot: this.opts.workspaceRoot,
         repositoryId: repo.id,
@@ -821,6 +864,8 @@ export class TaskScheduler {
       worktree = {
         id: newId('wt'),
         ...at,
+        // A new directory for each try: one a crash left is never reused, nor deleted.
+        path: replaced === undefined ? at.path : `${at.path}-rebuild-${attemptId}`,
         baseSha: base.sha,
         reused: false,
         dependencies: base.dependencies,
@@ -868,9 +913,15 @@ export class TaskScheduler {
         rmSync(join(path, dirname(RESULT_FILE)), { recursive: true, force: true });
       } else {
         mkdirSync(dirname(path), { recursive: true });
-        await addWorktree({ repo: clone, path, branch, startSha: baseSha });
+        if (replaced !== undefined) await quarantineBranch(clone, branch, replaced.id);
+        const resetBranch = replaced !== undefined;
+        await addWorktree({ repo: clone, path, branch, startSha: baseSha, resetBranch });
       }
     });
+
+    if (replaced !== undefined && this.opts.crashAt === 'rebuild.after_worktree') {
+      process.kill(process.pid, 'SIGKILL');
+    }
 
     const portBase = changeJob(
       db,
@@ -881,6 +932,7 @@ export class TaskScheduler {
           expiresAt: leaseExpiry(),
         });
         const now = new Date().toISOString();
+        clearRebuild(tx, taskId);
         if (worktree.reused) {
           tx.update(schema.worktrees)
             .set({ portBase: base })
@@ -1048,11 +1100,14 @@ export class TaskScheduler {
       job: typeof schema.jobs.$inferSelect;
       repo: typeof schema.repositories.$inferSelect;
       n: number;
+      /** The newest Attempt an approved rebuild replaces (ADR-0089). */
+      replaced: { id: string } | undefined;
     },
     slot: Slot,
   ): Promise<void> {
     const { db } = this.opts;
-    const { task, definition, job, repo, n } = input;
+    const { task, definition, job, repo, n, replaced } = input;
+    const cause: AttemptCause = replaced === undefined ? 'merge' : 'rebuild_merge';
     const clone = repo.clonePath;
     const attemptId = newId('att');
     // Named by the Attempt too: a directory a crash left before its row was written never
@@ -1079,7 +1134,10 @@ export class TaskScheduler {
       mkdirSync(dirname(at.path), { recursive: true });
       // A rebuild after a Replan: the cancelled Integration Task's Worktree lets go of the
       // branch (detached at the same commit; every Attempt head stays at its pinned ref).
-      const detached = await releaseBranch(clone, at.branch);
+      const detached =
+        replaced === undefined
+          ? await releaseBranch(clone, at.branch)
+          : await quarantineBranch(clone, at.branch, replaced.id);
       await addWorktree({
         repo: clone,
         path: at.path,
@@ -1099,6 +1157,9 @@ export class TaskScheduler {
       );
       this.opts.onCommit();
       return;
+    }
+    if (replaced !== undefined && this.opts.crashAt === 'rebuild.after_merge') {
+      process.kill(process.pid, 'SIGKILL');
     }
     const { baseSha, headSha } = built;
     const worktreeId = newId('wt');
@@ -1127,6 +1188,7 @@ export class TaskScheduler {
           expiresAt: leaseExpiry(),
         });
         const now = new Date().toISOString();
+        clearRebuild(tx, task.id);
         tx.insert(schema.worktrees)
           .values({
             id: worktreeId,
@@ -1167,7 +1229,7 @@ export class TaskScheduler {
             id: attemptId,
             taskId: task.id,
             n,
-            cause: 'merge',
+            cause,
             // The factory merged; verification runs under the Tier 0 guardrail like any Attempt's.
             state: 'verifying',
             harnessId: MERGE_HARNESS_ID,
@@ -1193,7 +1255,7 @@ export class TaskScheduler {
           payload: {
             taskId: task.id,
             n,
-            cause: 'merge',
+            cause,
             harnessId: MERGE_HARNESS_ID,
             tier: TIER,
             worktreeId,
@@ -2127,9 +2189,64 @@ export class TaskScheduler {
       state: 'failed',
       exitReason: 'secret_found',
       detail: blocker.detail,
-      findings: [gateFinding({ id: attemptId, n }, 'secret_scan', blocker.detail)],
+      findings: [secretFinding({ id: attemptId, n }, blocker.detail)],
       blocker,
+      rebuild:
+        stage === 'pushed' ? null : await previewRebuild(this.scanDeps, ctx.job.id, ctx.task.id),
     };
+  }
+
+  /**
+   * Scans the Dependency Base a Task would start from. `false`: it did not
+   * pass, so the claimed Task is blocked with no Attempt or Worktree.
+   */
+  private async scanBase(input: {
+    job: typeof schema.jobs.$inferSelect;
+    task: TaskRow;
+    repo: typeof schema.repositories.$inferSelect;
+    baseSha: string;
+  }): Promise<boolean> {
+    const { db } = this.opts;
+    const { job, task, repo, baseSha } = input;
+    const scan = await scanForSecrets(this.scanDeps, {
+      ...{ jobId: job.id, taskId: task.id, attemptId: null },
+      purpose: 'approval',
+      repositoryId: repo.id,
+      ...{ headSha: baseSha, baseSha },
+    });
+    if (scan.status === 'passed') return true;
+    const found = scan.status === 'found';
+    const stage = found ? await secretStageOf(db, scan, repo.id) : 'approved';
+    const preview =
+      found && stage !== 'pushed' ? await previewRebuild(this.scanDeps, job.id, task.id) : null;
+    changeJob(
+      db,
+      { jobId: job.id, expectedVersion: 'current', actor: ACTOR },
+      (tx, state, step) => {
+        const blocker: Blocker = {
+          ...secretBlocker(scan, stage),
+          taskId: task.id,
+          attemptId: task.id,
+          createdAt: new Date().toISOString(),
+        };
+        stepTask(
+          tx,
+          { jobId: job.id, actor: ACTOR },
+          requireTask(tx, task.id, 'claimed'),
+          'blocked',
+          {
+            reason: blocker.reason,
+            payload: { scanId: scan.id, baseSha },
+            blocker,
+          },
+        );
+        offerRebuild(tx, task.id, preview);
+        releaseAttemptTokens(tx, task.id, undefined);
+        settleExecution(tx, state, step);
+      },
+    );
+    this.opts.onCommit();
+    return false;
   }
 
   /** A passed scan of exactly these SHAs, with the current rules, is a condition of every approval. */
@@ -3473,6 +3590,7 @@ function endAttempt(
           ? stepTask(tx, op, task, 'changes_requested', { reason, payload })
           : task;
       stepTask(tx, op, from, 'blocked', { reason: blocker.reason, payload, blocker });
+      if (outcome.rebuild !== undefined) offerRebuild(tx, taskId, outcome.rebuild);
     }
   }
   const worktree = requireWorktree(tx, input.worktreeId);

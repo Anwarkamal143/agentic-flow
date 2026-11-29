@@ -79,6 +79,7 @@ pnpm factory <cmd> # run the built CLI: init | start | status | stop | doctor | 
                    #   | plan show <job> [--raw] | plan edit <job> --file <plan.json>
                    #   | plan request-changes <job> --feedback <text> | inbox [--all] | inbox show|defer|undefer <id> | inbox decide <id> <option> --expect-version <n>
                    #   | inbox answer <id> --answer [<q>=]<text>... | --file <answers.json> [--expect-version <n>]
+                   #   inbox decide <id> rebuild --expect-version <n> --head <task>=<sha|none>...   (work that holds a secret; inbox show prints the exact command)
                    #   job cancel prints the Job's cleanup Approval and its questions (answer it:
                    #   inbox answer <id> --answer worktrees=discard --answer pull_request=close --answer remote_branch=delete; unanswered keeps;
                    #   a multi-repo Job prefixes each key with the repo: --answer web.pull_request=close)

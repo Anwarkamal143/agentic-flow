@@ -21,6 +21,8 @@ const ACTOR = 'system:scheduler';
 export const CRASH_POINTS = [
   'attempt.after_inspect',
   'closure.after_report',
+  'rebuild.after_worktree',
+  'rebuild.after_merge',
   'pull_request.after_create',
   'pull_request.after_comment',
 ] as const;
@@ -33,7 +35,9 @@ export interface ClosureDeps {
   /**
    * Test-only fault injection: the runtime kills itself (SIGKILL) at this
    * point. Unset in normal use. `closure.after_report`: once the Delivery
-   * Report is recorded.
+   * Report is recorded. `rebuild.after_worktree` and `rebuild.after_merge`:
+   * git has the rebuilt Task's or Integration Branch's new Worktree, but its
+   * Attempt is not recorded yet (ADR-0089).
    */
   crashAt?: CrashPoint | undefined;
 }

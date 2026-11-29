@@ -30,6 +30,7 @@ import {
   type AttemptFinding,
   type AttemptState,
   type Blocker,
+  type RebuildPreview,
   type EvidenceVerdict,
   type GateRef,
   type ReviewPacket,
@@ -271,6 +272,8 @@ export interface AttemptOutcome {
   findings?: AttemptFinding[];
   /** The Blocker it ends on whatever the routing says: the secret-scan Gate's (ADR-0088). */
   blocker?: Pick<Blocker, 'kind' | 'reason' | 'detail' | 'requiredAction'>;
+  /** What a rebuild would undo, offered on that Blocker's Approval (ADR-0089). */
+  rebuild?: RebuildPreview | null;
 }
 
 /** The reviewer's proposal and what it was given, or why there is none. */

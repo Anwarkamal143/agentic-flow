@@ -61,6 +61,7 @@ import { ApiFailure } from './errors.js';
 import { integrationSources } from './integration.js';
 import { latestArtifact } from './plan-approval.js';
 import { openMergeApproval, publishedBranchNumber, skipMergeStages } from './merge-approval.js';
+import { offerRebuild, previewRebuild } from './secret-rebuild.js';
 import { scanForSecrets, secretStageOf, type SecretScanDeps } from './secret-scan.js';
 import { openBlockerItem } from './blocker-approvals.js';
 import { startRecheckedRepositories } from './recheck.js';
@@ -775,7 +776,10 @@ async function blockOnSecrets(
 ): Promise<void> {
   const { job, task, attempt, stageRunId, repo } = target;
   const jobId = job.id;
-  const stage = scan.status === 'found' ? await secretStageOf(deps.db, scan, repo.id) : 'approved';
+  const found = scan.status === 'found';
+  const stage = found ? await secretStageOf(deps.db, scan, repo.id) : 'approved';
+  const preview =
+    found && stage !== 'pushed' ? await previewRebuild(deps.scan, jobId, task.id) : null;
   changeJob(deps.db, { jobId, expectedVersion: 'current', actor: ACTOR }, (tx, state, step) => {
     const run = state.stageRuns.find((r) => r.id === stageRunId);
     if (run?.state !== 'running') return;
@@ -787,6 +791,7 @@ async function blockOnSecrets(
     };
     step(run, 'waiting_human', { blocker });
     openBlockerItem(tx, { jobId, actor: ACTOR }, task, blocker, { stageRunId: run.id });
+    offerRebuild(tx, task.id, preview);
   });
   deps.onCommit();
 }
