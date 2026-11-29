@@ -24,6 +24,8 @@
 
 `pnpm test`, build included, 967 of 967 tests passing each time: 269 s, 282 s and 279 s. CPU time went from 4,445 s to about 3,300 s.
 
+**Later runs (2026-11-29), with tests added since:** 313 s for 973 tests (`f0b5af2`, this change merged with ADR-0076's), a little over the 5-minute goal, then 294 s for 975 tests (`ce7d3df`, with ADR-0077). Both passed, one run each, so expect about 5 minutes, not always under it.
+
 Two more runs were discarded (391 s with 4 failures, 460 s with 5). The power log shows the Mac repeatedly going to sleep during both, about every 50 s, with the CPU limited (29% just after the second). On a Mac that may sleep, run `caffeinate -i pnpm test`. A slow or busy machine can still cause load timeouts; lower the workers with `--maxWorkers`.
 
 ## Not done

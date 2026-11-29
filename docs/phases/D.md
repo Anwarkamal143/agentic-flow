@@ -1,6 +1,6 @@
 # Phase D — Multi-project, multi-repo, onboarding: phase report
 
-Status: **accepted by the human** (2026-11-29). The rest of this report is as written for that review, apart from follow-up 1. Accepting the phase didn't settle the commit-rewriting crash window. **It and most of the other follow-ups were fixed afterwards on `fix/phase-d-follow-ups` (ADR-0076)**; [Follow-ups](#follow-ups) says which, and what is still open. Phase E has not been started.
+Status: **accepted by the human** (2026-11-29). The rest of this report is as written for that review, apart from follow-up 1. Accepting the phase didn't settle the commit-rewriting crash window. **It and most of the other follow-ups were fixed afterwards (ADR-0076, ADR-0077; PR #119, merged into `main` on 2026-11-29)**; [Follow-ups](#follow-ups) says which, and what is still open. Phase E has not been started.
 
 **Nothing in Phase D was `[real]` when this report was written** (since then, only commit rewriting has been tried on the real GitHub: see [Follow-ups](#follow-ups)). Every result below comes from the Fake Harness and the fake GitHub (`tests/support/github.ts`, over real local HTTP). No Phase D code has run with the real Claude Code or against the real GitHub, and `pnpm test:real` was not run. The local tier (Tier 0) is still a guardrail, not isolation.
 

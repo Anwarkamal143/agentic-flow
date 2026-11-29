@@ -4,7 +4,7 @@
 
 ## Current phase
 
-**Phase D — Multi-project, multi-repo, onboarding: accepted 2026-11-29.** Report: `docs/phases/D.md`. D1–D5 pass, and the full suite passed 967/967 on `9ca9b50`, with the Fake Harness and the fake GitHub only (nothing in Phase D is `[real]`). All of it is on `main` (PR #118, merged 2026-11-29). The report's follow-ups are fixed on `fix/phase-d-follow-ups` (ADR-0076), and commit rewriting passed its `[real]` test (ADR-0046 says what that doesn't show). The late runtime starts were reproduced and fixed (ADR-0077). **The work stops here: don't start Phase E without the human's go-ahead.** Phases A (2026-11-09), B (2026-11-14) and C (2026-11-17) are accepted; see `docs/phases/`.
+**Phase D — Multi-project, multi-repo, onboarding: accepted 2026-11-29.** Report: `docs/phases/D.md`. D1–D5 pass, and the full suite passed 967/967 on `9ca9b50`, with the Fake Harness and the fake GitHub only (nothing in that run was `[real]`). All of it is on `main` (PR #118, merged 2026-11-29). The report's follow-ups are fixed and on `main` too (ADR-0076; PR #119, merged 2026-11-29), and commit rewriting passed its `[real]` test (ADR-0046 says what that doesn't show). The late runtime starts were reproduced and fixed (ADR-0077). **The work stops here: don't start Phase E without the human's go-ahead.** Phases A (2026-11-09), B (2026-11-14) and C (2026-11-17) are accepted; see `docs/phases/`.
 
 ## Human answers (from CLAUDE.md §7)
 
