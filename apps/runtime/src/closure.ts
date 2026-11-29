@@ -101,7 +101,7 @@ export async function runClosure(
     );
     db.transaction(
       (tx) => {
-        deps.artifacts.record(tx, { jobId, stageRunId, kind: 'report', content }, ACTOR);
+        deps.artifacts.record(tx, { jobId, kind: 'report', content }, ACTOR);
       },
       { behavior: 'immediate' },
     );
@@ -183,22 +183,21 @@ export async function runClosure(
 }
 
 /**
- * The Delivery Report this closure Stage Run recorded. One without a Stage Run
- * (recorded before they were) is the first closure's.
+ * The Delivery Report this closure Stage Run recorded: the one whose event
+ * comes after the Stage Run started. A report names no Stage Run itself
+ * (`stage_run_id` is for a Stage Run's proposal Artifact).
  */
 function reportOf(deps: Pick<ClosureDeps, 'db' | 'artifacts'>, jobId: string, stageRunId: string) {
-  const run = deps.db
-    .select({ attempt: schema.stageRuns.attempt })
-    .from(schema.stageRuns)
-    .where(eq(schema.stageRuns.id, stageRunId))
-    .get();
+  const seqOf = (entityId: string, type: string) =>
+    deps.db
+      .select({ seq: schema.events.seq })
+      .from(schema.events)
+      .where(and(eq(schema.events.entityId, entityId), eq(schema.events.type, type)))
+      .get()?.seq;
+  const started = seqOf(stageRunId, 'stage_run.running') ?? 0;
   return deps.artifacts
     .listForJob(jobId)
-    .find(
-      (a) =>
-        a.kind === 'report' &&
-        (a.stageRunId === stageRunId || (a.stageRunId === null && run?.attempt === 1)),
-    );
+    .find((a) => a.kind === 'report' && (seqOf(a.id, 'artifact.created') ?? 0) > started);
 }
 
 /** Fails a running closure the factory itself could not carry through (`factory_error`). */
