@@ -16,9 +16,12 @@
  *
  * "Still open" alone could only mean that GitHub hadn't looked yet. So the
  * test first waits for the issue's timeline to show that GitHub read the
- * mention in the merged commit. The issue must then stay open, with no
- * `closed` event, for two more minutes. There is no control with a whole
- * keyword: that GitHub closes on one is its documented behaviour, not tested here.
+ * merge commit. Its message has the broken keyword too (the PR's title), and
+ * the same merge puts the agent's commit on `main`. The issue must then stay
+ * open, with no `closed` event, for two more minutes. GitHub's timeline
+ * didn't list the agent's own commit (2026-11-29), so that GitHub read that
+ * one is not shown. There is no control with a whole keyword either: that
+ * GitHub closes on one is its documented behaviour, not tested here.
  *
  * Preconditions as C7's, without `claude`. The test closes its own issue at
  * the end, whatever happened. The merged file stays on `main`; a PR that was
@@ -367,6 +370,7 @@ describe('closing keywords [real] on GitHub', () => {
         outcome['mergeSha'] = mergeSha;
         const mergeCommit = await sandboxGet<GitHubCommit>(`/commits/${mergeSha}`);
         expect(mergeCommit.commit.message).not.toMatch(WHOLE_KEYWORD);
+        expect(mergeCommit.commit.message).toContain(`f${BREAK}ixes #${n}`);
         const onMain = await sandboxGet<{ status: string }>(`/compare/${probe.sha}...main`);
         expect(['ahead', 'identical'], 'the probe commit is on main').toContain(onMain.status);
 
@@ -382,9 +386,9 @@ describe('closing keywords [real] on GitHub', () => {
           });
         await until(
           timeline,
-          (events) => events.some((e) => e.event === 'referenced' && e.commit_id === probe.sha),
+          (events) => events.some((e) => e.event === 'referenced' && e.commit_id === mergeSha),
           10 * MINUTE,
-          `GitHub to show ${probe.sha} mentioning issue #${n} (inconclusive: not a pass)`,
+          `GitHub to show the merge commit ${mergeSha} mentioning issue #${n} (inconclusive: not a pass)`,
         );
         const watchUntil = Date.now() + 2 * MINUTE;
         do {

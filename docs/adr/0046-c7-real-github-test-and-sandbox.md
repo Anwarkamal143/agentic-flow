@@ -32,6 +32,25 @@ The runtime keeps the token reference `gh`. Its pushes are plain git (ADR-0036),
 `tests/integration/sandbox.test.ts` drives the same client against the fake GitHub, over real HTTP: it seeds an empty repository once and refuses a `main` without the workflow. With a second repository holding a marked factory PR, it closes only the marked factory PR, deletes only the factory branches that no unmarked PR uses, and sends requests to the sandbox's paths only. For this the fake GitHub gained empty repositories and `GET /repos/{o}/{n}/git/matching-refs/{ref}`. This widens the integration tier (ADR-0025, ADR-0033) to a test-support GitHub client driven against the fake; CLAUDE.md §6 says so.
 - **One page only.** The cleanup reads one page of 100 open PRs. With 100 or more it refuses and changes nothing, because a later page could hold an unmarked PR whose `factory/*` branch must be kept.
 
+### Closing keywords (added 2026-11-29)
+
+`tests/real/closing-keywords.test.ts` checks ADR-0072's broken closing keywords on the real GitHub, with the Fake Harness. The human allowed two more writes, in the sandbox only:
+
+- **One issue per run.** `openSandboxIssue` creates it and returns the only way to close it, so no other issue can be closed. The test tries to close it at the end, whatever happened, and says so if it can't.
+- **Merging its PR into `main`**, only after the human approves the `merge` item, as in C7. The probe file stays on `main`.
+
+**The sandbox's CI uses Node 24** (for npm 11), through the workflow update above. Node 22's npm 10 crashes on the fixture's `npm install` ("Cannot read properties of null (reading 'edgesOut')"), reproduced with npm 10.9.4 and CI's 10.9.9; npm 11 installs it. The same npm 10.9.9 worked on 2026-11-17 and the sandbox has no lockfile, so a newer indirect dependency is the likely trigger (not confirmed).
+
+**Runs (2026-11-29). Neither passed:**
+
+1. **Failed** before any merge (`factory-sandbox#10`, issue #9): the npm crash failed the required check. Nothing was merged.
+2. **Failed as inconclusive** (`factory-sandbox#12`, issue #11; merged as `4fcb156` after the human's approval). The test waited for GitHub to list the agent's commit (`d612ddc`) on the issue's timeline, and GitHub never did. It listed the merge commit, 2 seconds after the merge. What was seen:
+   - The commit message, the PR's title and body, and the merge commit's message all had the broken keyword and no whole one.
+   - Both commits are on `main`.
+   - The issue stayed open for 10 min 12 s after the merge, until the test closed it. The timeline has no other `closed` event.
+
+Since then, the test waits for the merge commit, whose message it also checks for the broken keyword. **That version hasn't been run.** Run 2 stays recorded as failed. There is no control with a whole keyword.
+
 ## Consequences
 
 - C7 needs the human to finish. It is a demonstration on demand, not a regression check.
