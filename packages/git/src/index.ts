@@ -293,22 +293,17 @@ export async function uncommittedPaths(worktree: string): Promise<string[]> {
 /**
  * Commits every uncommitted change in the Worktree as the factory, without
  * running the repository's hooks or signing. Returns the new commit's SHA.
+ * With `pin` (a full ref name), the commit is pinned there before the
+ * checked-out branch moves to it, so a crash can't leave it unpinned.
  */
-export async function commitAll(worktree: string, message: string): Promise<string> {
+export async function commitAll(worktree: string, message: string, pin?: string): Promise<string> {
   await worktreeGit(worktree, ['add', '--all']);
-  await worktreeGit(worktree, [
-    '-c',
-    `user.name=${FACTORY_COMMITTER.name}`,
-    '-c',
-    `user.email=${FACTORY_COMMITTER.email}`,
-    'commit',
-    '--quiet',
-    '--no-verify',
-    '--no-gpg-sign',
-    '--message',
-    message,
-  ]);
-  return (await worktreeGit(worktree, ['rev-parse', 'HEAD'])).trim();
+  const tree = (await worktreeGit(worktree, ['write-tree'])).trim();
+  const head = await resolveCommit(worktree, 'HEAD');
+  const sha = await commitTree(worktree, tree, head === undefined ? [] : [head], message);
+  if (pin !== undefined) await updateRef(worktree, pin, sha);
+  await worktreeGit(worktree, ['reset', '--quiet', '--soft', sha]);
+  return sha;
 }
 
 /** The commits in `base..head`, newest first, with their subjects. */
@@ -456,12 +451,43 @@ export async function commitTree(
  * changed. The old head is first pinned at `pin`, so nothing is lost, then the
  * checked-out branch moves (`reset --soft`: the same tree). `undefined`, and
  * nothing changes, when `reword` changes no message. No hook runs.
+ *
+ * Calling it again after it moved the branch (a crash lost the result) returns
+ * the same result: nothing at HEAD needs a change, so the commits are made
+ * again from `pin`, which gives the same SHAs, and the branch stays.
  */
 export async function rewordCommits(
   worktree: string,
   opts: { base: string; keep: string; pin: string },
   reword: (message: string) => string,
-): Promise<{ fromSha: string; toSha: string; reworded: string[] } | undefined> {
+): Promise<RewordedCommits | undefined> {
+  const made = await makeReworded(worktree, 'HEAD', opts, reword);
+  if (made !== undefined) {
+    await updateRef(worktree, opts.pin, made.fromSha);
+    await worktreeGit(worktree, ['reset', '--quiet', '--soft', made.toSha]);
+    return made;
+  }
+  if ((await resolveCommit(worktree, opts.pin)) === undefined) return undefined;
+  const before = await makeReworded(worktree, opts.pin, opts, reword);
+  return before !== undefined && (await isAncestor(worktree, before.toSha, 'HEAD'))
+    ? before
+    : undefined;
+}
+
+/** What {@link rewordCommits} did: the head before and after, and the commits whose message changed. */
+export interface RewordedCommits {
+  fromSha: string;
+  toSha: string;
+  reworded: string[];
+}
+
+/** Makes the commits of {@link rewordCommits} from the head `from`. No ref moves. */
+async function makeReworded(
+  worktree: string,
+  from: string,
+  opts: { base: string; keep: string },
+  reword: (message: string) => string,
+): Promise<RewordedCommits | undefined> {
   const FIELDS = ['%H', '%T', '%P', '%an', '%ae', '%ad', '%cn', '%ce', '%cd', '%B'];
   const out = await worktreeGit(worktree, [
     'log',
@@ -470,7 +496,7 @@ export async function rewordCommits(
     '--reverse',
     '--date=raw',
     `--format=${FIELDS.join('%x00')}`,
-    'HEAD',
+    from,
     '--not',
     opts.base,
     `--glob=${opts.keep}`,
@@ -500,7 +526,7 @@ export async function rewordCommits(
     };
   });
   const reworded = commits.filter((c) => reword(c.message) !== c.message).map((c) => c.sha);
-  const fromSha = await resolveCommit(worktree, 'HEAD');
+  const fromSha = await resolveCommit(worktree, from);
   if (reworded.length === 0 || fromSha === undefined) return undefined;
   const replaced = new Map<string, string>();
   for (const c of commits) {
@@ -518,8 +544,6 @@ export async function rewordCommits(
   }
   const toSha = replaced.get(fromSha);
   if (toSha === undefined) throw new Error(`the head ${fromSha} was not made again`);
-  await updateRef(worktree, opts.pin, fromSha);
-  await worktreeGit(worktree, ['reset', '--quiet', '--soft', toSha]);
   return { fromSha, toSha, reworded };
 }
 
