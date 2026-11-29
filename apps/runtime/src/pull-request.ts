@@ -1443,6 +1443,9 @@ export function pullRequestBodyInput(
     }),
     commands: runs.map((r) => ({
       key: r.commandKey,
+      name: r.commandName,
+      args:
+        r.commandArgsJson === null ? [] : z.array(z.string()).parse(JSON.parse(r.commandArgsJson)),
       command: r.command,
       exitCode: r.exitCode,
       verdict: EvidenceVerdictSchema.parse(

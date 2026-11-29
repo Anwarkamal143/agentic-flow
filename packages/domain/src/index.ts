@@ -84,6 +84,7 @@ export * from './cleanup.js';
 export * from './respecification.js';
 export * from './github.js';
 export * from './integration.js';
+export * from './closing-keywords.js';
 export * from './pull-request.js';
 export * from './merge-gate.js';
 export * from './pr-feedback.js';

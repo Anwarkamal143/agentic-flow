@@ -48,11 +48,22 @@ function input(overrides: Partial<PullRequestBodyInput> = {}): PullRequestBodyIn
     commands: [
       {
         key: 'test',
+        name: 'has-sum',
+        args: ['src/math.ts', '--strict'],
         command: "grep -q 'export function sum' src/math.ts",
         exitCode: 0,
         verdict: 'pass',
       },
-      { key: 'typecheck', command: 'tsc --noEmit', exitCode: 1, verdict: 'fail' },
+      {
+        key: 'typecheck',
+        name: 'typecheck',
+        args: [],
+        command: 'tsc --noEmit',
+        exitCode: 1,
+        verdict: 'fail',
+      },
+      // From before commands were named: the shell alone.
+      { key: 'lint', name: null, args: [], command: 'eslint .', exitCode: 0, verdict: 'pass' },
     ],
     risks: {
       overall: 'medium',
@@ -99,7 +110,13 @@ describe('renderPullRequestBody', () => {
 
     expect(body).toContain('## Commands run on the integration head');
     expect(body).toContain(HEAD);
-    expect(body).toContain("grep -q 'export function sum' src/math.ts");
+    expect(body).toContain(
+      "`test`: profile command `has-sum` with `src/math.ts` `--strict`, run as `grep -q 'export function sum' src/math.ts`: exit 0, **pass**",
+    );
+    expect(body).toContain(
+      '`typecheck`: profile command `typecheck`, run as `tsc --noEmit`: exit 1, **fail**',
+    );
+    expect(body).toContain('`lint`: `eslint .`: exit 0, **pass**');
     expect(body).toMatch(/typecheck.*exit 1.*fail/);
 
     expect(body).toContain('## Risks');
@@ -243,7 +260,16 @@ describe('renderPullRequestBody', () => {
         spec: { problem: `token ${secret} leaked`, objective: 'x' },
         findings: [{ task: 'a', severity: 'low', location: 'a.ts:1', problem: secret }],
         questions: [{ task: 'a', text: secret }],
-        commands: [{ key: 'test', command: `echo ${secret}`, exitCode: 0, verdict: 'pass' }],
+        commands: [
+          {
+            key: 'test',
+            name: null,
+            args: [],
+            command: `echo ${secret}`,
+            exitCode: 0,
+            verdict: 'pass',
+          },
+        ],
       }),
       redact,
     );
