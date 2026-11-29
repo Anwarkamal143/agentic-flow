@@ -110,7 +110,7 @@ import { stopIfAlive, worktreeStatus } from './recovery.js';
 import { requireWorktree } from './worktree.js';
 import { latestArtifact, openPlanItem, queueNextStage, startReplan } from './plan-approval.js';
 import { cancelPlanTasks, persistPlanTasks, planContextOf, repositoriesOf } from './plans.js';
-import { grantReplanIn, requestReplanIn } from './replan.js';
+import { grantReplanIn, latestStageRun, requestReplanIn } from './replan.js';
 import { applySpecChangeDecision, grantRespecificationIn } from './spec-route.js';
 import { stageIdOfTask } from './task-stage.js';
 
@@ -716,6 +716,22 @@ export class InboxService {
     const [first] = prs;
     if (first === undefined) throw new Error(`ci_failed item ${item.id} names no pull request`);
     const recordRerun = (tx: Tx) => {
+      // A poll that read GitHub before the re-run was asked for would record the old failure
+      // after it and raise a new ci_failed item: the bump makes the poller drop it, unrecorded.
+      // A poll records only while `merge_approval` waits. Once it no longer does, the row may be
+      // the `pull_request` Stage's, which is guarded by its version, so it is left alone.
+      const holder = latestStageRun(readJobState(tx, item.jobId), 'merge_approval');
+      if (holder?.state === 'waiting_human') {
+        tx.update(schema.pullRequests)
+          .set({ version: sql`${schema.pullRequests.version} + 1` })
+          .where(
+            inArray(
+              schema.pullRequests.id,
+              prs.map((p) => p.id),
+            ),
+          )
+          .run();
+      }
       appendEvent(tx, {
         entityKind: 'pull_request',
         entityId: first.id,
@@ -730,30 +746,11 @@ export class InboxService {
         },
       });
     };
-    try {
-      this.decideOnly(item, input, actor, null, (tx) => {
-        recordRerun(tx);
-        // A poll that read GitHub before this decision would record the old failure after it
-        // and raise a new ci_failed item: the bump makes the poller drop it, unrecorded.
-        tx.update(schema.pullRequests)
-          .set({ version: sql`${schema.pullRequests.version} + 1` })
-          .where(
-            inArray(
-              schema.pullRequests.id,
-              prs.map((p) => p.id),
-            ),
-          )
-          .run();
-      });
-    } catch (err) {
-      // A poll may have seen the re-run queued and superseded the item meanwhile: the re-run
-      // was still asked for, so it is recorded, and the item is returned as it now is.
-      if (!(err instanceof ApiFailure) || requireItem(this.db, item.id).state !== 'superseded') {
-        throw err;
-      }
-      this.db.transaction((tx) => {
-        recordRerun(tx);
-      });
+    if (!this.decideUnlessSuperseded(item, input, actor, recordRerun)) {
+      // The re-run was still asked for, so it is recorded. The poll that superseded the item may
+      // have done so before GitHub was asked, and the next one may already hold an older read,
+      // so the rows are bumped here too.
+      this.db.transaction(recordRerun, { behavior: 'immediate' });
       this.onCommit();
     }
     return this.get(item.id);
@@ -801,18 +798,12 @@ export class InboxService {
       }
       reopened.push(pr);
     }
-    try {
-      this.decideOnly(item, input, actor, null, (tx, state, step) => {
-        recordReopened(tx, state, reopened, item.id, actor);
-        // A Repository checked again meanwhile goes next (ADR-0068).
-        startRecheckedRepositories(tx, item.jobId, step, actor);
-      });
-    } catch (err) {
-      // A poll may have seen it reopened and superseded the item meanwhile.
-      if (!(err instanceof ApiFailure) || requireItem(this.db, item.id).state !== 'superseded') {
-        throw err;
-      }
-    }
+    // Superseded: a poll saw it reopened already.
+    this.decideUnlessSuperseded(item, input, actor, (tx, state, step) => {
+      recordReopened(tx, state, reopened, item.id, actor);
+      // A Repository checked again meanwhile goes next (ADR-0068).
+      startRecheckedRepositories(tx, item.jobId, step, actor);
+    });
     return this.get(item.id);
   }
 
@@ -892,6 +883,28 @@ export class InboxService {
       },
     );
     this.onCommit();
+  }
+
+  /**
+   * {@link decideOnly} for a decision GitHub already carried out. `false`,
+   * with nothing decided, when a poll superseded the item meanwhile: the item
+   * is then returned as it now is. Any other refusal is thrown.
+   */
+  private decideUnlessSuperseded(
+    item: ApprovalRow,
+    input: DecideInput,
+    actor: string,
+    body: (tx: Tx, state: JobState, step: StageRunStepper) => void,
+  ): boolean {
+    try {
+      this.decideOnly(item, input, actor, null, body);
+      return true;
+    } catch (err) {
+      if (!(err instanceof ApiFailure) || requireItem(this.db, item.id).state !== 'superseded') {
+        throw err;
+      }
+      return false;
+    }
   }
 
   /** Swaps "retry now" for "kill and retry" on the item; returns its new version. */
