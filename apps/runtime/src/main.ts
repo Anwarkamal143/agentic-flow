@@ -60,6 +60,7 @@ import { Merger } from './merger.js';
 import { GitHubPauseGate } from './github-pause.js';
 import { GitHubPoller } from './poller.js';
 import { createFromIssue, IssueIntakePoller } from './issue-intake.js';
+import { learnSecretVariables } from './secret-variables.js';
 import { applyLeaseKnobs, parseLeaseKnobs } from './sweeper.js';
 
 const ACTOR = 'system:runtime';
@@ -159,6 +160,22 @@ function claudeCodeBilling(billing: Billing): ClaudeCodeBilling {
   return { kind: 'api_key', apiKey };
 }
 
+const database = openDatabase(home.dbPath, { redact });
+// The Factory Level (ADR-0056): created on the first start, `config.json`'s concurrency.global copied in once.
+const factoryLevel = new FactoryLevelService(database.db, () => {
+  configChanged();
+});
+factoryLevel.ensure(config);
+/** The variables a human marked secret, learned before a Harness is probed and on each change (ADR-0087). */
+const learnMarked = () => {
+  learnSecretVariables(factoryLevel.show().config, process.env, redaction.learn);
+};
+learnMarked();
+const configChanged = () => {
+  learnMarked();
+  notify();
+};
+
 /** The Harness comes from runtime configuration only; there is no other switch. */
 function configuredHarness(): AgentHarness | undefined {
   const harness = config?.harness;
@@ -202,12 +219,6 @@ if (harness !== undefined && detection !== undefined) {
   }
 }
 
-const database = openDatabase(home.dbPath, { redact });
-// The Factory Level (ADR-0056): created on the first start, `config.json`'s concurrency.global copied in once.
-const factoryLevel = new FactoryLevelService(database.db, () => {
-  notify();
-});
-factoryLevel.ensure(config);
 const startedAt = new Date();
 let state: RuntimeStatus['state'] = 'running';
 let port = 0;
@@ -406,7 +417,7 @@ const app = createApp({
   doctor,
   factoryLevel,
   onboarding,
-  configImport: new ConfigImportService(database.db, notify),
+  configImport: new ConfigImportService(database.db, configChanged),
   projects: new ProjectService(database.db, notify),
   repositories,
   jobs,
@@ -435,7 +446,8 @@ const app = createApp({
   ),
   artifacts,
   logs: (jobId) => jobLogs(database.db, artifacts, jobId),
-  activity: new ActivityService(database.db, redact),
+  activity: new ActivityService(database.db, redaction.redactUnfinished),
+  redact,
   outbox,
   requestShutdown: () => {
     shutdown('api');

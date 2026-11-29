@@ -26,6 +26,8 @@ import {
   type GitHubState,
   type JobLogEntry,
   type Onboarding,
+  redactJson,
+  type Redactor,
   OnboardingStepInputSchemas,
   OnboardingStepSchema,
   type OnboardingStepInput,
@@ -99,6 +101,8 @@ export interface AppDeps {
   /** The running Attempts and their redacted tails (ADR-0018). */
   activity: ActivityService;
   outbox: Outbox;
+  /** Every JSON response and SSE message is redacted on its way out too (ADR-0087). */
+  redact: Redactor;
   /** Begins a graceful shutdown after the response is sent. */
   requestShutdown(): void;
 }
@@ -117,6 +121,20 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ error: 'unauthorized' }, 401, { 'www-authenticate': 'Bearer' });
     }
     await next();
+  });
+
+  // Some responses were never stored (a Repository's manifest, an error naming its
+  // input), and some were stored before their secret was known: redact them here.
+  app.use('*', async (c, next) => {
+    await next();
+    if (!(c.res.headers.get('content-type') ?? '').startsWith('application/json')) return;
+    const body = await c.res.clone().text();
+    const redacted = JSON.stringify(redactJson(JSON.parse(body), deps.redact));
+    // Untouched when nothing was redacted: an Artifact's bytes still match its hash.
+    if (redacted === JSON.stringify(JSON.parse(body))) return;
+    const headers = new Headers(c.res.headers);
+    headers.delete('content-length');
+    c.res = new Response(redacted, { status: c.res.status, headers });
   });
 
   app.get('/v1/status', (c) => c.json(deps.status()));
@@ -267,7 +285,7 @@ export function createApp(deps: AppDeps): Hono {
             stream.writeSSE({
               id: String(event.seq),
               event: 'factory',
-              data: JSON.stringify(event),
+              data: JSON.stringify(redactJson(event, deps.redact)),
             }),
           onClose: resolve,
         });

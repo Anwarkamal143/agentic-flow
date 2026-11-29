@@ -850,7 +850,7 @@ async function push(
     const stderr = err instanceof GitError ? err.stderr.replace(/\s*\n\s*/g, ' ').trim() : output;
     if (isPushPermissionRefusal(stderr)) {
       throw new PushNotPermitted(
-        `GitHub refused the push of ${branch} to ${repoLabel(repo)} for lack of permission: ${redact(stderr.slice(0, 1000))}`,
+        `GitHub refused the push of ${branch} to ${repoLabel(repo)} for lack of permission: ${redact(stderr).slice(0, 1000)}`,
       );
     }
     throw new DeliveryFailed(`could not push ${branch} to ${repoLabel(repo)}: ${redact(output)}`);

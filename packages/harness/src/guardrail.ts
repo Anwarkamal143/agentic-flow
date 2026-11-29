@@ -333,7 +333,10 @@ function readNumber(path: string): number | undefined {
   return Number(text);
 }
 
-/** The last `max` bytes of a file. */
+/**
+ * The last `max` bytes of a file. Output cut at the start begins at its next
+ * whole word: redaction can't know a token by the end of it alone.
+ */
 function readTail(path: string, max: number): { text: string; truncated: boolean } {
   let fd: number;
   try {
@@ -346,7 +349,10 @@ function readTail(path: string, max: number): { text: string; truncated: boolean
     const length = Math.min(size, max);
     const buf = Buffer.alloc(length);
     readSync(fd, buf, 0, length, size - length);
-    return { text: buf.toString('utf8'), truncated: size > max };
+    const text = buf.toString('utf8');
+    if (size <= max) return { text, truncated: false };
+    const cut = text.slice(0, 4096).search(/[\s"'`,;]/);
+    return { text: text.slice(Math.max(0, cut)), truncated: true };
   } finally {
     closeSync(fd);
   }
