@@ -322,12 +322,13 @@ Plan Task fields [Phase B], beside those in PRODUCT_SPEC §7: `priority: low | n
 
 ### 8.1 Blocker Approvals [Phase B]
 
-Every human-kind Blocker opens an Inbox Approval (kind `blocker`) with fixed options:
+Every human-kind Blocker opens an Inbox Approval (kind `blocker`) with fixed options. `discoverable_unresolved` (kind `policy`: a proposal Stage still has a Discoverable question after its one discovery re-run) opens none, since a Discoverable question is never asked of a human: the Job is `blocked` and only cancelling it goes on (ADR-0071).
 
 | Blocker | Options |
 |---|---|
 | `rework_cap_reached`, `question_cap_reached` | grant +N Attempts (optional guidance into `context`), replan, cancel the Job |
 | `replan_cap_reached` | grant +1 replan, cancel the Job |
+| `clarification_cap_reached` [Phase D] | grant +N rounds (Question batches) to this proposal Stage, cancel the Job. Held by the Stage Run (`waiting_human`), not a Task. The grant opens the questions already stored, never regenerated; the Job's `maxQuestions` stays as it was frozen (ADR-0071) |
 | `recovery_uncertain`, `retry_cap_reached` | retry now, cancel the Job |
 | `base_merge_conflict` | replan, cancel the Job. [Phase C] also covers a Task Branch conflicting while merging into the Integration Branch, and a base merge-in conflict; the conflict details become the replan feedback |
 | `ci_failed` [Phase C] | rework (the check's name, summary and link as untrusted context), re-run the checks (failed GitHub Actions jobs, through the Actions API; another app's check run or a commit status is named and not re-run), cancel the Job. Held by `merge_approval`; raised and cleared by the poller from the `pr_checks` rows (ADR-0040) |

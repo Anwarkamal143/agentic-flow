@@ -91,7 +91,7 @@ export type ClarificationRoute =
   | { kind: 'discover'; questions: string[] }
   /** One Inbox Question batch, grouped by category. */
   | { kind: 'ask'; questions: InboxQuestion[] }
-  /** The Stage blocks with no Question. */
+  /** The Stage stops with no Question: for good, or until a human grants more rounds (the cap). */
   | { kind: 'blocked'; blocker: Pick<Blocker, 'kind' | 'reason' | 'detail' | 'requiredAction'> };
 
 /**
@@ -99,7 +99,7 @@ export type ClarificationRoute =
  * first: they re-run the Stage once (`discoveryRerunUsed` counts the Stage's
  * re-run over the Job), then block. Human questions are asked in one batch
  * while fewer than `maxQuestions` batches were asked for the Stage, and
- * block beyond. Technical questions never stop the Stage. Pure.
+ * wait on a human beyond (more rounds, or cancel the Job). Technical questions never stop the Stage. Pure.
  */
 export function routeClarification(input: {
   questions: readonly ClarificationQuestion[];
@@ -123,40 +123,45 @@ export function routeClarification(input: {
       },
     };
   }
-  const human = HUMAN_CATEGORIES.flatMap((c) => input.questions.filter((q) => q.category === c));
-  if (human.length === 0) return { kind: 'proceed' };
+  if (!input.questions.some((q) => isHuman(q.category))) return { kind: 'proceed' };
   if (input.batchesUsed >= input.maxQuestions) {
     return {
       kind: 'blocked',
       blocker: {
-        kind: 'policy',
+        kind: 'human',
         reason: 'clarification_cap_reached',
         detail: `the Stage asked again after ${String(input.batchesUsed)} of at most ${String(input.maxQuestions)} Question batches (maxQuestions), so no Question is opened`,
         requiredAction:
-          'cancel the Job (factory job cancel <job>), or raise maxQuestions for new Jobs and create the Job again',
+          'decide the Blocker Approval in the Inbox: grant more rounds (the questions it asked are opened) or cancel the Job',
       },
     };
   }
-  return {
-    kind: 'ask',
-    questions: human.map((q, i) => {
-      const options = q.options ?? [];
-      const category = q.category as HumanCategory;
-      return {
-        id: `q${String(i + 1)}`,
-        source: 'clarification',
-        text: q.text,
-        options,
-        recommended:
-          q.recommended !== undefined && options.includes(q.recommended) ? q.recommended : null,
-        blocking: true,
-        agentProposed: true,
-        paths: [],
-        category,
-        requiresApprover: category === 'security',
-      };
-    }),
-  };
+  return { kind: 'ask', questions: clarificationBatch(input.questions) };
+}
+
+/**
+ * The Inbox Question batch of a Stage's questions: those for a human, grouped
+ * by category. Pure, so a batch held at the cap opens from its stored output.
+ */
+export function clarificationBatch(questions: readonly ClarificationQuestion[]): InboxQuestion[] {
+  const human = HUMAN_CATEGORIES.flatMap((c) => questions.filter((q) => q.category === c));
+  return human.map((q, i) => {
+    const options = q.options ?? [];
+    const category = q.category as HumanCategory;
+    return {
+      id: `q${String(i + 1)}`,
+      source: 'clarification',
+      text: q.text,
+      options,
+      recommended:
+        q.recommended !== undefined && options.includes(q.recommended) ? q.recommended : null,
+      blocking: true,
+      agentProposed: true,
+      paths: [],
+      category,
+      requiresApprover: category === 'security',
+    };
+  });
 }
 
 /** One Technical decision the agent made, as its Decision Record keeps it. */
@@ -235,6 +240,11 @@ export function clarificationItemTitle(
 ): string {
   const n = questions.length;
   return `${stageId.charAt(0).toUpperCase()}${stageId.slice(1)} asks ${String(n)} question${n === 1 ? '' : 's'}`;
+}
+
+/** The line the Blocker Approval of a Stage past `maxQuestions` shows in a list. */
+export function clarificationCapTitle(stageId: string): string {
+  return `${stageId.charAt(0).toUpperCase()}${stageId.slice(1)} reached its question cap`;
 }
 
 /** Each asked question with its answer (`null`: left unanswered), for the next Stage Run. Pure. */

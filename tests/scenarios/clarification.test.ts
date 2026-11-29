@@ -6,8 +6,9 @@
  * rights); answering starts a new Stage Run with the answers, and the output
  * that asked stays an Artifact. Technical ones are the agent's to decide, kept
  * as a Decision Record. A Discoverable one re-runs the Stage once and then
- * blocks it with no Question; asking past `maxQuestions` blocks too. Asserted
- * through the API and the CLI only.
+ * blocks it with no Question; asking past `maxQuestions` waits on a Blocker
+ * Approval that grants more rounds (the questions already asked are opened,
+ * never regenerated) or cancels the Job. Asserted through the API and the CLI only.
  */
 import { describe, expect, it } from 'vitest';
 import {
@@ -48,6 +49,8 @@ interface ItemBody {
   questions: QuestionBody[] | null;
   state: string;
   version: number;
+  why: string;
+  options: { id: string }[];
 }
 interface ArtifactBody {
   id: string;
@@ -225,12 +228,14 @@ describe('questions for a human from a proposal Stage', () => {
     expect(await itemsOf(rt, job.id)).toEqual([]);
   });
 
-  it('blocks the Stage with no Question once it asks past maxQuestions', async () => {
+  /** A Job whose specification asked once, was answered, and asked again at `maxQuestions: 1`. */
+  async function pastTheCap(more: unknown[] = []) {
     const { rt, job } = await runtimeWith(
       {
         specification: [
           withQuestions('specification', [PRODUCT]),
           withQuestions('specification', [OPERATIONAL]),
+          ...more,
         ],
       },
       { maxQuestions: 1 },
@@ -248,15 +253,116 @@ describe('questions for a human from a proposal Stage', () => {
     ]);
     expect(answered.code, answered.stderr).toBe(0);
 
-    const blocked = await waitForJob(rt, job.id, (j) => j.status === 'blocked');
-    expect(runsOf(blocked, 'specification')).toEqual(['superseded', 'blocked']);
-    const run = blocked.stageRuns.find(
-      (r) => r.stageId === 'specification' && r.state === 'blocked',
+    const waiting = await waitForJob(
+      rt,
+      job.id,
+      (j) => runsOf(j, 'specification').join() === 'superseded,waiting_human',
     );
-    expect(run?.blocker?.reason).toBe('clarification_cap_reached');
-    // Only the first batch was ever opened.
-    expect((await itemsOf(rt, job.id)).map((i) => i.state)).toEqual(['decided']);
+    expect(waiting.status).toBe('waiting_human');
+    expect(waiting.stageRuns.find((r) => r.state === 'waiting_human')?.blocker).toMatchObject({
+      kind: 'human',
+      reason: 'clarification_cap_reached',
+    });
+    const items = await itemsOf(rt, job.id);
+    const cap = items.find((i) => i.kind === 'blocker');
+    if (cap === undefined) throw new Error('no Blocker Approval');
+    // Only the first batch was ever opened as a Question.
+    expect(items.filter((i) => i.kind === 'question').map((i) => i.state)).toEqual(['decided']);
+    return { rt, job, cap };
+  }
+
+  it('past maxQuestions, a Blocker Approval grants more rounds: the questions already asked are opened, and never regenerated', async () => {
+    const { rt, job, cap } = await pastTheCap([
+      withQuestions('specification', [SECURITY]),
+      plain('specification'),
+    ]);
+    expect(cap).toMatchObject({ state: 'open', taskId: null, stageId: 'specification' });
+    expect(cap.question).toBe('Specification reached its question cap');
+    expect(cap.why).toContain('1 of at most 1');
+    expect(cap.options.map((o) => o.id)).toEqual(['grant', 'cancel_job']);
     expect((await artifactsOf(rt, job.id)).filter((a) => a.kind === 'spec')).toEqual([]);
+    const asked = (await artifactsOf(rt, job.id)).filter((a) => a.kind === 'clarification');
+    expect(cap.subjectRef).toBe(asked[1]?.id);
+
+    const granted = await rt.home.cli([
+      'inbox',
+      'decide',
+      cap.id,
+      'grant',
+      '--expect-version',
+      String(cap.version),
+      '--grant',
+      '2',
+    ]);
+    expect(granted.code, granted.stderr).toBe(0);
+    const open = (await itemsOf(rt, job.id)).find((i) => i.state === 'open');
+    expect(open).toMatchObject({ kind: 'question', subjectRef: cap.subjectRef });
+    expect(open?.questions?.map((q) => q.text)).toEqual([OPERATIONAL.text]);
+    const now = await json<JobBody>(rt.request(`/v1/jobs/${job.id}`));
+    expect(now.stageRuns.find((r) => r.state === 'waiting_human')?.blocker).toBeNull();
+    const starts = async () =>
+      (await eventsOf(rt, job.id)).filter(
+        (e) => e.type === 'harness_run.started' && e.payload['stageId'] === 'specification',
+      );
+    expect(await starts(), 'a grant starts no Harness Run').toHaveLength(2);
+
+    // The raise is audited: 2 more batches than were asked.
+    const audit = await json<{ action: string; before: unknown; after: unknown }[]>(
+      rt.request(`/v1/jobs/${job.id}/audit`),
+    );
+    expect(audit).toEqual([
+      expect.objectContaining({
+        action: 'cap.raised',
+        before: { maxQuestions: 1 },
+        after: { maxQuestions: 3 },
+      }),
+    ]);
+
+    // Answered, the Stage goes on with every round; its third batch fits under the grant.
+    const answer = async (item: ItemBody | undefined, value: string) => {
+      const res = await rt.home.cli([
+        'inbox',
+        'answer',
+        item?.id ?? '',
+        '--answer',
+        value,
+        '--expect-version',
+        String(item?.version ?? 0),
+      ]);
+      expect(res.code, res.stderr).toBe(0);
+    };
+    await answer(open, 'keep');
+    await waitForJob(
+      rt,
+      job.id,
+      (j) => runsOf(j, 'specification').join() === 'superseded,superseded,waiting_human',
+    );
+    const third = (await itemsOf(rt, job.id)).find((i) => i.state === 'open');
+    expect(third).toMatchObject({ kind: 'question' });
+    await answer(third, 'deny');
+    await waitForJob(rt, job.id, (j) => j.status === 'completed', 20_000);
+    expect((await starts())[3]?.payload['clarification']).toMatchObject({
+      rounds: [
+        { route: 'ask', answers: [{ answer: 'any number' }] },
+        { route: 'ask', artifactId: cap.subjectRef, answers: [{ answer: 'keep' }] },
+        { route: 'ask', answers: [{ answer: 'deny' }] },
+      ],
+    });
+  });
+
+  it('past maxQuestions, the Blocker Approval can cancel the Job', async () => {
+    const { rt, job, cap } = await pastTheCap();
+    const decided = await rt.home.cli([
+      'inbox',
+      'decide',
+      cap.id,
+      'cancel_job',
+      '--expect-version',
+      String(cap.version),
+    ]);
+    expect(decided.code, decided.stderr).toBe(0);
+    await waitForJob(rt, job.id, (j) => j.status === 'cancelled');
+    expect((await itemsOf(rt, job.id)).filter((i) => i.state === 'open')).toEqual([]);
   });
 });
 

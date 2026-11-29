@@ -8,6 +8,7 @@
  * tested through `@factory/domain`.
  */
 import {
+  blockerOptions,
   clarificationIssues,
   decisionRecordsOf,
   routeClarification,
@@ -111,7 +112,15 @@ describe('routing a proposal Stage’s questions', () => {
     expect(route.kind).toBe('blocked');
     if (route.kind !== 'blocked') return;
     expect(route.blocker.reason).toBe('clarification_cap_reached');
+    expect(route.blocker.kind).toBe('human');
     expect(route.blocker.detail).toContain('3 of at most 3');
+  });
+
+  it('the cap offers more rounds or a cancel; an unresolved Discoverable question offers nothing', () => {
+    const ids = (reason: 'clarification_cap_reached' | 'discoverable_unresolved') =>
+      blockerOptions(reason)?.map((o) => o.id);
+    expect(ids('clarification_cap_reached')).toEqual(['grant', 'cancel_job']);
+    expect(ids('discoverable_unresolved')).toBeUndefined();
   });
 
   it('maxQuestions 0 never asks', () => {

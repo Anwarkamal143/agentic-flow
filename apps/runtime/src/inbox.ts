@@ -77,7 +77,7 @@ import { z } from 'zod';
 import type { ArtifactStore } from './artifacts.js';
 import { inspectSpool } from '@factory/harness';
 import { openBlockerItem, raiseCap, replaceBlocker } from './blocker-approvals.js';
-import { continueAfterAnswers } from './clarification.js';
+import { clarificationCapHolder, continueAfterAnswers, grantRounds } from './clarification.js';
 import { applyCleanupDecision, checkCleanupAnswersOf } from './cleanup.js';
 import {
   ciFailedHolder,
@@ -549,7 +549,14 @@ export class InboxService {
     if (input.option === 'grant') {
       const grant = check.grant ?? 1;
       this.decideOnly(item, input, actor, grant, (tx, state, step) => {
-        applyGrant(tx, { item, grant, actor }, state, step);
+        // A proposal Stage past its question cap holds no Task (ADR-0071).
+        const run = clarificationCapHolder(state, item);
+        if (run === undefined) {
+          applyGrant(tx, { item, grant, actor }, state, step);
+          return;
+        }
+        const readJson = (id: string) => this.artifacts.readJson(id);
+        grantRounds(tx, { item, run, job: state.job, grant, actor, readJson });
       });
       return this.get(item.id);
     }

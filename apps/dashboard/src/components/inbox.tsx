@@ -389,8 +389,8 @@ function ItemActions({ item, returnTo }: { item: Approval; returnTo: string }) {
         {item.options.some((o) => o.id === 'grant') && (
           <div>
             <label htmlFor={`grant-${item.id}`} className="block text-xs text-muted-foreground">
-              Grant size (used by “{item.options.find((o) => o.id === 'grant')?.label}”; your
-              comment becomes guidance for the next Attempt)
+              Grant size (used by “{item.options.find((o) => o.id === 'grant')?.label}”
+              {item.taskId === null ? '' : '; your comment becomes guidance for the next Attempt'})
             </label>
             <input
               id={`grant-${item.id}`}
