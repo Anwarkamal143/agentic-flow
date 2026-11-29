@@ -226,9 +226,8 @@ const TOOL_LABELS = { node: 'Node.js', git: 'git', claude: 'Claude Code' } as co
 
 /**
  * The checks Finish needs (ADR-0053): node, git and Claude Code present, and a
- * Repository registered. Claude Code's login fails only when it was detected
- * as logged out; when it can't be detected safely it is a warning, and with
- * API-key billing it isn't needed.
+ * Repository registered. Claude Code's login never blocks Finish: logged out,
+ * or not detectable safely, is a warning. With API-key billing it isn't needed.
  */
 export function onboardingChecks(input: OnboardingCheckInput): OnboardingCheck[] {
   const tools = (['node', 'git', 'claude'] as const).map((id): OnboardingCheck => {
@@ -265,8 +264,9 @@ export function onboardingChecks(input: OnboardingCheckInput): OnboardingCheck[]
           ? {
               id: 'claude_login',
               label: 'Claude Code login',
-              status: 'fail',
-              message: 'Claude Code reports no login: run `claude` and log in, then check again',
+              status: 'warning',
+              message:
+                'Claude Code reports no login: run `claude` and log in; Harness Runs fail until you do',
             }
           : {
               id: 'claude_login',

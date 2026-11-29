@@ -141,11 +141,13 @@ describe('the finish checks', () => {
     ]);
   });
 
-  it('warn when the login could not be detected safely, and fail a detected logout', () => {
+  it('warn when the login could not be detected safely, and on a detected logout', () => {
     const unknown = onboardingChecks({ ...READY, claudeLogin: null });
     expect(unknown.find((c) => c.id === 'claude_login')).toMatchObject({ status: 'warning' });
     const out = onboardingChecks({ ...READY, claudeLogin: false });
-    expect(out.find((c) => c.id === 'claude_login')).toMatchObject({ status: 'fail' });
+    const login = out.find((c) => c.id === 'claude_login');
+    expect(login).toMatchObject({ status: 'warning' });
+    expect(login?.message).toContain('reports no login');
   });
 
   it('do not ask for a login when Claude Code is billed to an API key', () => {

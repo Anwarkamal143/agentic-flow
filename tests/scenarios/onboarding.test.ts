@@ -4,7 +4,8 @@
  * real configuration through the runtime API, visible through the CLI at once;
  * the only wizard state is the last step completed, in the database, and
  * resume opens the first step not completed. Finish is refused while a
- * mandatory check fails; an undetectable Claude Code login is a warning.
+ * mandatory check fails; a Claude Code login that can't be detected, or is
+ * detected as logged out, is a warning.
  */
 import { describe, expect, it } from 'vitest';
 import { json, post } from '../support/api.js';
@@ -27,6 +28,7 @@ function claudeCode(auth: string): string {
   );
 }
 const LOGGED_IN = claudeCode('exit 0');
+const LOGGED_OUT = claudeCode('exit 1');
 /** `claude auth status` killed before an exit code: the login can't be detected safely. */
 const LOGIN_UNDETECTABLE = claudeCode('kill -9 $$');
 /** Found on PATH, but `--version` prints no version: not usable. */
@@ -292,6 +294,20 @@ describe('the onboarding wizard', () => {
     expect(page).toContain('Claude Code login warning');
     expect(page).toContain('could not be detected safely');
     expect(await cli(rt, ['doctor'])).toMatch(/unknown +Claude Code login/);
+    expect((await next(dash, rt, 'verification')).location).toBe('/setup');
+    expect(await onboarding(rt)).toMatchObject({ finished: true });
+  });
+
+  it('finishes with a warning when Claude Code is detected as logged out', async () => {
+    const rt = await runtimeWith(LOGGED_OUT);
+    const dash = await startDashboard(rt.home);
+    await registerRepository(rt);
+    await completeSteps(rt, ['basics', 'harnesses', 'github', 'project', 'preset', 'concurrency']);
+
+    const page = await dash.html('/setup/verification');
+    expect(text(page)).toContain('Claude Code login warning');
+    expect(text(page)).toContain('run `claude` and log in');
+    expect(page).not.toMatch(/<button[^>]*disabled[^>]*>Finish/);
     expect((await next(dash, rt, 'verification')).location).toBe('/setup');
     expect(await onboarding(rt)).toMatchObject({ finished: true });
   });
