@@ -9,7 +9,7 @@
 import { z } from 'zod';
 import type { Risk, VerificationCommand } from './proposals.js';
 import { RiskSchema } from './proposals.js';
-import type { TaskDefinition } from './index.js';
+import type { TaskDefinition } from './artifacts.js';
 
 /**
  * `plan`: from the Plan (the planner's or a human's edit). `integration`:

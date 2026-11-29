@@ -1,8 +1,8 @@
 # Phase D — Multi-project, multi-repo, onboarding: phase report
 
-Status: **accepted by the human** (2026-11-29). The rest of this report is as written for that review, apart from follow-up 1. Accepting the phase didn't settle the commit-rewriting crash window, which is still open. Phase E has not been started.
+Status: **accepted by the human** (2026-11-29). The rest of this report is as written for that review, apart from follow-up 1. Accepting the phase didn't settle the commit-rewriting crash window. **It and most of the other follow-ups were fixed afterwards on `fix/phase-d-follow-ups` (ADR-0076)**; [Follow-ups](#follow-ups) says which, and what is still open. Phase E has not been started.
 
-**Nothing in Phase D is `[real]`.** Every result below comes from the Fake Harness and the fake GitHub (`tests/support/github.ts`, over real local HTTP). No Phase D code has run with the real Claude Code or against the real GitHub, and `pnpm test:real` was not run. The local tier (Tier 0) is still a guardrail, not isolation.
+**Nothing in Phase D was `[real]` when this report was written** (since then, only commit rewriting has been tried on the real GitHub: see [Follow-ups](#follow-ups)). Every result below comes from the Fake Harness and the fake GitHub (`tests/support/github.ts`, over real local HTTP). No Phase D code has run with the real Claude Code or against the real GitHub, and `pnpm test:real` was not run. The local tier (Tier 0) is still a guardrail, not isolation.
 
 **Contents:** [read this first](#read-this-first-commit-rewriting) · [what was built](#what-was-built) · [exit tests](#exit-tests) · [test runs](#test-runs) · [how it was built and reviewed](#how-it-was-built-and-reviewed) · [human decisions](#human-decisions-already-made) · [to check](#for-the-human-to-check) · [limitations](#known-limitations) · [test history](#test-history) · [spec issues](#spec-issues) · [ADRs](#adrs) · [follow-ups](#follow-ups)
 
@@ -266,14 +266,14 @@ ADR-0049 to ADR-0053 record the design agreed with the human. ADR-0054 to ADR-00
 **For the human to decide:**
 
 1. **Accept or reject Phase D: accepted 2026-11-29.** When the gate ran, no Phase D code had been merged to `main` (the design docs had, #116). PR #118's description says "Closes" for #93 to #115, so merging it closes all of them. Phase E waits for your go-ahead.
-2. **Commit rewriting:** accept it as it is, or ask for a crash-safe record first. Should it be tried on the real GitHub before it is relied on?
+2. **Commit rewriting:** the human asked for the fix, and the record is crash-safe now (ADR-0076). It was also tried on the real GitHub (2026-11-29, ADR-0046): two merges with the keyword broken in the commit, the title and the body each left the issue open. The `[real]` test passed in run 3; run 1 failed on an npm crash in the sandbox's CI, and run 2 was inconclusive. **Not shown:** that GitHub read the agent's own commit, and a control with a whole keyword.
 3. **A real multi-repo run.** No exit test needs one, but nothing in Phase D has been tested beyond the fakes.
 4. **Spec issues 46 and 47,** when planning Phase E.
 
-**Suggested tickets (none created or started):**
+**Suggested at the gate, and what happened since (ADR-0076; no tickets were created):**
 
-- A crash-safe record of reworded commits, and of the WIP commit.
-- The `human_approval` Job that stays waiting after a human merges the last unapproved PR.
-- The intermittent "runtime did not become ready within 10s" failures.
-- A test of the report when re-checked Tasks fail, and polling open PRs during a re-check.
-- Splitting the three large pieces of code.
+- **Fixed:** a crash-safe record of reworded commits, and of the WIP commit.
+- **Fixed:** the `human_approval` Job that stays waiting after a human merges the last unapproved PR. A scenario reproduced it first.
+- **Fixed, with one thing not proven (ADR-0077):** the intermittent "runtime did not become ready within 10s" failures. The same symptom was reproduced with 48 runtimes starting at once, and the shipped runtime no longer shows it there (3.7 s). That this caused the 6 failures isn't proven. The 10 s limit is unchanged.
+- **Done:** a test of the report when re-checked Tasks fail (its wording was already right), and polling open PRs during a re-check, to record only.
+- **Done:** splitting the three large pieces of code, with no behaviour change.

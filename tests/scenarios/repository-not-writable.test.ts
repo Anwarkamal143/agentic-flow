@@ -15,6 +15,7 @@
  * through the API, the CLI and the fake's records.
  */
 import { describe, expect, it } from 'vitest';
+import { parse, stringify } from 'yaml';
 import {
   git,
   initializedHome,
@@ -148,6 +149,13 @@ const TWO_REPOS = scriptWith(
   },
   { 'api-sum': [APPROVE], 'web-page': [APPROVE], integration: [APPROVE, APPROVE] },
 );
+
+/** TWO_REPOS with api's developer Runs taking `api` too (a delay, a crash). */
+function twoRepos(api: object): string {
+  const script = parse(TWO_REPOS) as { tasks: Record<string, object[]> };
+  script.tasks['api-sum'] = (script.tasks['api-sum'] ?? []).map((r) => ({ ...r, ...api }));
+  return stringify(script);
+}
 
 /** api, cli and web, independent. */
 const THREE_REPOS = scriptWith(
@@ -345,6 +353,7 @@ async function reportOf(rt: RunningRuntime, jobId: string): Promise<ReportBody> 
 interface PullRequestRecord {
   id: string;
   repositoryId: string;
+  state: string;
   mergedBefore: string[];
   gate: { conditions: { id: string; status: string; reason: string }[] } | null;
 }
@@ -660,6 +669,94 @@ describe('repository_not_writable and Partial Completion (D5, #108)', { timeout:
       'merged',
       'merged',
     ]);
+  });
+
+  it('reports what was delivered when the Tasks checked again fail, and keeps the earlier report', async () => {
+    const s = await setup(['api', 'web'], twoRepos({ exitCode: 3 }), (gh) => {
+      gh.denyPush(API);
+    });
+    const { rt, gh } = s;
+    const created = await createJob(s, ['api', 'web']);
+    await waitForJob(rt, created.id, () => gh.pullRequests(WEB).length === 1, 90_000);
+    mergeOnGitHub(gh, WEB);
+    await waitForJob(
+      rt,
+      created.id,
+      (j) => j.stageRuns.some((r) => r.stageId === 'closure' && r.state === 'blocked'),
+      30_000,
+    );
+    const [first] = await reportsOf(rt, created.id);
+
+    gh.allowPush(API);
+    const again = await decide(rt, await openItem(rt, created.id), 'retry_check');
+    expect(again.status, await again.text()).toBe(200);
+    const done = await waitForJob(rt, created.id, (j) => j.status === 'failed', 60_000);
+    expect(done.status, rt.output()).toBe('failed');
+    expect(gh.pullRequests(API)).toEqual([]);
+
+    const reports = await reportsOf(rt, created.id);
+    expect(reports).toHaveLength(2);
+    expect(reports[0]).toEqual(first);
+    expect(reports[1]?.outcome).toBe('failed');
+    expect(reports[1]?.statement).toBe(
+      'The Job failed (partial completion: 1 of 2 delivered): Task api-sum (harness_failed) failed, with no Rework route. What was delivered before stays delivered (each Repository is listed below); the pull requests are not atomic, and one still open stays on GitHub as it is.',
+    );
+    expect(reports[1]?.repositories.map((r) => [r.name, r.status])).toEqual([
+      ['api', 'not_delivered'],
+      ['web', 'merged'],
+    ]);
+    // The Job ended: no note may say that it stays blocked.
+    expect(reports[1]?.notes.join('\n')).not.toContain('stays blocked');
+  });
+
+  it('sees an open pull request merge while another Repository is checked again', async () => {
+    const s = await setup(['api', 'web'], twoRepos({ delayMs: 8_000 }), (gh) => {
+      gh.denyPush(API);
+    });
+    const { rt, gh } = s;
+    const created = await createJob(s, ['api', 'web']);
+    await waitForJob(rt, created.id, (j) => j.status === 'waiting_human', 90_000);
+    gh.allowPush(API);
+    const again = await decide(rt, await openItem(rt, created.id), 'retry_check');
+    expect(again.status, await again.text()).toBe(200);
+    mergeOnGitHub(gh, WEB);
+
+    const web = async () =>
+      (await recordsOf(rt, created.id)).find((p) => p.repositoryId === s.repos['web']?.id);
+    await until(web, (p) => p?.state === 'merged', 'web to be recorded merged');
+    const during = await json<JobBody>(rt.request(`/v1/jobs/${created.id}`));
+    expect(during.currentStage, 'api is still being worked on').toBe('execution');
+
+    await waitForJob(rt, created.id, () => gh.pullRequests(API).length === 1, 60_000);
+    mergeOnGitHub(gh, API);
+    await waitForJob(rt, created.id, (j) => j.status === 'completed', 30_000);
+    expect((await reportOf(rt, created.id)).repositories.map((r) => [r.name, r.status])).toEqual([
+      ['api', 'merged'],
+      ['web', 'merged'],
+    ]);
+  });
+
+  it('asks about a pull request closed while another Repository is checked again', async () => {
+    const s = await setup(['api', 'web'], twoRepos({ delayMs: 3_000 }), (gh) => {
+      gh.denyPush(API);
+    });
+    const { rt, gh } = s;
+    const created = await createJob(s, ['api', 'web']);
+    await waitForJob(rt, created.id, (j) => j.status === 'waiting_human', 90_000);
+    gh.allowPush(API);
+    const again = await decide(rt, await openItem(rt, created.id), 'retry_check');
+    expect(again.status, await again.text()).toBe(200);
+    gh.closePullRequest(WEB, gh.pullRequests(WEB)[0]?.number ?? 0);
+
+    const waiting = await waitForJob(
+      rt,
+      created.id,
+      (j) =>
+        j.stageRuns.some((r) => r.state === 'waiting_human' && r.blocker?.reason === 'pr_closed'),
+      60_000,
+    );
+    expect(waiting.currentStage).toBe('merge_approval');
+    expect((await openItem(rt, created.id)).options.map((o) => o.id)).toContain('reopen_pr');
   });
 
   it('a single-repo Job blocked by the preflight runs once the permission is fixed and checked again', async () => {

@@ -4,8 +4,10 @@
  * later, SSE). Never import runtime internals or open the database here.
  */
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -14,9 +16,9 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { loadavg, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { onTestFinished } from 'vitest';
+import { inject, onTestFinished } from 'vitest';
 import { cliEntry, runtimeEntry, tinyTsScript } from './paths.js';
 
 export interface CliResult {
@@ -64,12 +66,21 @@ export function emptyHome(): TestHome {
   };
 }
 
-/** A temporary factory home initialized through `factory init`. */
-export async function initializedHome(): Promise<TestHome> {
+/**
+ * A temporary factory home as `factory init --workspace-root` makes it: a copy
+ * of the one the global setup initialized through the CLI, with its own token
+ * and workspace root. The `factory init` scenarios (`cli.test.ts`) run the
+ * command itself.
+ */
+export function initializedHome(): Promise<TestHome> {
   const home = emptyHome();
-  const res = await home.cli(['init', '--workspace-root', home.workspaceRoot]);
-  if (res.code !== 0) throw new Error(`factory init failed: ${res.stderr}${res.stdout}`);
-  return home;
+  cpSync(join(inject('templateDir'), 'home'), home.dir, { recursive: true });
+  // `cpSync` doesn't keep a directory's mode.
+  for (const dir of ['', 'logs', 'artifacts', 'run']) chmodSync(join(home.dir, dir), 0o700);
+  writeFileSync(join(home.dir, 'token'), randomBytes(32).toString('hex') + '\n');
+  mkdirSync(home.workspaceRoot, { recursive: true });
+  patchFactoryConfig(home, { workspaceRoot: home.workspaceRoot });
+  return Promise.resolve(home);
 }
 
 export function runCli(
@@ -210,7 +221,25 @@ async function waitForRuntimeRecord(
     }
     await new Promise((r) => setTimeout(r, 50));
   }
-  throw new Error(`runtime did not become ready within 10s:\n${output()}`);
+  throw new Error(`runtime did not become ready within 10s (${startState(child)}):\n${output()}`);
+}
+
+/**
+ * Why a start may be late: little CPU time means it waited (for a CPU, the
+ * disk or a lock); a lot means it was busy. A start takes about 0.5 s of it.
+ */
+function startState(child: ChildProcess): string {
+  const load = `load average ${loadavg()
+    .map((l) => l.toFixed(1))
+    .join(' ')}`;
+  try {
+    const ps = execFileSync('ps', ['-o', 'stat=,time=', '-p', String(child.pid)], {
+      encoding: 'utf8',
+    });
+    return `its state and CPU time: ${ps.trim().replace(/\s+/g, ' ')}; ${load}`;
+  } catch {
+    return `its state could not be read; ${load}`;
+  }
 }
 
 /**
@@ -234,13 +263,23 @@ export function versionTool(output: string, otherwise = 'exit 1'): string {
 }
 
 /**
- * A fresh `tiny-ts` fixture Repository, made by the fixture generator script
- * (never a committed nested repo). Returns the path of its checkout. `name`
- * is its directory, which `repo add` takes as the Repository's name (the
- * `api` and `web` fixtures of the multi-repo scenarios).
+ * A fresh `tiny-ts` fixture Repository: a copy of the one the global setup
+ * made with the fixture generator script (never a committed nested repo).
+ * Returns the path of its checkout. `name` is its directory, which `repo add`
+ * takes as the Repository's name (the `api` and `web` fixtures of the
+ * multi-repo scenarios).
  */
 export function tinyTsRepo(name = 'tiny-ts'): string {
   const dir = join(tempDir('factory-repo-'), name);
+  cpSync(join(inject('templateDir'), 'tiny-ts'), dir, { recursive: true });
+  // The index records each file's inode and times, which the copy changed.
+  git(dir, ['update-index', '--refresh']);
+  return dir;
+}
+
+/** A `tiny-ts` fixture made by running the generator script itself, for its own tests. */
+export function generatedTinyTsRepo(): string {
+  const dir = join(tempDir('factory-repo-'), 'tiny-ts');
   execFileSync(process.execPath, [tinyTsScript, dir], { stdio: 'pipe' });
   return dir;
 }

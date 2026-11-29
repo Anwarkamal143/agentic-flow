@@ -130,9 +130,11 @@ export function releaseAttemptTokens(tx: Tx, taskId: string, portBase: number | 
  * its Task Branch (`Factory-WIP: true`, one `Factory-WIP-Path` per path), so
  * nothing is ever discarded. `undefined` when there is nothing to commit. The
  * Task Result file is excluded (`excludeResultFile`), so it never lands here.
+ * `pin`: a ref the commit is pinned at before the Task Branch moves to it.
  */
 export async function commitLeftovers(
   worktree: string,
+  pin?: string,
 ): Promise<{ sha: string; paths: string[] } | undefined> {
   const paths = await uncommittedPaths(worktree);
   if (paths.length === 0) return undefined;
@@ -142,6 +144,7 @@ export async function commitLeftovers(
       `The factory committed these so nothing is lost. Review them.\n\n` +
       `Factory-WIP: true\n` +
       paths.map((p) => `Factory-WIP-Path: ${p}`).join('\n'),
+    pin,
   );
   return { sha, paths };
 }

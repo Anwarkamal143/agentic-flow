@@ -78,6 +78,7 @@ import {
   isAncestor,
   releaseBranch,
   rewordCommits,
+  type RewordedCommits,
   resetWorktreeTo,
   resolveCommit,
   treeOf,
@@ -298,8 +299,8 @@ interface Inspection extends GitFacts {
     | { kind: 'missing' }
     | { kind: 'invalid'; issues: RuleIssue[]; content: unknown }
     | { kind: 'valid'; value: TaskResult };
-  /** The commits whose closing keywords were broken by this inspection, if any. */
-  reworded?: Awaited<ReturnType<typeof rewordCommits>>;
+  /** The Attempt's commits whose closing keywords were broken, if any. */
+  reworded?: RewordedCommits | undefined;
 }
 
 interface VerificationRunRecord {
@@ -364,6 +365,11 @@ const ATTEMPT_REFS = 'refs/factory/attempts/';
 /** Where the head an Attempt's developer left is kept, once its closing keywords were broken. */
 function rewordedRef(attemptId: string): string {
   return `refs/factory/reworded/${attemptId}`;
+}
+
+/** Where the WIP commit the factory made of an Attempt's leftovers is kept (before any rewording). */
+function wipRef(attemptId: string): string {
+  return `refs/factory/wip/${attemptId}`;
 }
 
 export class TaskScheduler {
@@ -1836,12 +1842,9 @@ export class TaskScheduler {
 
     // Trust nothing the Harness said: read the Worktree and git.
     const inspection = await inspect(path, baseSha, attemptId);
-    if (inspection.reworded !== undefined) {
-      this.event(ctx.job.id, 'attempt', attemptId, 'attempt.commits_reworded', {
-        reason: 'closing_keywords',
-        ...inspection.reworded,
-      });
-    }
+    if (this.opts.crashAt === 'attempt.after_inspect') process.kill(process.pid, 'SIGKILL');
+    if (inspection.reworded !== undefined)
+      this.recordReworded(ctx.job.id, attemptId, inspection.reworded);
     // Every Attempt's head stays reachable, whatever a later Attempt does to the branch.
     await updateRef(ctx.repo.clonePath, attemptRef(attemptId), inspection.headSha);
     const scopeViolations = checkPathScope(
@@ -3032,6 +3035,29 @@ export class TaskScheduler {
     if (ended !== undefined) this.dropSpools(ended);
   }
 
+  /** Records the reworded commits once: a resumed verification finds them again (ADR-0076). */
+  private recordReworded(jobId: string, attemptId: string, reworded: RewordedCommits): void {
+    const type = 'attempt.commits_reworded';
+    const { events } = schema;
+    this.opts.db.transaction((tx) => {
+      const recorded = tx
+        .select({ seq: events.seq })
+        .from(events)
+        .where(and(eq(events.jobId, jobId), eq(events.entityId, attemptId), eq(events.type, type)))
+        .get();
+      if (recorded !== undefined) return;
+      appendEvent(tx, {
+        entityKind: 'attempt',
+        entityId: attemptId,
+        jobId,
+        type,
+        actor: ACTOR,
+        payload: { reason: 'closing_keywords', ...reworded },
+      });
+    });
+    this.opts.onCommit();
+  }
+
   private event(
     jobId: string,
     entityKind: string,
@@ -3052,10 +3078,13 @@ export class TaskScheduler {
  * What is really in the Worktree: leftovers committed as a flagged WIP commit
  * (never discarded), closing keywords broken in the messages of its new
  * commits, the head and commits read from git, and the Task Result parsed and
- * checked against git.
+ * checked against git. Nothing is in the database yet, so a resumed
+ * verification inspects again: the pinned refs give it the same WIP commit and
+ * reworded commits (ADR-0076).
  */
 async function inspect(worktree: string, baseSha: string, attemptId: string): Promise<Inspection> {
-  const left = await commitLeftovers(worktree);
+  const wipPin = wipRef(attemptId);
+  await commitLeftovers(worktree, wipPin);
   // The commits are pushed, so "fixes #12" in one would close an unrelated issue when merged
   // (ADR-0072). Broken before anything is tied to a SHA; a commit of an earlier Attempt, or one
   // someone else pushed, is never made again.
@@ -3065,8 +3094,9 @@ async function inspect(worktree: string, baseSha: string, attemptId: string): Pr
     { base: baseSha, keep: `${ATTEMPT_REFS}*`, pin },
     neutraliseClosingKeywords,
   );
-  // The WIP commit is the head.
-  const wipCommit = left === undefined ? null : (reworded?.toSha ?? left.sha);
+  // The WIP commit was the head; made again with the others, it is the new head.
+  const wip = await resolveCommit(worktree, wipPin);
+  const wipCommit = wip !== undefined && wip === reworded?.fromSha ? reworded.toSha : (wip ?? null);
   const headSha = await resolveCommit(worktree, 'HEAD');
   if (headSha === undefined) throw new Error(`the Worktree ${worktree} has no HEAD`);
   const commits = (await commitsBetween(worktree, baseSha, headSha)).map((c) => c.sha);

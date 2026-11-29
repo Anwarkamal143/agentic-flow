@@ -19,6 +19,7 @@ import {
   type RunningRuntime,
 } from '../support/factory.js';
 import {
+  addRepository,
   createJob,
   createProject,
   declareCommands,
@@ -129,8 +130,7 @@ async function runtimeWith(tasks: unknown[], config: Record<string, unknown>) {
   useFakeHarness(home, scriptWith({}, { 'add-sum': tasks }));
   const rt = await startRuntime(home);
   await createProject(rt, 'demo');
-  const res = await rt.home.cli(['repo', 'add', tinyTsRepo(), '--project', 'demo', '--yes']);
-  if (res.code !== 0) throw new Error(`repo add failed: ${res.stderr}`);
+  await addRepository(rt, tinyTsRepo());
   const [repo] = await json<[{ id: string; projectId: string; clonePath: string }]>(
     rt.request('/v1/repositories'),
   );

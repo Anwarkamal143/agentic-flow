@@ -31,6 +31,7 @@ import {
 import { fakeGitHub, type FakeGitHub } from '../support/github.js';
 import { emptyDeliveryNote } from '@factory/domain';
 import {
+  addRepository,
   createProject,
   declareCommands,
   json,
@@ -204,7 +205,10 @@ async function githubHome(
   git(src, ['remote', 'add', 'origin', remote.remoteUrl]);
   const home = await initializedHome();
   useFakeHarness(home, script);
-  patchFactoryConfig(home, { github: { token: 'env:GH_ACCESS', apiBaseUrl: gh.url } });
+  // A short poll interval: C1 waits for the poller to see the merge (the default is 30 s).
+  patchFactoryConfig(home, {
+    github: { token: 'env:GH_ACCESS', apiBaseUrl: gh.url, pollIntervalMs: 250 },
+  });
   return { home, gh, src };
 }
 
@@ -216,8 +220,7 @@ const runtimeEnv = (gh: FakeGitHub, extra: Record<string, string> = {}) => ({
 
 async function register(rt: RunningRuntime, src: string): Promise<RepoBody> {
   await createProject(rt, 'demo');
-  const added = await rt.home.cli(['repo', 'add', src, '--project', 'demo', '--yes']);
-  expect(added.code, added.stderr).toBe(0);
+  await addRepository(rt, src);
   const [repo] = await json<RepoBody[]>(rt.request('/v1/repositories'));
   if (repo === undefined) throw new Error('no Repository');
   await declareCommands(rt, repo.id);

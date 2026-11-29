@@ -12,6 +12,7 @@ import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  git,
   initializedHome,
   startRuntime,
   useFakeHarness,
@@ -300,6 +301,57 @@ describe('crash recovery (A5)', () => {
     const [task] = await json<TaskBody[]>(again.request(`/v1/jobs/${jobId}/tasks`));
     expect(task?.blocker).toMatchObject({ kind: 'recovery', reason: 'recovery_uncertain' });
     expect([...(await developerStarts(again, jobId)).values()], 'no Retry').toEqual([1]);
+  });
+
+  it('still records the WIP commit and the reworded commits when killed right after it made them', async () => {
+    const home = await initializedHome();
+    const work = validTaskResponse();
+    useFakeHarness(
+      home,
+      scriptWith(
+        {},
+        {
+          'add-sum': [
+            {
+              ...work,
+              steps: [
+                { write: { path: 'src/math.ts', content: 'export const sum = 0;\n' } },
+                { commit: 'Start on sum\n\nFixes #7.' },
+                ...work.steps.filter((s) => !('commit' in s)),
+              ],
+            },
+          ],
+        },
+      ),
+    );
+    const rt = await startRuntime(home, {
+      env: { FACTORY_TEST_CRASH_AT: 'attempt.after_inspect' },
+    });
+    killGroupsOnFinish(rt);
+    const repo = await registeredRepo(rt);
+    const created = await createJob(rt, repo.id);
+    await rt.exited; // it killed itself after the branch moved, before anything was recorded
+
+    const again = await startRuntime(home);
+    const job = await waitForJob(again, created.id, settled, 60_000);
+    expect(job.status, again.output()).toBe('completed');
+    const [attempt] = await json<
+      (AttemptBody & { headSha: string; wipCommit: string | null; commits: string[] })[]
+    >(again.request(`/v1/jobs/${created.id}/attempts`));
+    expect(attempt?.wipCommit, 'the WIP commit is flagged').toBe(attempt?.headSha);
+    const reworded = (
+      await json<EventBody[]>(again.request(`/v1/jobs/${created.id}/events?limit=1000`))
+    ).filter((e) => e.type === 'attempt.commits_reworded');
+    expect(reworded, 'recorded once').toHaveLength(1);
+    const [registered] = await json<{ clonePath: string }[]>(again.request('/v1/repositories'));
+    if (registered === undefined) throw new Error('no Repository');
+    const shaOf = (rev: string) => git(registered.clonePath, ['rev-parse', rev]).trim();
+    const before = shaOf(`refs/factory/reworded/${attempt?.id ?? ''}`);
+    expect(reworded[0]?.payload).toMatchObject({
+      fromSha: before,
+      toSha: attempt?.headSha,
+      reworded: [shaOf(`${before}~1`)],
+    });
   });
 
   it('resumes a closure cut short after its Delivery Report: no second report, Worktrees removed', async () => {
