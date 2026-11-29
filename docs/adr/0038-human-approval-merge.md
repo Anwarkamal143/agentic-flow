@@ -1,6 +1,6 @@
 # The `human_approval` Merge Policy and the factory's merge
 
-**Status:** accepted (#59, Phase C, C3). These are routine, reversible choices inside the Phase C design (#52): Q5, Q7, Q15, Q21 in PROGRESS.md, and ARCHITECTURE §8.1's `merge_method_refused`.
+**Status:** accepted (#59, Phase C, C3). These are routine, reversible choices inside the Phase C design (#52): Q5, Q7, Q15, Q21 in PROGRESS.md, and ARCHITECTURE §8.1's `merge_method_refused`. Amended 2026-11-29 (ADR-0076): a poll also starts the approved merge, when the last unapproved PR was merged on GitHub.
 
 ## The Merge Policy and the merge method are stored on the Repository
 

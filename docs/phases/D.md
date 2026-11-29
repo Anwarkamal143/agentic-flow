@@ -1,6 +1,6 @@
 # Phase D — Multi-project, multi-repo, onboarding: phase report
 
-Status: **accepted by the human** (2026-11-29). The rest of this report is as written for that review, apart from follow-up 1. Accepting the phase didn't settle the commit-rewriting crash window, which is still open. Phase E has not been started.
+Status: **accepted by the human** (2026-11-29). The rest of this report is as written for that review, apart from follow-up 1. Accepting the phase didn't settle the commit-rewriting crash window. **It and most of the other follow-ups were fixed afterwards on `fix/phase-d-follow-ups` (ADR-0076)**; [Follow-ups](#follow-ups) says which, and what is still open. Phase E has not been started.
 
 **Nothing in Phase D is `[real]`.** Every result below comes from the Fake Harness and the fake GitHub (`tests/support/github.ts`, over real local HTTP). No Phase D code has run with the real Claude Code or against the real GitHub, and `pnpm test:real` was not run. The local tier (Tier 0) is still a guardrail, not isolation.
 
@@ -266,14 +266,14 @@ ADR-0049 to ADR-0053 record the design agreed with the human. ADR-0054 to ADR-00
 **For the human to decide:**
 
 1. **Accept or reject Phase D: accepted 2026-11-29.** When the gate ran, no Phase D code had been merged to `main` (the design docs had, #116). PR #118's description says "Closes" for #93 to #115, so merging it closes all of them. Phase E waits for your go-ahead.
-2. **Commit rewriting:** accept it as it is, or ask for a crash-safe record first. Should it be tried on the real GitHub before it is relied on?
+2. **Commit rewriting:** the human asked for the fix, and the record is crash-safe now (ADR-0076). **Still open:** should it be tried on the real GitHub before it is relied on?
 3. **A real multi-repo run.** No exit test needs one, but nothing in Phase D has been tested beyond the fakes.
 4. **Spec issues 46 and 47,** when planning Phase E.
 
-**Suggested tickets (none created or started):**
+**Suggested at the gate, and what happened since (ADR-0076; no tickets were created):**
 
-- A crash-safe record of reworded commits, and of the WIP commit.
-- The `human_approval` Job that stays waiting after a human merges the last unapproved PR.
-- The intermittent "runtime did not become ready within 10s" failures.
-- A test of the report when re-checked Tasks fail, and polling open PRs during a re-check.
-- Splitting the three large pieces of code.
+- **Fixed:** a crash-safe record of reworded commits, and of the WIP commit.
+- **Fixed:** the `human_approval` Job that stays waiting after a human merges the last unapproved PR. A scenario reproduced it first.
+- **Still open:** the intermittent "runtime did not become ready within 10s" failures. Sleep is ruled out; load fits but isn't proven. The error now says more, and the 10 s limit is unchanged.
+- **Done:** a test of the report when re-checked Tasks fail (its wording was already right), and polling open PRs during a re-check, to record only.
+- **Done:** splitting the three large pieces of code, with no behaviour change.
