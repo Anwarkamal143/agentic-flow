@@ -19,6 +19,7 @@ import {
   type RunningRuntime,
 } from '../support/factory.js';
 import {
+  addRepository,
   capAttempts,
   createProject,
   declareCommands,
@@ -162,8 +163,7 @@ async function runtimeOn(
   useFakeHarness(home, script(src));
   const rt = await startRuntime(home);
   await createProject(rt, 'demo');
-  const added = await rt.home.cli(['repo', 'add', src, '--project', 'demo', '--yes']);
-  expect(added.code, added.stderr).toBe(0);
+  await addRepository(rt, src);
   const [repo] = await json<RepoBody[]>(rt.request('/v1/repositories'));
   if (repo === undefined) throw new Error('no Repository');
   await declareCommands(rt, repo.id);
