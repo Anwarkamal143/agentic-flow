@@ -444,7 +444,7 @@ function job(argv: string[]): Promise<number> | number {
           : MergePolicySchema.safeParse(values['merge-policy']);
       if (mergePolicy?.success === false) {
         process.stderr.write(
-          `factory: --merge-policy takes ${MergePolicySchema.options.join(' or ')} (auto_if_low_risk_and_green is not available until Phase E)\n\n${USAGE}`,
+          `factory: --merge-policy takes ${MergePolicySchema.options.join(' or ')} (auto_if_low_risk_and_green is not available yet: Phase F)\n\n${USAGE}`,
         );
         return 2;
       }

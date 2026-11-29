@@ -1,7 +1,7 @@
 /**
  * The Merge Policy (#59, ADR-0038): stored on the Repository, `never_auto` by
  * default; a Job override may only make it stricter, and
- * `auto_if_low_risk_and_green` is refused until Phase E. Under
+ * `auto_if_low_risk_and_green` is refused (Phase F). Under
  * `human_approval` the `merge` item offers `merge` only while every other
  * Merge Gate condition passes.
  */
@@ -50,7 +50,7 @@ function input(overrides: Partial<MergeGateInput> = {}): MergeGateInput {
 }
 
 describe('the Merge Policy', () => {
-  it('accepts never_auto and human_approval and refuses auto_if_low_risk_and_green until Phase E', () => {
+  it('accepts never_auto and human_approval and refuses auto_if_low_risk_and_green (Phase F)', () => {
     expect(MergePolicySchema.parse('never_auto')).toBe('never_auto');
     expect(MergePolicySchema.parse('human_approval')).toBe('human_approval');
     expect(MergePolicySchema.safeParse('auto_if_low_risk_and_green').success).toBe(false);

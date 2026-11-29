@@ -456,7 +456,7 @@ describe('the human_approval Merge Policy (C3)', { timeout: 150_000 }, () => {
       'auto_if_low_risk_and_green',
     ]);
     expect(cli.code).toBe(2);
-    expect(cli.stderr).toMatch(/Phase E/);
+    expect(cli.stderr).toMatch(/auto_if_low_risk_and_green is not available yet: Phase F/);
     expect(await json<RepoBody[]>(rt.request('/v1/repositories'))).toHaveLength(1);
   });
 

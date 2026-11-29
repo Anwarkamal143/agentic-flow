@@ -237,7 +237,7 @@ The factory-wide configuration level, above every Project. It replaces "org" for
 _Avoid_: Org, global config
 
 **Effective Configuration**:
-The settings that result for one Job once every configuration level is resolved, frozen when the Job is created. Unlike the Workflow Snapshot, a human may deliberately re-freeze it.
+The settings that result for one Job once every configuration level is resolved, frozen when the Job is created. Letting a human deliberately re-freeze it, unlike the Workflow Snapshot, is planned for Phase F and not available yet.
 _Avoid_: Config (on its own), merged settings
 
 ### Human decisions

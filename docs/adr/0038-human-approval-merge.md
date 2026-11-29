@@ -5,7 +5,7 @@
 ## The Merge Policy and the merge method are stored on the Repository
 
 - Two columns on `repositories` (migration 0019): `merge_policy` (`never_auto | human_approval`, default `never_auto`) and `merge_method` (`merge | squash | rebase`, default `merge`). They are set at `factory repo add --merge-policy … --merge-method …`. There is no command to change them after registration, as with the GitHub coordinates. They are columns, not part of the profile, because they are policy, not detected commands.
-- `MergePolicySchema` has `never_auto` and `human_approval` only, so `auto_if_low_risk_and_green` is refused by the API schema and by the CLI ("not available until Phase E").
+- `MergePolicySchema` has `never_auto` and `human_approval` only, so `auto_if_low_risk_and_green` is refused by the API schema and by the CLI ("not available yet: Phase F"; moved from Phase E by the human on 2026-11-29, spec issue 47).
 - **A Job override** (`POST /v1/jobs` `mergePolicy`, `factory job create --merge-policy`) may only make the policy stricter. `resolveMergePolicy` (pure) orders the policies strictest first: `never_auto`, then `human_approval`. A looser override is refused with 409 `merge_policy_looser`.
 - The resolved policy is frozen into the Job's Effective Configuration as `mergePolicy: {value, source: repository | job}`, like the other settings. Jobs created before #59 parse as `never_auto` (source `repository`), the only policy they could have had. The gate, the `merge` item and the Delivery Report read the Job's frozen policy, never the Repository's current one.
 

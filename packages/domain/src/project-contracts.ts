@@ -141,7 +141,7 @@ export const RegisterRepositoryInputSchema = z.object({
       message: 'must be a GitHub repository as owner/name (for example acme/widgets)',
     })
     .optional(),
-  /** `repo add --merge-policy`; default `never_auto`. `auto_if_low_risk_and_green` is refused until Phase E. */
+  /** `repo add --merge-policy`; default `never_auto`. `auto_if_low_risk_and_green` is refused (Phase F). */
   mergePolicy: MergePolicySchema.optional(),
   /** `repo add --merge-method`; default `merge`. */
   mergeMethod: MergeMethodSchema.optional(),
