@@ -23,6 +23,7 @@ import {
   PriceTableSchema,
   TokenReferenceTextSchema,
   tokenReferenceOf,
+  type AccountSettings,
   type TokenReference,
 } from '@factory/domain';
 import { z } from 'zod';
@@ -114,6 +115,14 @@ export const HarnessConfigSchema = z.discriminatedUnion('id', [
     .strict(),
 ]);
 export type HarnessConfig = z.infer<typeof HarnessConfigSchema>;
+
+/** The settings that say which Harness Account Harness Runs use (ADR-0092). */
+export function accountSettings(harness: HarnessConfig): AccountSettings {
+  return {
+    harnessId: harness.id,
+    billing: harness.id === 'claude-code' ? harness.billing : null,
+  };
+}
 
 export const FactoryConfigSchema = z.object({
   version: z.literal(1),

@@ -10,12 +10,15 @@ import type {
   RepositorySetBy,
   PullRequestRecord,
   Review,
+  JobUsage,
   SecretScan,
   Task,
 } from '@factory/domain';
 import {
   describeSecretMatch,
+  describeRunUsage,
   describeSecretScan,
+  describeUsageTotals,
   emptyDeliveryNote,
   SECURITY_TIER_LABELS,
 } from '@factory/domain';
@@ -362,6 +365,27 @@ export function SecretScans({ scans }: { scans: SecretScan[] }) {
             ))}
           </ul>
         )}
+      </CardContent>
+    </Card>
+  );
+}
+
+/** Every Harness Run's usage (ADR-0092); what isn't known is never counted as zero. */
+export function HarnessRunUsage({ usage }: { usage: JobUsage }) {
+  return (
+    <Card data-testid="usage">
+      <CardHeader>
+        <CardTitle>Usage</CardTitle>
+        <CardDescription>{describeUsageTotals(usage.totals)}</CardDescription>
+      </CardHeader>
+      <CardContent>
+        <ul className="space-y-1 text-sm">
+          {usage.runs.map((run) => (
+            <li key={run.id}>
+              {run.role} #{run.n}: {describeRunUsage(run)}
+            </li>
+          ))}
+        </ul>
       </CardContent>
     </Card>
   );

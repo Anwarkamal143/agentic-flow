@@ -103,8 +103,12 @@ import type { HarnessExit } from '@factory/domain';
 export interface HarnessUsage {
   /** The trust of the token counts. */
   tag: UsageTag;
+  /** Cache reads and writes included. */
   inputTokens: number | null;
   outputTokens: number | null;
+  /** How much of `inputTokens` was read from the cache, and written to it. Absent or null: unknown. */
+  cacheReadTokens?: number | null;
+  cacheWriteTokens?: number | null;
   costUsd: number | null;
   /** The trust of `costUsd`; `tag` when absent. */
   costTag?: CostTag;

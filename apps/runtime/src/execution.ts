@@ -133,7 +133,7 @@ import {
   type JobState,
   type StageRunStepper,
 } from './engine.js';
-import { finishHarnessRun, startHarnessRun } from './harness-runs.js';
+import type { HarnessRuns } from './harness-runs.js';
 import { newId } from './ids.js';
 import { latestStageRunOfTask, stageIdOfTask } from './task-stage.js';
 import { PassLoop } from './pass-loop.js';
@@ -162,6 +162,7 @@ import {
   mergeBaseIn,
   passedAttemptOf,
 } from './base-change.js';
+import { parseProcess, type AttemptProcess } from './attempt-process.js';
 import { withCloneLock } from './clone-lock.js';
 import { blockOnForeignRewrite } from './foreign-push.js';
 import {
@@ -225,6 +226,8 @@ export interface TaskSchedulerOptions {
   db: FactoryDb;
   /** `undefined`: no Harness is configured, so ready Tasks wait. */
   harness: AgentHarness | undefined;
+  /** Starts and finishes every Harness Run; shared with the proposal-Stage scheduler. */
+  harnessRuns: HarnessRuns;
   /** The Factory Level's `concurrency.global`, read at each claim: Tasks in flight at once, over every Job. */
   globalConcurrency: () => number;
   harnessVersion: string | null;
@@ -271,9 +274,6 @@ export type Resumption =
   | { kind: 'resume'; from: 'verification' | 'review'; attemptId: string }
   | { kind: 'closure'; stageRunId: string; jobId: string }
   | { kind: 'pull_request'; stageRunId: string; jobId: string };
-
-/** See {@link AttemptProcessSchema}. */
-export type AttemptProcess = z.infer<typeof AttemptProcessSchema>;
 
 /**
  * One unit of work in flight (an Attempt or a closure), and the process it
@@ -379,28 +379,7 @@ interface RunInput {
   reprompt?: readonly RuleIssue[];
 }
 
-/**
- * The process an Attempt is waiting on, recorded on the Attempt
- * (`process_json`) before it starts and cleared once its end is recorded.
- * `run`: the Harness Run's number in its loop (2 for the re-prompt).
- * `startedAt`: ms since the epoch. `token`: the Harness's re-attach token.
- */
-const AttemptProcessSchema = z.object({
-  kind: z.enum(['harness', 'verification', 'setup']),
-  role: z.enum(['developer', 'reviewer']).optional(),
-  run: z.number().int().optional(),
-  spool: z.string(),
-  startedAt: z.number(),
-  wallClockMs: z.number(),
-  executionId: z.string().optional(),
-  token: z.string().optional(),
-  pid: z.number().int().optional(),
-});
-
-/** An Attempt's `process_json`. */
-export function parseProcess(json: string): AttemptProcess {
-  return AttemptProcessSchema.parse(JSON.parse(json));
-}
+export { parseProcess } from './attempt-process.js';
 
 type Outcome = AttemptOutcome;
 
@@ -519,6 +498,7 @@ export class TaskScheduler {
       onCommit: this.opts.onCommit,
       log: this.opts.log,
     });
+    this.opts.harnessRuns.check();
   }
 
   private jobOf(r: Resumption): string | undefined {
@@ -2429,7 +2409,9 @@ export class TaskScheduler {
       startedAt: Date.now(),
       wallClockMs: input.wallClockMs,
     };
-    const started = await startHarnessRun(this.opts, harness, {
+    const started = await this.opts.harnessRuns.start(harness, {
+      owner: { taskId: ctx.task.id, attemptId: ctx.attemptId },
+      n: input.run,
       start: {
         role: input.role,
         prompt: input.prompt,
@@ -2447,14 +2429,13 @@ export class TaskScheduler {
       payload: {
         attemptId: ctx.attemptId,
         taskId: ctx.task.id,
-        n: input.run,
         template: input.template,
         ...(input.reprompt === undefined ? {} : { reprompt: { issues: input.reprompt } }),
       },
-      starting: () => {
-        this.recordProcess(this.opts.db, ctx.attemptId, record);
+      starting: (tx, harnessRunId) => {
+        this.recordProcess(tx, ctx.attemptId, { ...record, harnessRunId });
       },
-      started: (tx, run) => {
+      started: (tx, harnessRunId, run) => {
         if (input.role === 'developer' && run.sessionRef !== undefined) {
           tx.update(schema.attempts)
             .set({ sessionRef: run.sessionRef })
@@ -2463,6 +2444,7 @@ export class TaskScheduler {
         }
         this.recordProcess(tx, ctx.attemptId, {
           ...record,
+          harnessRunId,
           executionId: run.executionId,
           ...(run.process === undefined ? {} : { pid: run.process.pid, token: run.process.token }),
         });
@@ -2524,13 +2506,19 @@ export class TaskScheduler {
   ): Promise<{ result: HarnessRawResult | undefined; sessionRef: string | undefined }> {
     const { harness } = ctx;
     const recorded = requireAttempt(this.opts.db, ctx.attemptId).processJson;
-    const spool = recorded === null ? undefined : parseProcess(recorded).spool;
+    const process = recorded === null ? undefined : parseProcess(recorded);
+    const spool = process?.spool;
     if (started === undefined) {
       this.recordProcess(this.opts.db, ctx.attemptId, undefined);
+      this.opts.harnessRuns.check();
       if (spool !== undefined) rmSync(spool, { recursive: true, force: true });
       return { result: undefined, sessionRef: undefined };
     }
-    const { result } = await finishHarnessRun(this.opts, harness, {
+    if (process?.harnessRunId === undefined) {
+      throw new Error(`Attempt ${ctx.attemptId} has no record of its Harness Run`);
+    }
+    const { result } = await this.opts.harnessRuns.finish(harness, {
+      id: process.harnessRunId,
       jobId: ctx.job.id,
       run: started,
       spool,

@@ -4,6 +4,7 @@ import {
   AcceptanceCriteria,
   JobOverview,
   PullRequests,
+  HarnessRunUsage,
   SecretScans,
   StageRuns,
   Tasks,
@@ -38,7 +39,8 @@ export default async function JobPage({ params }: { params: Promise<{ id: string
       return <RuntimeUnavailableNotice message={err.message} />;
     throw err;
   }
-  const { job, criteria, tasks, attempts, reviews, pullRequests, secretScans, events } = detail;
+  const { job, criteria, tasks, attempts, reviews, pullRequests, secretScans, usage, events } =
+    detail;
 
   return (
     <div className="space-y-6">
@@ -47,6 +49,7 @@ export default async function JobPage({ params }: { params: Promise<{ id: string
       <StageRuns job={job} />
       <PullRequests pullRequests={pullRequests} />
       <SecretScans scans={secretScans} />
+      <HarnessRunUsage usage={usage} />
       <AcceptanceCriteria criteria={criteria} />
       <EffectiveConfigCard
         config={job.effectiveConfig}

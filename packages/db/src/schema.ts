@@ -3,6 +3,7 @@ import {
   type AnySQLiteColumn,
   integer,
   primaryKey,
+  real,
   sqliteTable,
   text,
   uniqueIndex,
@@ -924,3 +925,73 @@ export const githubState = sqliteTable('github_state', {
   pauseStatus: integer('pause_status'),
   updatedAt: text('updated_at').notNull(),
 });
+
+/**
+ * A Harness Account (ADR-0082, ADR-0092): one set of credentials a Harness
+ * runs under, known by its id and the operator's name for it. No credential,
+ * nor anything read from one, is stored. At most one is active.
+ */
+export const harnessAccounts = sqliteTable(
+  'harness_accounts',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    harnessId: text('harness_id').notNull(),
+    /** `subscription | api_key`; null when the Harness isn't billed. */
+    billing: text('billing'),
+    active: integer('active', { mode: 'boolean' }).notNull(),
+    createdAt: text('created_at').notNull(),
+    version: integer('version').notNull(),
+  },
+  (t) => [
+    uniqueIndex('harness_accounts_active')
+      .on(t.active)
+      .where(sql`"active" = 1`),
+  ],
+);
+
+/**
+ * One Harness Run and its usage (ADR-0092): of an Attempt, or of a proposal
+ * Stage Run. Written before its process starts and ended once, so a recovery
+ * never adds its usage twice. Null token counts and costs are unknown.
+ */
+export const harnessRuns = sqliteTable(
+  'harness_runs',
+  {
+    id: text('id').primaryKey(),
+    accountId: text('account_id')
+      .notNull()
+      .references(() => harnessAccounts.id),
+    jobId: text('job_id')
+      .notNull()
+      .references(() => jobs.id),
+    /** Set for a proposal Stage's. */
+    stageRunId: text('stage_run_id').references(() => stageRuns.id),
+    /** Set, with `attempt_id`, for an Attempt's. */
+    taskId: text('task_id').references(() => tasks.id),
+    attemptId: text('attempt_id').references(() => attempts.id),
+    stageId: text('stage_id').notNull(),
+    role: text('role').notNull(),
+    n: integer('n').notNull(),
+    /** `running | uncertain | finished | lost` (`HarnessRunState`). */
+    state: text('state').notNull(),
+    /** Its process files, which show whether its process stopped. */
+    spool: text('spool').notNull(),
+    startedAt: text('started_at').notNull(),
+    finishedAt: text('finished_at'),
+    exitJson: text('exit_json'),
+    usageTag: text('usage_tag').notNull().default('unknown'),
+    /** Cache reads and writes included. */
+    inputTokens: integer('input_tokens'),
+    outputTokens: integer('output_tokens'),
+    cacheReadTokens: integer('cache_read_tokens'),
+    cacheWriteTokens: integer('cache_write_tokens'),
+    costUsd: real('cost_usd'),
+    costTag: text('cost_tag').notNull().default('unknown'),
+  },
+  (t) => [
+    index('harness_runs_job').on(t.jobId),
+    index('harness_runs_account').on(t.accountId),
+    index('harness_runs_state').on(t.state),
+  ],
+);

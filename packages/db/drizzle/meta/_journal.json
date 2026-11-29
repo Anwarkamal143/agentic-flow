@@ -288,6 +288,13 @@
       "when": 1795978977018,
       "tag": "0040_wealthy_kingpin",
       "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "6",
+      "when": 1795981111197,
+      "tag": "0041_massive_hiroim",
+      "breakpoints": true
     }
   ]
 }

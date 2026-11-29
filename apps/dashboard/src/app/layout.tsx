@@ -36,6 +36,9 @@ export default function RootLayout({ children }: { children: ReactNode }) {
               >
                 Live activity
               </Link>
+              <Link href="/account" className="text-sm text-muted-foreground hover:text-foreground">
+                Account
+              </Link>
               <Link href="/setup" className="text-sm text-muted-foreground hover:text-foreground">
                 Setup
               </Link>

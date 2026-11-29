@@ -12,6 +12,7 @@ import {
   InspectRepositoryInputSchema,
   CreateProjectInputSchema,
   ProjectConfigSchema,
+  SetAccountInputSchema,
   SetFactoryConfigInputSchema,
   ImportConfigInputSchema,
   SetProjectConfigInputSchema,
@@ -37,6 +38,7 @@ import { Hono, type Context } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
 import type { HarnessCredentials } from '@factory/harness';
+import type { HarnessAccountService } from './harness-accounts.js';
 import type { ActivityService } from './activity.js';
 import type { ArtifactStore } from './artifacts.js';
 import type { DoctorReport } from './doctor.js';
@@ -99,6 +101,8 @@ export interface AppDeps {
   artifacts: ArtifactStore;
   /** The (redacted) Harness and verification output of a Job's Attempts. */
   logs(jobId: string): JobLogEntry[];
+  /** The Harness Accounts, and what each Harness Run used (ADR-0092). */
+  accounts: HarnessAccountService;
   /** The Job's secret scans: rules and places, never values (ADR-0088). */
   secretScans(jobId: string): SecretScan[];
   /** The running Attempts and their redacted tails (ADR-0018). */
@@ -142,6 +146,13 @@ export function createApp(deps: AppDeps): Hono {
 
   app.get('/v1/status', (c) => c.json(deps.status()));
   app.get('/v1/github', (c) => c.json(deps.github()));
+
+  app.get('/v1/harness-accounts', (c) => c.json(deps.accounts.list()));
+  app.post('/v1/harness-accounts/:id/set', async (c) => {
+    const input = await parseBody(c, SetAccountInputSchema);
+    return c.json(deps.accounts.set(c.req.param('id'), input, OPERATOR));
+  });
+  app.get('/v1/harness-accounts/:id/audit', (c) => c.json(deps.accounts.audit(c.req.param('id'))));
 
   app.get('/v1/doctor', async (c) => c.json(await deps.doctor()));
 
@@ -239,6 +250,11 @@ export function createApp(deps: AppDeps): Hono {
     const id = c.req.param('id');
     deps.jobs.get(id); // 404 for an unknown Job
     return c.json(deps.logs(id));
+  });
+  app.get('/v1/jobs/:id/usage', (c) => {
+    const id = c.req.param('id');
+    deps.jobs.get(id); // 404 for an unknown Job
+    return c.json(deps.accounts.jobUsage(id));
   });
   app.get('/v1/jobs/:id/secret-scans', (c) => {
     const id = c.req.param('id');

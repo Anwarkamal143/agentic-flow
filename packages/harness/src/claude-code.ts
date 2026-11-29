@@ -401,9 +401,11 @@ function usageOf(stream: ClaudeStream, costing: Costing): HarnessUsage {
     prices: costing.prices,
   });
   return {
-    tag: u === undefined ? 'unknown' : 'actual',
-    inputTokens: u === undefined ? null : u.inputTokens,
-    outputTokens: u === undefined ? null : u.outputTokens,
+    tag: u?.inputTokens == null || u.outputTokens === null ? 'unknown' : 'actual',
+    inputTokens: u?.inputTokens ?? null,
+    outputTokens: u?.outputTokens ?? null,
+    cacheReadTokens: u?.cacheReadTokens ?? null,
+    cacheWriteTokens: u?.cacheWriteTokens ?? null,
     ...cost,
     ...(costing.billing === undefined ? {} : { billing: costing.billing }),
   };
@@ -485,7 +487,15 @@ export interface ClaudeStream {
         errors: string[];
         terminalReason: string | undefined;
         apiErrorStatus: number | undefined;
-        usage: { inputTokens: number; outputTokens: number } | undefined;
+        /** `null`: the Harness didn't say, so it is unknown. */
+        usage:
+          | {
+              inputTokens: number | null;
+              outputTokens: number | null;
+              cacheReadTokens: number | null;
+              cacheWriteTokens: number | null;
+            }
+          | undefined;
         /** `modelUsage`, per model. */
         models: ModelTokens[];
       }
@@ -516,7 +526,6 @@ export function parseClaudeStream(output: string): ClaudeStream {
     }
     const r = ResultEventSchema.safeParse(value);
     if (!r.success) continue;
-    const u = r.data.usage;
     result = {
       subtype: r.data.subtype,
       isError: r.data.is_error === true,
@@ -524,17 +533,7 @@ export function parseClaudeStream(output: string): ClaudeStream {
       errors: r.data.errors ?? [],
       terminalReason: r.data.terminal_reason ?? undefined,
       apiErrorStatus: r.data.api_error_status ?? undefined,
-      usage:
-        u === undefined
-          ? undefined
-          : {
-              // Cached input is input too: the Harness Run read it.
-              inputTokens:
-                (u.input_tokens ?? 0) +
-                (u.cache_creation_input_tokens ?? 0) +
-                (u.cache_read_input_tokens ?? 0),
-              outputTokens: u.output_tokens ?? 0,
-            },
+      usage: tokensOf(r.data),
       models: Object.entries(r.data.modelUsage ?? {}).map(([model, m]) => ({
         model,
         inputTokens: m.inputTokens ?? 0,
@@ -546,6 +545,36 @@ export function parseClaudeStream(output: string): ClaudeStream {
     };
   }
   return { result, billedTo, lastText };
+}
+
+/**
+ * The tokens a result reports. Cached input is input too: the Harness Run read
+ * it. A count that `usage` leaves out is taken from the per-model counts if
+ * every model has it; otherwise it is unknown, never zero.
+ */
+function tokensOf(
+  r: z.infer<typeof ResultEventSchema>,
+): NonNullable<ClaudeStream['result']>['usage'] {
+  const u = r.usage;
+  if (u === undefined) return undefined;
+  const models = Object.values(r.modelUsage ?? {});
+  const overModels = (key: 'cacheReadInputTokens' | 'cacheCreationInputTokens') => {
+    const counts = models.map((m) => m[key]).filter((n) => n !== undefined);
+    return models.length === 0 || counts.length < models.length
+      ? null
+      : counts.reduce((a, b) => a + b, 0);
+  };
+  const cacheReadTokens = u.cache_read_input_tokens ?? overModels('cacheReadInputTokens');
+  const cacheWriteTokens = u.cache_creation_input_tokens ?? overModels('cacheCreationInputTokens');
+  return {
+    inputTokens:
+      u.input_tokens === undefined || cacheReadTokens === null || cacheWriteTokens === null
+        ? null
+        : u.input_tokens + cacheReadTokens + cacheWriteTokens,
+    outputTokens: u.output_tokens ?? null,
+    cacheReadTokens,
+    cacheWriteTokens,
+  };
 }
 
 function parseLine(line: string): unknown {

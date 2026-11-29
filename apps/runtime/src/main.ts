@@ -12,6 +12,7 @@ import { appendEvent, openDatabase } from '@factory/db';
 import {
   ConfigError,
   RUNTIME_HOST,
+  accountSettings,
   ensureHomeDirs,
   githubSettings,
   isProcessAlive,
@@ -39,6 +40,8 @@ import {
   type Billing,
 } from '@factory/domain';
 import { GitHubPort, TokenSource } from '@factory/github';
+import { HarnessAccountService } from './harness-accounts.js';
+import { HarnessRuns } from './harness-runs.js';
 import { clockFromEnv } from './clock.js';
 import { createApp, type RuntimeStatus } from './app.js';
 import { InboxService } from './inbox.js';
@@ -211,6 +214,11 @@ function configuredHarness(): AgentHarness | undefined {
   }
 }
 const harness = configuredHarness();
+const accounts = new HarnessAccountService(database.db, () => {
+  notify();
+});
+// The account Harness Runs use (ADR-0092), created before recovery reads what was left running.
+if (config.harness !== undefined) accounts.ensure(accountSettings(config.harness));
 const detection = await harness?.detect();
 // A configured Harness that can't be driven is a configuration error: no Run would be honest.
 if (harness !== undefined && detection !== undefined) {
@@ -233,6 +241,16 @@ let port = 0;
 const outbox = new Outbox(database.db);
 const artifacts = new ArtifactStore(database.db, home.root, redact);
 const holder = `runtime:${String(process.pid)}`;
+const harnessRuns = new HarnessRuns({
+  db: database.db,
+  clock,
+  onCommit: () => {
+    notify();
+  },
+  log,
+});
+/** Set once every part the runtime wakes exists. */
+let notify = (): void => undefined;
 
 /**
  * Crash recovery (ADR-0012), before anything is scheduled and before the API
@@ -246,6 +264,7 @@ const recovered =
         db: database.db,
         holder,
         spoolRoot: home.spoolDir,
+        harnessRuns,
         onCommit: () => undefined,
         log,
       });
@@ -271,6 +290,7 @@ const scheduler = new StageScheduler({
   db: database.db,
   holder,
   harness,
+  harnessRuns,
   artifacts,
   spoolRoot: home.spoolDir,
   onCommit: () => {
@@ -307,6 +327,7 @@ const cleanup = new CleanupWorker(
 const tasks = new TaskScheduler({
   db: database.db,
   harness,
+  harnessRuns,
   harnessVersion: detection?.version ?? null,
   globalConcurrency: () => factoryLevel.globalConcurrency(),
   artifacts,
@@ -372,7 +393,7 @@ const merger = new Merger({
   },
   log,
 });
-const notify = () => {
+notify = () => {
   outbox.notify();
   scheduler.wake();
   tasks.wake();
@@ -435,6 +456,7 @@ const app = createApp({
     onboarding: onboarding.show(),
   }),
   github: () => ({ pause: githubPause.state() }),
+  accounts,
   doctor,
   factoryLevel,
   onboarding,

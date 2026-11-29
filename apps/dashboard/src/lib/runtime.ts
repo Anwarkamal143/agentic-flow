@@ -17,6 +17,8 @@ import {
   ArtifactSchema,
   PlanViewSchema,
   PullRequestRecordSchema,
+  HarnessAccountSchema,
+  JobUsageSchema,
   SecretScanSchema,
   ProjectSchema,
   ProjectDetailSchema,
@@ -58,6 +60,8 @@ import {
   type Job,
   type JobSummary,
   type PullRequestRecord,
+  type HarnessAccount,
+  type JobUsage,
   type SecretScan,
   type Review,
   type Task,
@@ -141,6 +145,11 @@ export function githubState(): Promise<GitHubState> {
   return get('/v1/github', GitHubStateSchema);
 }
 
+/** Every Harness Account and what it used (ADR-0092), the active one first. */
+export function harnessAccounts(): Promise<HarnessAccount[]> {
+  return get('/v1/harness-accounts', z.array(HarnessAccountSchema));
+}
+
 export function listJobs(): Promise<JobSummary[]> {
   return get('/v1/jobs', z.array(JobSummarySchema));
 }
@@ -155,6 +164,7 @@ export interface JobDetail {
   /** The Job's pull requests, as the runtime recorded them (no live GitHub read). */
   pullRequests: PullRequestRecord[];
   secretScans: SecretScan[];
+  usage: JobUsage;
   events: FactoryEvent[];
 }
 
@@ -162,18 +172,18 @@ export async function jobDetail(id: string): Promise<JobDetail> {
   const base = `/v1/jobs/${encodeURIComponent(id)}`;
   // The Job first: an unknown id is a 404 before anything else is asked.
   const job = await get(base, JobSchema);
-  const [criteria, tasks, attempts, reviews, pullRequests, secretScans, events] = await Promise.all(
-    [
+  const [criteria, tasks, attempts, reviews, pullRequests, secretScans, usage, events] =
+    await Promise.all([
       get(`${base}/acceptance-criteria`, z.array(AcceptanceCriterionSchema)),
       get(`${base}/tasks`, z.array(TaskSchema)),
       get(`${base}/attempts`, z.array(AttemptSchema)),
       get(`${base}/reviews`, z.array(ReviewSchema)),
       get(`${base}/pull-requests`, z.array(PullRequestRecordSchema)),
       get(`${base}/secret-scans`, z.array(SecretScanSchema)),
+      get(`${base}/usage`, JobUsageSchema),
       jobEvents(base),
-    ],
-  );
-  return { job, criteria, tasks, attempts, reviews, pullRequests, secretScans, events };
+    ]);
+  return { job, criteria, tasks, attempts, reviews, pullRequests, secretScans, usage, events };
 }
 
 /**

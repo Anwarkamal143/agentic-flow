@@ -28,6 +28,7 @@ import { and, eq, inArray } from 'drizzle-orm';
 import { takeOverClaim } from './claim.js';
 import { changeJob, stepAttempt, stepTask, stepWorktree } from './engine.js';
 import { leaseExpiry, parseProcess, settleExecution, type Resumption } from './execution.js';
+import { openRuns, type HarnessRuns } from './harness-runs.js';
 import { latestStageRunOfTask } from './task-stage.js';
 import { releaseAttemptTokens, requireWorktree } from './worktree.js';
 
@@ -39,6 +40,7 @@ export interface RecoveryOptions {
   /** The new runtime's lease holder; it takes over the leases of what it carries on with. */
   holder: string;
   spoolRoot: string;
+  harnessRuns: HarnessRuns;
   onCommit: () => void;
   log: (message: string) => void;
 }
@@ -195,7 +197,7 @@ export async function recoverTasks(opts: RecoveryOptions): Promise<Resumption[]>
     );
     opts.onCommit();
   }
-  await removeStaleSpools(db, opts.spoolRoot);
+  await removeStaleSpools(opts);
   return resumptions;
 }
 
@@ -254,10 +256,15 @@ export async function stopIfAlive(spool: string, startedAt: number): Promise<voi
 /**
  * Removes every spool no Attempt in progress still refers to (they hold raw
  * output), such as a proposal Harness Run's, whose Stage starts again. A
- * process still alive in one is stopped first, so it can't run beside the restart.
+ * process still alive in one is stopped first, so it can't run beside the
+ * restart. One that can't be proven stopped keeps its spool (ADR-0092).
  */
-async function removeStaleSpools(db: FactoryDb, spoolRoot: string): Promise<void> {
-  if (!existsSync(spoolRoot)) return;
+async function removeStaleSpools(opts: RecoveryOptions): Promise<void> {
+  const { db, spoolRoot, harnessRuns } = opts;
+  if (!existsSync(spoolRoot)) {
+    harnessRuns.check();
+    return;
+  }
   const live = new Set(
     db
       .select({ id: schema.attempts.id })
@@ -266,12 +273,19 @@ async function removeStaleSpools(db: FactoryDb, spoolRoot: string): Promise<void
       .all()
       .map((a) => a.id),
   );
-  for (const entry of readdirSync(spoolRoot)) {
-    if (live.has(entry)) continue;
+  const stale = readdirSync(spoolRoot).filter((entry) => !live.has(entry));
+  for (const entry of stale) {
     const dir = join(spoolRoot, entry);
     // An Attempt's directory holds one spool per process; a proposal Run's is the spool itself.
     const spools = existsSync(join(dir, 'pid')) ? [dir] : readdirSync(dir).map((d) => join(dir, d));
     for (const spool of spools) await stopIfAlive(spool, Date.now());
+  }
+  // Read before anything is removed; what can't be proven stopped keeps its spool.
+  harnessRuns.check();
+  const open = openRuns(db).map((r) => r.spool);
+  for (const entry of stale) {
+    const dir = join(spoolRoot, entry);
+    if (open.some((spool) => spool === dir || spool.startsWith(`${dir}/`))) continue;
     rmSync(dir, { recursive: true, force: true });
   }
 }

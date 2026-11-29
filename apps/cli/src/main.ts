@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
 import { MergePolicySchema } from '@factory/domain';
+import { accountList, accountSet } from './commands/account.js';
 import { activity, DEFAULT_TAIL_LINES } from './commands/activity.js';
 import { configExport, configImport, configSet, configShow } from './commands/config.js';
 import { doctor } from './commands/doctor.js';
@@ -35,6 +36,9 @@ Commands:
   status [--json]                 Report whether the runtime is running
   stop                            Stop the runtime cleanly
   doctor [--json]                 Check tools and credential presence (via the runtime)
+  account list [--json]           Show each Harness Account and what it used
+  account set <account> <key> <value> [--expect-version <n>]
+                                  Change one Harness Account setting (name)
   config show [--json]            Show the Factory Level (factory-wide configuration):
                                   its version, each key's value and source
   config set <key> <value> [--expect-version <n>]
@@ -203,6 +207,8 @@ async function main(argv: string[]): Promise<number> {
         yes: values.yes === true,
       });
     }
+    case 'account':
+      return account(rest);
     case 'config':
       return config(rest);
     case 'project':
@@ -248,6 +254,37 @@ async function main(argv: string[]): Promise<number> {
       process.stderr.write(`factory: unknown command '${command}'\n\n${USAGE}`);
       return 2;
   }
+}
+
+function account(args: string[]): Promise<number> {
+  const [sub, ...rest] = args;
+  const { values, positionals } = parseArgs({
+    args: rest,
+    allowPositionals: true,
+    options: { json: { type: 'boolean' }, 'expect-version': { type: 'string' } },
+  });
+  if (sub === 'list' && positionals.length === 0)
+    return accountList({ json: values.json === true });
+  const [id, key, value] = positionals;
+  const version = values['expect-version'];
+  if (
+    sub === 'set' &&
+    positionals.length === 3 &&
+    id !== undefined &&
+    key !== undefined &&
+    value !== undefined &&
+    (version === undefined || /^[1-9]\d*$/.test(version))
+  ) {
+    return accountSet(id, {
+      key,
+      value,
+      ...(version === undefined ? {} : { expectVersion: Number(version) }),
+    });
+  }
+  process.stderr.write(
+    `factory: usage: account list | account set <account> <key> <value>\n\n${USAGE}`,
+  );
+  return Promise.resolve(2);
 }
 
 function config(argv: string[]): Promise<number> | number {

@@ -38,7 +38,7 @@ import { z } from 'zod';
 import { claimNextProposalStage, resumeProposalSlot } from './claim.js';
 import type { ArtifactStore } from './artifacts.js';
 import { changeJob, readJobState, stepTask, type JobState } from './engine.js';
-import { finishHarnessRun, startHarnessRun } from './harness-runs.js';
+import type { HarnessRuns } from './harness-runs.js';
 import { newId } from './ids.js';
 import { PassLoop } from './pass-loop.js';
 import {
@@ -93,6 +93,8 @@ export interface SchedulerOptions {
   holder: string;
   /** `undefined`: no Harness is configured, so queued Stages wait. */
   harness: AgentHarness | undefined;
+  /** Starts and finishes every Harness Run; shared with the Task scheduler. */
+  harnessRuns: HarnessRuns;
   artifacts: ArtifactStore;
   onCommit: () => void;
   /** Where each Harness Run's spool directory goes (ADR-0012). */
@@ -356,9 +358,12 @@ export class StageScheduler {
     const { rejected, replan, respec, rounds } = input.context;
     const clarification = roundsSummary(rounds);
     // A proposal Run is never re-attached: a Stage Run left running starts again.
-    const spool = join(this.opts.spoolRoot, `${run.id}-${String(input.n)}`);
+    // Its spool is its own: an earlier one may still show whether its process stopped.
+    const spool = join(this.opts.spoolRoot, newId('proposal'));
     const subject = { stageRunId: run.id, n: input.n };
-    const started = await startHarnessRun(this.opts, harness, {
+    const started = await this.opts.harnessRuns.start(harness, {
+      owner: { stageRunId: run.id },
+      n: input.n,
       start: {
         role: stage.role,
         prompt: input.prompt,
@@ -392,7 +397,8 @@ export class StageScheduler {
         message: `the ${harness.id} Harness did not start: ${started.message}`,
       };
     }
-    const { judged: outcome } = await finishHarnessRun(this.opts, harness, {
+    const { judged: outcome } = await this.opts.harnessRuns.finish(harness, {
+      id: started.id,
       jobId: run.jobId,
       run: started.run,
       spool,
