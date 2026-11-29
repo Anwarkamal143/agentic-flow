@@ -529,6 +529,89 @@ describe('multi-repo delivery (D1, #106)', { timeout: 150_000 }, () => {
   });
 });
 
+describe('an earlier PR closed after its merge was approved', { timeout: 150_000 }, () => {
+  it('never lets the factory merge the later PR: the merge Stage stops and reports it', async () => {
+    const d = await deliver(['--merge-policy', 'human_approval']);
+    const { rt, gh, job } = d;
+    const offered = async (pr: PullRequestBody) => {
+      const item = await until(
+        async () =>
+          (await json<ItemBody[]>(rt.request('/v1/inbox'))).find(
+            (i) => i.kind === 'merge' && i.state === 'open' && i.subjectRef.startsWith(`${pr.id}@`),
+          ),
+        (i) => i?.options.some((o) => o.id === 'merge') === true,
+        'the merge to be offered',
+      );
+      if (item === undefined) throw new Error('no merge item');
+      return item;
+    };
+    const approve = (item: ItemBody) =>
+      post(rt, `/v1/inbox/${item.id}/decide`, {
+        expectedVersion: item.version,
+        subjectRef: item.subjectRef,
+        option: 'merge',
+      });
+    const opened = await pullRequests(d);
+    expect((await approve(await offered(opened.api))).status).toBe(200);
+    const web = await offered(opened.web);
+
+    // Hold web's poll twice: api is closed on GitHub between, so the factory records it closed
+    // while web's stored gate still says that api's approved merge comes first.
+    const webChecks = /\/acme\/web\/commits\/[^/]+\/check-runs$/;
+    const hold = () => {
+      let release = () => {};
+      const from = gh.requests.length;
+      gh.simulate(
+        { kind: 'held', release: new Promise<void>((r) => (release = r)) },
+        { path: webChecks },
+      );
+      const reached = () =>
+        until(
+          () =>
+            Promise.resolve(
+              gh.requests
+                .slice(from)
+                .some((r) => webChecks.test(r.path.split('?')[0] ?? '') && r.status === undefined),
+            ),
+          (seen) => seen,
+          "web's poll to be held",
+        );
+      return { reached, release };
+    };
+    const first = hold();
+    await first.reached();
+    const second = hold();
+    gh.closePullRequest(API, opened.api.number);
+    first.release();
+    await until(
+      () => pullRequests(d),
+      (p) => p.api.state === 'closed',
+      'api recorded closed',
+    );
+    await second.reached();
+    expect((await approve(web)).status).toBe(200);
+    second.release();
+
+    // Nothing is merged: web comes after api, and api was closed.
+    const done = await waitForJob(
+      rt,
+      job.id,
+      (j) => j.status !== 'active' || gh.pullRequests(WEB)[0]?.merged === true,
+      30_000,
+    );
+    expect(gh.pullRequests(WEB)[0]?.merged, 'web is not merged before api').toBe(false);
+    expect(done.status).toBe('failed');
+    const failure = done.stageRuns.find((r) => r.stageId === 'merge')?.failure;
+    expect(failure?.message).toBe(
+      `nothing was merged: acme/api#${String(opened.api.number)} was closed after the merge was approved`,
+    );
+    expect((await reportOf(rt, job.id)).repositories.map((r) => [r.name, r.status])).toEqual([
+      ['api', 'pr_closed'],
+      ['web', 'awaiting_merge'],
+    ]);
+  });
+});
+
 interface CleanupItemBody {
   id: string;
   jobId: string;

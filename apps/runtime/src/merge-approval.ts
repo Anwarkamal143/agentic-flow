@@ -1472,10 +1472,11 @@ export type MergeStep =
 
 /**
  * The PRs the `merge` Stage still has to merge, with the approved SHAs and
- * the method: the open PRs of the Job, each with its approved `merge` item,
- * in Delivery Order (ADR-0052): the merger merges them one at a time and
- * stops at the first it can't merge, so a later PR never merges before an
- * earlier one.
+ * the method: the PRs of the Job not merged yet, each with its approved
+ * `merge` item, in Delivery Order (ADR-0052): the merger merges them one at a
+ * time and stops at the first it can't merge, so a later PR never merges
+ * before an earlier one. One recorded closed is included: left out, the later
+ * ones would merge without it. The merger re-reads it and stops there.
  */
 export function pendingMerges(db: FactoryDb, jobId: string) {
   const order = (storedDeliveryOrder(db, jobId) ?? []).map((r) => r.repositoryId);
@@ -1484,7 +1485,7 @@ export function pendingMerges(db: FactoryDb, jobId: string) {
     return i === -1 ? order.length : i;
   };
   return pullRequestsOfJob(db, jobId)
-    .filter((pr) => pr.state === 'open')
+    .filter((pr) => pr.state !== 'merged')
     .sort((a, b) => rank(a) - rank(b))
     .map((pr) => ({
       pr,
