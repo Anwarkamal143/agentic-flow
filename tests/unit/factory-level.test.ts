@@ -48,6 +48,7 @@ describe('the Factory Level', () => {
       'concurrency.perProjectJobs',
       'scheduling.agingStep',
       'scheduling.agingIntervalSeconds',
+      'budgets.timezone',
       'redaction.secretVariables',
     ]);
     expect(setFactoryConfigKey(before, 'concurrency.global', 2)).toEqual({

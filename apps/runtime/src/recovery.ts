@@ -19,6 +19,7 @@ import {
   AttemptStateSchema,
   decideRecovery,
   type Blocker,
+  type HarnessExit,
   type RecoveredProcess,
   type RecoveredWorktree,
 } from '@factory/domain';
@@ -30,12 +31,25 @@ import { changeJob, stepAttempt, stepTask, stepWorktree } from './engine.js';
 import { leaseExpiry, parseProcess, settleExecution, type Resumption } from './execution.js';
 import { openRuns } from './harness-accounts.js';
 import { releaseAllPlaces } from './harness-admission.js';
-import type { HarnessRuns } from './harness-runs.js';
+import { processStopped, type HarnessRuns } from './harness-runs.js';
 import { latestStageRunOfTask } from './task-stage.js';
 import { releaseAttemptTokens, requireWorktree } from './worktree.js';
 
 const ACTOR = 'system:recovery';
 const IN_PROGRESS = ['running', 'verifying', 'in_review'];
+
+const UNCONFIRMED = {
+  kind: 'blocked',
+  quarantine: false,
+  blocker: {
+    kind: 'recovery',
+    reason: 'recovery_uncertain',
+    detail:
+      'after the runtime stopped, nothing proves that the Harness process stopped (its spool has no readable pid)',
+    requiredAction:
+      'check whether the process is still running before the Task goes on; the factory never starts a second one beside it',
+  },
+} as const satisfies ReturnType<typeof decideRecovery>;
 
 export interface RecoveryOptions {
   db: FactoryDb;
@@ -120,6 +134,35 @@ export async function recoverTasks(opts: RecoveryOptions): Promise<Resumption[]>
     const worktree = await worktreeStatus(worktreeRow.path);
     const state = AttemptStateSchema.parse(attempt.state);
     if (state !== 'running' && state !== 'verifying' && state !== 'in_review') continue;
+    const run =
+      recorded?.harnessRunId === undefined
+        ? undefined
+        : db
+            .select()
+            .from(schema.harnessRuns)
+            .where(eq(schema.harnessRuns.id, recorded.harnessRunId))
+            .get();
+    /** Its spool can't show whether its process stopped, and nothing else does (ADR-0092). */
+    const unconfirmed = process === 'none' && run !== undefined && !processStopped(run);
+    if (
+      run?.stopRequestedBy != null &&
+      state === 'running' &&
+      (process === 'dead' || process === 'none') &&
+      !unconfirmed &&
+      !cancelled &&
+      worktree !== 'unknown'
+    ) {
+      // A Budget's hard limit stopped it, and the crash hid that: its work is kept, and it is
+      // not a Retry (ADR-0095).
+      const exit: HarnessExit = { kind: 'cancelled', stoppedBy: 'budget' };
+      db.update(schema.attempts)
+        .set({ processJson: null, developerExitJson: JSON.stringify(exit) })
+        .where(eq(schema.attempts.id, attempt.id))
+        .run();
+      takeOverLeases(db, opts.holder, task.id, attempt.id, worktreeRow.portBase);
+      resumptions.push({ kind: 'resume', from: 'verification', attemptId: attempt.id });
+      continue;
+    }
     if (recorded?.kind === 'setup' && !cancelled && worktree !== 'unknown') {
       // The factory's own setup was cut short (ADR-0047): no agent ran since, and an
       // unfinished run is never recorded, so resuming the Attempt sets the Worktree up again.
@@ -137,13 +180,15 @@ export async function recoverTasks(opts: RecoveryOptions): Promise<Resumption[]>
       .all().length;
     const decision = cancelled
       ? ({ kind: 'cancel' } as const)
-      : decideRecovery({
-          attemptState: state,
-          process,
-          worktree,
-          retriesUsed,
-          maxRetries: task.maxRetries,
-        });
+      : unconfirmed
+        ? UNCONFIRMED
+        : decideRecovery({
+            attemptState: state,
+            process,
+            worktree,
+            retriesUsed,
+            maxRetries: task.maxRetries,
+          });
     opts.log(
       `recovery: Attempt ${attempt.id} (${state}, process ${process}, Worktree ${worktree}): ${decision.kind}`,
     );
@@ -185,7 +230,8 @@ export async function recoverTasks(opts: RecoveryOptions): Promise<Resumption[]>
             state: 'interrupted',
             exitReason: 'interrupted',
             exitDetail: detail,
-            processJson: null,
+            // An unconfirmed process stays on record, for whoever checks it again.
+            ...(unconfirmed ? {} : { processJson: null }),
             ...(head === undefined ? {} : { headSha: head }),
             finishedAt: new Date().toISOString(),
           },

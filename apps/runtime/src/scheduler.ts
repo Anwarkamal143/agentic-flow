@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import { schema, type FactoryDb, type Tx } from '@factory/db';
 import {
   ClarificationQuestionSchema,
+  outsideExitReason,
   PlanProposalSchema,
   schemaIssues,
   SpecificationProposalSchema,
@@ -38,7 +39,6 @@ import {
 import { and, eq, inArray } from 'drizzle-orm';
 import { z } from 'zod';
 import { claimNextProposalStage, resumeProposalSlot } from './claim.js';
-import { limitOf } from './account-pause.js';
 import type { ArtifactStore } from './artifacts.js';
 import { changeJob, readJobState, stepTask, type JobState } from './engine.js';
 import { parseWait, releasePlace, stagePlace } from './harness-admission.js';
@@ -437,14 +437,14 @@ export class StageScheduler {
           respec,
         ),
       record: (tx, result, judged) => {
-        if (limitOf(result.exit) !== undefined) {
+        if (outsideExitReason(result.exit) !== undefined) {
           // Saved with its end, so a crash now still repeats only this Harness Run.
           const wait: HarnessWaitState = { role: stage.role, run: input.n, rejected };
           tx.update(schema.stageRuns)
             .set({ waitJson: JSON.stringify(wait) })
             .where(eq(schema.stageRuns.id, run.id))
             .run();
-          return { outcome: 'limited' };
+          return { outcome: 'interrupted' };
         }
         return {
           outcome: judged.kind,
@@ -452,7 +452,7 @@ export class StageScheduler {
         };
       },
     });
-    if (limitOf(result.exit) === undefined) return outcome;
+    if (outsideExitReason(result.exit) === undefined) return outcome;
     const reasons = this.opts.harnessRuns.waitReasons({ jobId: run.jobId, stageRunId: run.id });
     return { kind: 'waiting', reasons };
   }

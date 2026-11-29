@@ -22,6 +22,7 @@ import {
 import { and, asc, eq, inArray, isNotNull, like } from 'drizzle-orm';
 import { pauseOf } from './account-pause.js';
 import { nextAttemptUsesHarness } from './attempt-plan.js';
+import { budgetStops } from './budgets.js';
 import { activeAccount, openRuns } from './harness-accounts.js';
 import { newId } from './ids.js';
 import { PROPOSAL_STAGE_IDS } from './proposals.js';
@@ -64,6 +65,9 @@ export function harnessWaitReasons(
       reason: 'account_paused',
       detail: `${account.name} is ${describeAccountPause(pause)}`,
     });
+  }
+  for (const detail of budgetStops(tx, { jobId: subject.jobId, accountId: account.id }, now)) {
+    reasons.push({ reason: 'budget', detail });
   }
   const room = accountRoom({
     limit: account.maxConcurrentRuns,

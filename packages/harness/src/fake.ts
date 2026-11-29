@@ -71,7 +71,7 @@ import type {
 } from './index.js';
 import { attachGuarded, spawnGuarded, type GuardedProcess } from './guardrail.js';
 
-/** What the Run reports using, always tagged `actual`. Not given: unknown, as the Fake uses nothing. */
+/** What the Run reports using. A count not given is unknown. */
 const FakeUsageSchema = z
   .object({
     inputTokens: z.number().int().min(0).nullable().default(null),
@@ -424,7 +424,10 @@ function usageOf(
 ): HarnessUsage {
   return exit.kind !== 'exited' || usage === undefined
     ? { tag: 'unknown', inputTokens: null, outputTokens: null, costUsd: null }
-    : { tag: 'actual', ...usage };
+    : {
+        tag: usage.inputTokens === null || usage.outputTokens === null ? 'unknown' : 'actual',
+        ...usage,
+      };
 }
 
 /** A Task's Run, from its guarded process. */

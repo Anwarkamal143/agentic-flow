@@ -26,6 +26,11 @@ export const ApprovalKindSchema = z.enum([
    * `system:github-intake` when the issue is closed or unlabeled first.
    */
   'issue_job',
+  /**
+   * A Budget stopped new Harness Runs (ADR-0095): add a specific amount, or keep it paused.
+   * Only a Job's Budget has a `jobId`.
+   */
+  'budget',
 ]);
 export type ApprovalKind = z.infer<typeof ApprovalKindSchema>;
 
@@ -55,6 +60,8 @@ export const InboxDecisionSchema = z.object({
   grant: z.number().int().positive().optional(),
   /** A `contract_job` item's follow-up Job, created by its `start_job` decision (#110). */
   followUpJobId: z.string().optional(),
+  /** A `budget` item's authorized amount, in the Budget's unit (ADR-0095). */
+  amount: z.number().positive().optional(),
   /** An `issue_job` item's Job, created by its `start_job` decision (#112). */
   jobId: z.string().optional(),
 });
@@ -63,7 +70,7 @@ export type InboxDecision = z.infer<typeof InboxDecisionSchema>;
 /** One Inbox Item, as the API returns it. */
 export const ApprovalSchema = z.object({
   id: z.string(),
-  /** `null` only for an `issue_job` item: it comes before its Job (#112). */
+  /** `null` for an `issue_job` item (before its Job, #112) and a Project's or account's `budget` item. */
   jobId: z.string().nullable(),
   jobTitle: z.string().nullable(),
   projectId: z.string(),
@@ -107,6 +114,8 @@ export const DecideInputSchema = z.object({
   comment: z.string().trim().max(5000).optional(),
   /** A Blocker Approval's `grant` size: +1 (default) to +5 (ADR-0026). */
   grant: z.number().optional(),
+  /** A `budget` item's `authorize` only: how much more, in its unit (ADR-0095). */
+  amount: z.number().positive().max(Number.MAX_SAFE_INTEGER).optional(),
   /** `rebuild` only: the head of every affected Task, as the item showed them (ADR-0089). */
   heads: RebuildHeadsSchema.optional(),
 });

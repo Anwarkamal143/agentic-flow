@@ -20,7 +20,11 @@ export const HarnessExitSchema = z.discriminatedUnion('kind', [
     /** The limit that ended it, from the Harness's structured signals only (ADR-0094). */
     limit: HarnessLimitSchema.optional(),
   }),
-  z.object({ kind: z.literal('cancelled') }),
+  z.object({
+    kind: z.literal('cancelled'),
+    /** A Budget's hard limit stopped it (ADR-0095). Absent: a human or a shutdown did. */
+    stoppedBy: z.literal('budget').optional(),
+  }),
   z.object({ kind: z.literal('timed_out'), afterMs: z.number() }),
 ]);
 export type HarnessExit = z.infer<typeof HarnessExitSchema>;
@@ -32,7 +36,7 @@ export function describeHarnessExit(exit: HarnessExit): string {
     return `exited with code ${String(exit.code)}${why}`;
   }
   if (exit.kind === 'timed_out') return `timed out after ${String(exit.afterMs)} ms`;
-  return 'was cancelled';
+  return exit.stoppedBy === undefined ? 'was cancelled' : "was stopped by a Budget's hard limit";
 }
 
 /** The content of a Harness Run's `log` Artifact. */

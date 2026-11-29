@@ -14,6 +14,7 @@ import {
   ProjectConfigSchema,
   ResumeAccountInputSchema,
   SetAccountInputSchema,
+  SetBudgetInputSchema,
   SetFactoryConfigInputSchema,
   ImportConfigInputSchema,
   SetProjectConfigInputSchema,
@@ -40,6 +41,7 @@ import { Hono, type Context } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
 import type { HarnessCredentials } from '@factory/harness';
+import type { BudgetService } from './budgets.js';
 import type { HarnessAccountService } from './harness-accounts.js';
 import type { ActivityService } from './activity.js';
 import type { ArtifactStore } from './artifacts.js';
@@ -105,6 +107,8 @@ export interface AppDeps {
   artifacts: ArtifactStore;
   /** The (redacted) Harness and verification output of a Job's Attempts. */
   logs(jobId: string): JobLogEntry[];
+  /** Budgets and where their periods stand (ADR-0095). */
+  budgets: BudgetService;
   /** The Harness Accounts, and what each Harness Run used (ADR-0092). */
   accounts: HarnessAccountService;
   /** The Job's secret scans: rules and places, never values (ADR-0088). */
@@ -161,6 +165,13 @@ export function createApp(deps: AppDeps): Hono {
     return c.json(deps.accounts.resume(c.req.param('id'), input, OPERATOR));
   });
   app.get('/v1/harness-accounts/:id/audit', (c) => c.json(deps.accounts.audit(c.req.param('id'))));
+
+  app.get('/v1/budgets', (c) => c.json(deps.budgets.list()));
+  app.post('/v1/budgets/set', async (c) => {
+    const input = await parseBody(c, SetBudgetInputSchema);
+    return c.json(deps.budgets.set(input, OPERATOR));
+  });
+  app.get('/v1/budgets/:id/audit', (c) => c.json(deps.budgets.audit(c.req.param('id'))));
 
   app.get('/v1/doctor', async (c) => c.json(await deps.doctor()));
 

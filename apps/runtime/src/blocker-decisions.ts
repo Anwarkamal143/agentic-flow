@@ -2,7 +2,7 @@
  * Deciding a Blocker Approval (ARCHITECTURE §8.1, ADR-0026): one method per
  * option. What an option does to the Task is in `blocker-effects.ts`.
  */
-import { rmSync } from 'node:fs';
+import { existsSync, rmSync } from 'node:fs';
 import { appendEvent, schema, type FactoryDb, type Tx } from '@factory/db';
 import {
   checkBlockerDecision,
@@ -29,6 +29,7 @@ import { planReruns, recordReruns, requestReruns } from './check-reruns.js';
 import { clarificationCapHolder, grantRounds } from './clarification.js';
 import { readJobState } from './engine.js';
 import { ApiFailure } from './errors.js';
+import { processStopped } from './harness-runs.js';
 import { parseProcess } from './execution.js';
 import { approveForeignRewrite } from './foreign-push.js';
 import {
@@ -235,6 +236,15 @@ export class BlockerDecisions {
     const recorded = attempt.processJson === null ? undefined : parseProcess(attempt.processJson);
     let process: RetryNowProcess =
       recorded === undefined ? 'unrecorded' : inspectSpool(recorded.spool).state;
+    if (recorded?.harnessRunId !== undefined && process === 'none') {
+      // Its process group, or a restart of the computer, can still prove it stopped (ADR-0092).
+      const run = this.decisions.db
+        .select()
+        .from(schema.harnessRuns)
+        .where(eq(schema.harnessRuns.id, recorded.harnessRunId))
+        .get();
+      if (run !== undefined && existsSync(run.spool) && processStopped(run)) process = 'dead';
+    }
     if (recorded !== undefined && process === 'alive' && input.option === 'kill_and_retry') {
       // Proven ours (pid plus start time), so its group is stopped; the stop settles only
       // once the group is gone. Its spool may be cleaned up meanwhile, so what was seen

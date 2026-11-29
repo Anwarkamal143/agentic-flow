@@ -17,6 +17,7 @@ import {
   ArtifactSchema,
   PlanViewSchema,
   PullRequestRecordSchema,
+  BudgetSchema,
   HarnessAccountSchema,
   JobUsageSchema,
   SecretScanSchema,
@@ -60,6 +61,7 @@ import {
   type Job,
   type JobSummary,
   type PullRequestRecord,
+  type Budget,
   type HarnessAccount,
   type JobUsage,
   type SecretScan,
@@ -148,6 +150,11 @@ export function githubState(): Promise<GitHubState> {
 /** Every Harness Account and what it used (ADR-0092), the active one first. */
 export function harnessAccounts(): Promise<HarnessAccount[]> {
   return get('/v1/harness-accounts', z.array(HarnessAccountSchema));
+}
+
+/** Every Budget and where its current period stands (ADR-0095). */
+export function budgets(): Promise<Budget[]> {
+  return get('/v1/budgets', z.array(BudgetSchema));
 }
 
 export function listJobs(): Promise<JobSummary[]> {
@@ -293,6 +300,8 @@ export async function changeInboxItem(
     comment?: string;
     /** `decide` on a Blocker Approval's `grant` option only: its size (ADR-0026). */
     grant?: number;
+    /** `decide` on a Budget's `authorize` option only (ADR-0095). */
+    amount?: number;
     /** `answer` only: one per answered question (ADR-0023). */
     answers?: { questionId: string; option?: string; text?: string }[];
   },

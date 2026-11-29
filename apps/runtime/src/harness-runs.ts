@@ -33,6 +33,8 @@ import {
 import { and, eq, inArray } from 'drizzle-orm';
 import { pauseAfterRun, startTry } from './account-pause.js';
 import { parseProcess } from './attempt-process.js';
+import { cancellingBudget, reconcileBudgets } from './budgets.js';
+import type { CrashPoint } from './closure.js';
 import type { Clock } from './clock.js';
 import { openRuns, requireActiveAccount } from './harness-accounts.js';
 import { harnessWaitReasons, releasePlace, type HarnessSubject } from './harness-admission.js';
@@ -42,6 +44,8 @@ const ACTOR = 'system:scheduler';
 
 export interface HarnessRunDeps {
   db: FactoryDb;
+  /** Test-only fault injection (`budget.after_stop_requested`). */
+  crashAt?: CrashPoint | undefined;
   clock: Clock;
   onCommit: () => void;
   log: (message: string) => void;
@@ -61,6 +65,8 @@ type HarnessRunRow = typeof schema.harnessRuns.$inferSelect;
 export class HarnessRuns {
   /** The rows of the Harness Runs this runtime is waiting on. */
   private readonly watched = new Set<string>();
+  /** The Harness Runs this runtime can cancel, by row. */
+  private readonly active = new Map<string, HarnessRun>();
 
   constructor(private readonly deps: HarnessRunDeps) {}
 
@@ -189,15 +195,25 @@ export class HarnessRuns {
   ): Promise<{ result: HarnessRawResult; judged: T }> {
     const { id, run } = input;
     this.watched.add(id);
+    this.active.set(id, run);
     input.inFlight(run);
+    // A Budget asked to stop it before a crash: the stop is finished now.
+    if (this.stopRequested(id)) void run.cancel();
     // Progress events are only counted; draining them keeps the stream from backing up.
     const drained = (async () => {
       let count = 0;
       for await (const event of run.events) if (event.kind !== 'usage') count++;
       return count;
     })();
-    const result = await run.result;
+    const ended = await run.result;
     const events = await drained;
+    this.active.delete(id);
+    // Stopped by its Budget, however its process ended; one that finished first did finish.
+    const finished = ended.exit.kind === 'exited' && ended.exit.code === 0;
+    const result: HarnessRawResult =
+      !finished && this.stopRequested(id)
+        ? { ...ended, exit: { kind: 'cancelled', stoppedBy: 'budget' } }
+        : ended;
     input.inFlight(undefined);
     const judged = await input.judge(result);
     this.deps.db.transaction((tx) => {
@@ -214,6 +230,7 @@ export class HarnessRuns {
       if (row !== undefined) {
         const now = this.deps.clock.now();
         pauseAfterRun(tx, { id, accountId: row.accountId, exit: result.exit, now });
+        reconcileBudgets(tx, now);
       }
       const recorded = input.record(tx, result, judged);
       appendEvent(tx, {
@@ -278,6 +295,8 @@ export class HarnessRuns {
             .where(eq(schema.harnessRuns.id, row.id))
             .run();
         }
+        // Either way, its usage is now known to be unknown.
+        reconcileBudgets(tx, this.deps.clock.now());
         appendEvent(tx, {
           entityKind: 'harness_run',
           entityId: row.id,
@@ -298,6 +317,47 @@ export class HarnessRuns {
       changed = true;
     }
     if (changed) this.deps.onCommit();
+  }
+
+  /**
+   * Cancels the running Harness Runs of every Budget whose hard limit says so
+   * (ADR-0095). The request is saved first, so a crash can't turn the stop
+   * into a failure or a Retry. Call after every change.
+   */
+  enforceBudgets(): void {
+    const { db, clock, crashAt, log } = this.deps;
+    for (const [id, run] of this.active) {
+      const row = db.select().from(schema.harnessRuns).where(eq(schema.harnessRuns.id, id)).get();
+      if (row?.state !== 'running' || row.stopRequestedBy !== null) continue;
+      const budgetId = cancellingBudget(db, row, clock.now());
+      if (budgetId === undefined) continue;
+      db.transaction((tx) => {
+        tx.update(schema.harnessRuns)
+          .set({ stopRequestedBy: budgetId })
+          .where(eq(schema.harnessRuns.id, id))
+          .run();
+        appendEvent(tx, {
+          entityKind: 'harness_run',
+          entityId: run.executionId,
+          jobId: row.jobId,
+          type: 'harness_run.stop_requested',
+          actor: ACTOR,
+          payload: { harnessRunId: id, budgetId, role: row.role, attemptId: row.attemptId },
+        });
+      });
+      if (crashAt === 'budget.after_stop_requested') process.kill(process.pid, 'SIGKILL');
+      log(`Harness Run ${id}: stopped by the hard limit of Budget ${budgetId}`);
+      void run.cancel();
+    }
+  }
+
+  private stopRequested(id: string): boolean {
+    const row = this.deps.db
+      .select({ by: schema.harnessRuns.stopRequestedBy })
+      .from(schema.harnessRuns)
+      .where(eq(schema.harnessRuns.id, id))
+      .get();
+    return row?.by != null;
   }
 
   /** Why a Harness Run for this can't start now. */
@@ -361,7 +421,7 @@ function awaited(db: FactoryDb, row: HarnessRunRow): boolean {
  * wrote one. Then its process group must be gone, or the computer must have
  * restarted since. A group that exists proves nothing: its id may be reused.
  */
-function processStopped({ spool, pid }: Pick<HarnessRunRow, 'spool' | 'pid'>): boolean {
+export function processStopped({ spool, pid }: Pick<HarnessRunRow, 'spool' | 'pid'>): boolean {
   if (!existsSync(spool)) return true;
   const { state } = inspectSpool(spool);
   if (state === 'dead' || state === 'finished') return true;

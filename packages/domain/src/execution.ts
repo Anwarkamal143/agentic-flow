@@ -5,6 +5,7 @@
  */
 import { z } from 'zod';
 import { DeliveredSetupSchema, SetupRunSchema } from './setup.js';
+import type { HarnessExit } from './logs.js';
 import type { HarnessLimitKind } from './account-pause.js';
 import { BillingSchema, CostTagSchema, type CostTag } from './billing.js';
 import { AttemptFindingSchema } from './findings.js';
@@ -127,6 +128,7 @@ export type AttemptState = z.infer<typeof AttemptStateSchema>;
  * `usage_limited` (a Usage Window), `rate_limited` (a temporary limit) and
  * `account_unavailable` (its login or credit): the developer Harness Run met
  * that limit, and its work is kept (state `interrupted`, ADR-0094).
+ * `budget_stopped`: the same, after a Budget's hard limit stopped it (ADR-0095).
  */
 export const AttemptExitReasonSchema = z.enum([
   'completed',
@@ -146,6 +148,7 @@ export const AttemptExitReasonSchema = z.enum([
   'usage_limited',
   'rate_limited',
   'account_unavailable',
+  'budget_stopped',
 ]);
 export type AttemptExitReason = z.infer<typeof AttemptExitReasonSchema>;
 
@@ -163,7 +166,19 @@ export const CONTINUED_EXIT_REASONS: readonly string[] = [
   'usage_limited',
   'rate_limited',
   'account_unavailable',
+  'budget_stopped',
 ] satisfies AttemptExitReason[];
+
+/**
+ * How an Attempt ends when something outside its work ended its developer
+ * Harness Run: a limit on the account, or a Budget's hard limit. `undefined`
+ * for any other exit. Pure.
+ */
+export function outsideExitReason(exit: HarnessExit | null): AttemptExitReason | undefined {
+  if (exit?.kind === 'exited' && exit.limit !== undefined)
+    return limitedExitReason(exit.limit.kind);
+  return exit?.kind === 'cancelled' && exit.stoppedBy === 'budget' ? 'budget_stopped' : undefined;
+}
 
 /**
  * Why an Attempt exists. `initial`: the Task's first. `rework`: the one before
@@ -182,8 +197,8 @@ export const CONTINUED_EXIT_REASONS: readonly string[] = [
  * `rebuild`: a human approved rebuilding work that holds a secret, from a clean
  * base in a new Worktree; `rebuild_merge`: the same for the Integration Branch,
  * merged again by the factory with no Harness (ADR-0089). `continue`: a
- * limit on the account ended the one before, and this one goes on from its
- * work (ADR-0094).
+ * limit on the account (ADR-0094) or a Budget's hard limit (ADR-0095) ended
+ * the one before, and this one goes on from its work.
  */
 export const AttemptCauseSchema = z.enum([
   'initial',

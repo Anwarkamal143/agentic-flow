@@ -1,14 +1,23 @@
-import { ACCOUNT_LOGIN_NOTE, describeUsageTotals, type HarnessAccount } from '@factory/domain';
+import {
+  ACCOUNT_LOGIN_NOTE,
+  BUDGET_OVERSHOOT_NOTE,
+  describeBudget,
+  describeUsageTotals,
+  type Budget,
+  type HarnessAccount,
+} from '@factory/domain';
+import Link from 'next/link';
 import { connection } from 'next/server';
 import { AccountPauseNotice, RuntimeUnavailableNotice } from '@/components/states';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { harnessAccounts, RuntimeUnavailable } from '@/lib/runtime';
+import { budgets, harnessAccounts, RuntimeUnavailable } from '@/lib/runtime';
 
 export default async function AccountPage() {
   await connection();
   let accounts: HarnessAccount[];
+  let limits: Budget[];
   try {
-    accounts = await harnessAccounts();
+    [accounts, limits] = await Promise.all([harnessAccounts(), budgets()]);
   } catch (err) {
     if (err instanceof RuntimeUnavailable)
       return <RuntimeUnavailableNotice message={err.message} />;
@@ -45,6 +54,28 @@ export default async function AccountPage() {
           </CardContent>
         </Card>
       ))}
+      <Card data-testid="budgets">
+        <CardHeader>
+          <CardTitle>Budgets</CardTitle>
+          <CardDescription>{BUDGET_OVERSHOOT_NOTE}</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-1 text-sm">
+          {limits.length === 0 && <p>No Budgets: nothing is limited.</p>}
+          {limits.map((b) => (
+            <p key={b.id}>
+              {describeBudget(b)}
+              {b.approvalId !== null && (
+                <>
+                  {' '}
+                  <Link href={`/inbox/${b.approvalId}`} className="underline">
+                    Decide
+                  </Link>
+                </>
+              )}
+            </p>
+          ))}
+        </CardContent>
+      </Card>
     </div>
   );
 }

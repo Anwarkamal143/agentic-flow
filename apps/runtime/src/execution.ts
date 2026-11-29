@@ -31,7 +31,7 @@ import {
   type HarnessExit,
   type HarnessWaitReason,
   type HarnessWaitState,
-  limitedExitReason,
+  outsideExitReason,
   routeFailedAttempt,
   foreignPushAdoption,
   type AttemptCause,
@@ -166,7 +166,6 @@ import {
   mergeBaseIn,
   passedAttemptOf,
 } from './base-change.js';
-import { limitOf } from './account-pause.js';
 import { FACTORY_MADE, latestAttempt, repeats } from './attempt-plan.js';
 import { parseProcess, type AttemptProcess } from './attempt-process.js';
 import { withCloneLock } from './clone-lock.js';
@@ -1990,7 +1989,7 @@ export class TaskScheduler {
     const usage =
       attempt.usageJson === null ? null : UsageSchema.parse(JSON.parse(attempt.usageJson));
     const cleanExit = developerExit?.kind === 'exited' && developerExit.code === 0;
-    const limit = limitOf(developerExit);
+    const outside = outsideExitReason(developerExit);
 
     // Trust nothing the Harness said: read the Worktree and git.
     const inspection = await inspect(path, baseSha, attemptId);
@@ -2020,11 +2019,11 @@ export class TaskScheduler {
     const stopped = await this.secretGate(ctx, inspection.headSha);
     if (stopped !== undefined) {
       outcome = stopped;
-    } else if (limit !== undefined) {
+    } else if (outside !== undefined) {
       outcome = {
         state: 'interrupted',
-        exitReason: limitedExitReason(limit.kind),
-        detail: `the ${harness.id} Harness Run met a limit on its account; its work is kept, and the next Attempt continues it`,
+        exitReason: outside,
+        detail: `the ${harness.id} Harness Run ${outside === 'budget_stopped' ? "was stopped by a Budget's hard limit" : 'met a limit on its account'}; its work is kept, and the next Attempt continues it`,
       };
     } else if (!cleanExit) {
       outcome = {
@@ -2626,7 +2625,7 @@ export class TaskScheduler {
     if (process?.harnessRunId === undefined) {
       throw new Error(`Attempt ${ctx.attemptId} has no record of its Harness Run`);
     }
-    /** The same Harness Run again, if it is a review that meets a limit. */
+    /** The same Harness Run again, if it is a review that something outside it ends. */
     const wait: HarnessWaitState = {
       role: input.role,
       run: input.run,
@@ -2678,7 +2677,7 @@ export class TaskScheduler {
             processJson: null,
             // Saved with its end, so after a crash now a review repeats only this Harness Run,
             // and the developer's work is kept (ADR-0094).
-            ...(limitOf(result.exit) === undefined
+            ...(outsideExitReason(result.exit) === undefined
               ? {}
               : input.role === 'reviewer'
                 ? { waitJson: JSON.stringify(wait) }
@@ -2697,11 +2696,11 @@ export class TaskScheduler {
           .run();
         return {
           outputArtifactId: log.id,
-          ...(limitOf(result.exit) === undefined ? outcome : { outcome: 'limited' }),
+          ...(outsideExitReason(result.exit) === undefined ? outcome : { outcome: 'interrupted' }),
         };
       },
     });
-    if (input.role === 'reviewer' && limitOf(result.exit) !== undefined) {
+    if (input.role === 'reviewer' && outsideExitReason(result.exit) !== undefined) {
       const subject = { jobId: ctx.job.id, taskId: ctx.task.id };
       this.waitForHarness(ctx, wait, this.opts.harnessRuns.waitReasons(subject));
     }

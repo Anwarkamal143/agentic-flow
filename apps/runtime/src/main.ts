@@ -40,6 +40,7 @@ import {
   type Billing,
 } from '@factory/domain';
 import { GitHubPort, TokenSource } from '@factory/github';
+import { BudgetService } from './budgets.js';
 import { AccountPauseTimer } from './account-pause.js';
 import { HarnessAccountService } from './harness-accounts.js';
 import { HarnessRuns } from './harness-runs.js';
@@ -184,6 +185,7 @@ const learnMarked = () => {
 learnMarked();
 const configChanged = () => {
   learnMarked();
+  budgets.startPeriods();
   notify();
 };
 
@@ -242,8 +244,16 @@ let port = 0;
 const outbox = new Outbox(database.db);
 const artifacts = new ArtifactStore(database.db, home.root, redact);
 const holder = `runtime:${String(process.pid)}`;
+/** Test-only fault injection (ADR-0012); an unknown point is refused, never ignored. */
+const crashEnv = process.env['FACTORY_TEST_CRASH_AT'];
+const crashAt = CRASH_POINTS.find((p) => p === crashEnv);
+if (crashEnv !== undefined && crashAt === undefined) {
+  fail(`unknown FACTORY_TEST_CRASH_AT: ${crashEnv}`);
+}
+
 const harnessRuns = new HarnessRuns({
   db: database.db,
+  crashAt,
   clock,
   onCommit: () => {
     notify();
@@ -256,6 +266,9 @@ const accountPause = new AccountPauseTimer({
   onChange: () => {
     notify();
   },
+});
+const budgets = new BudgetService(database.db, clock, () => {
+  notify();
 });
 /** Set once every part the runtime wakes exists. */
 let notify = (): void => undefined;
@@ -279,13 +292,6 @@ const recovered =
 
 /** A cancel a crash cut short opens its cleanup item now (ADR-0027). */
 openMissingCleanupItems(database.db);
-
-/** Test-only fault injection (ADR-0012); an unknown point is refused, never ignored. */
-const crashEnv = process.env['FACTORY_TEST_CRASH_AT'];
-const crashAt = CRASH_POINTS.find((p) => p === crashEnv);
-if (crashEnv !== undefined && crashAt === undefined) {
-  fail(`unknown FACTORY_TEST_CRASH_AT: ${crashEnv}`);
-}
 
 /** Test-only (ADR-0034): new Jobs freeze this earlier `feature` Recipe version; unknown is refused. */
 const recipeEnv = process.env['FACTORY_TEST_RECIPE_VERSION'];
@@ -403,6 +409,7 @@ const merger = new Merger({
 });
 notify = () => {
   accountPause.schedule();
+  harnessRuns.enforceBudgets();
   outbox.notify();
   scheduler.wake();
   tasks.wake();
@@ -467,6 +474,7 @@ const app = createApp({
   }),
   github: () => ({ pause: githubPause.state() }),
   accounts,
+  budgets,
   doctor,
   factoryLevel,
   onboarding,
@@ -497,6 +505,7 @@ const app = createApp({
     // A contract step's follow-up Job (#110): created with the decision, by its decider.
     (tx, input, opts) => jobs.createIn(tx, input, opts),
     scan,
+    clock,
   ),
   artifacts,
   logs: (jobId) => jobLogs(database.db, artifacts, jobId),
@@ -527,6 +536,7 @@ const server = serve({ fetch: app.fetch, hostname: RUNTIME_HOST, port: requested
   cleanup.start();
   githubPause.start();
   accountPause.schedule();
+  budgets.startPeriods();
   poller.start();
   intake.start();
   merger.start();
@@ -559,6 +569,7 @@ function shutdown(reason: string): void {
   outbox.close();
   githubPause.close();
   accountPause.close();
+  budgets.close();
   // A Harness Run in flight is cancelled; its Stage Run is resumed at the next start.
   // So is a developer Harness Run or verification command; its Attempt is recovered at the next start.
   const stopped = Promise.all([

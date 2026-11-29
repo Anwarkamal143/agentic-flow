@@ -670,12 +670,12 @@ export const approvals = sqliteTable(
   'approvals',
   {
     id: text('id').primaryKey(),
-    /** Null only for an `issue_job` item (#112): it comes before the Job its decision creates. */
+    /** Null for an `issue_job` item (#112), which comes before its Job, and a Project's or account's `budget` item. */
     jobId: text('job_id').references(() => jobs.id),
     taskId: text('task_id').references(() => tasks.id),
     /** The Stage Run it holds, when it holds one (`plan_approval` for a plan). */
     stageRunId: text('stage_run_id').references(() => stageRuns.id),
-    /** `question | plan | spec_change | blocker | cleanup | merge | contract_job | issue_job`. */
+    /** `question | plan | spec_change | blocker | cleanup | merge | contract_job | issue_job | budget`. */
     kind: text('kind').notNull(),
     subjectRef: text('subject_ref').notNull(),
     question: text('question').notNull(),
@@ -989,6 +989,8 @@ export const harnessRuns = sqliteTable(
     state: text('state').notNull(),
     /** Its process files, which show whether its process stopped. */
     spool: text('spool').notNull(),
+    /** The Budget whose hard limit asked to stop it (ADR-0095), saved before it is stopped. */
+    stopRequestedBy: text('stop_requested_by'),
     /** Its process group, once it started; null when it isn't a process. */
     pid: integer('pid'),
     startedAt: text('started_at').notNull(),
@@ -1008,4 +1010,51 @@ export const harnessRuns = sqliteTable(
     index('harness_runs_account').on(t.accountId),
     index('harness_runs_state').on(t.state),
   ],
+);
+
+/**
+ * A Budget (ADR-0095): the limits a human set on one unit for a Job, a Project
+ * or a Harness Account. Every limit is optional; null is off.
+ */
+export const budgets = sqliteTable(
+  'budgets',
+  {
+    id: text('id').primaryKey(),
+    /** `job | project | account` (`BudgetScope`). */
+    scope: text('scope').notNull(),
+    subjectId: text('subject_id').notNull(),
+    /** `tokens | usd` (`BudgetUnit`). */
+    unit: text('unit').notNull(),
+    warn: real('warn'),
+    soft: real('soft'),
+    hard: real('hard'),
+    cancelOnHard: integer('cancel_on_hard', { mode: 'boolean' }).notNull(),
+    version: integer('version').notNull(),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (t) => [uniqueIndex('budgets_subject').on(t.scope, t.subjectId, t.unit)],
+);
+
+/**
+ * What happened in one period of a Budget (`job`, or a month such as
+ * `2026-11`): what a human authorized, and its one warning. What it used is
+ * read from `harness_runs`.
+ */
+export const budgetPeriods = sqliteTable(
+  'budget_periods',
+  {
+    budgetId: text('budget_id')
+      .notNull()
+      .references(() => budgets.id),
+    period: text('period').notNull(),
+    /** Added to the soft and hard limits. */
+    added: real('added').notNull(),
+    /** How many Harness Runs with unknown usage a human accepted. */
+    acceptedUnknownRuns: integer('accepted_unknown_runs').notNull(),
+    /** A human accepted going on with a limit that can't be enforced. */
+    acceptedUnenforceable: integer('accepted_unenforceable', { mode: 'boolean' }).notNull(),
+    warnedAt: text('warned_at'),
+  },
+  (t) => [primaryKey({ columns: [t.budgetId, t.period] })],
 );

@@ -5,7 +5,6 @@
  */
 import { appendEvent, schema, type FactoryDb, type Tx } from '@factory/db';
 import {
-  AuditEntrySchema,
   BillingSchema,
   defaultAccountName,
   HarnessExitSchema,
@@ -24,6 +23,7 @@ import {
 } from '@factory/domain';
 import { and, asc, eq, inArray, isNotNull, sql } from 'drizzle-orm';
 import { pauseOf } from './account-pause.js';
+import { auditOf, recordAudit } from './audit.js';
 import { parseProcess } from './attempt-process.js';
 import type { Clock } from './clock.js';
 import { ApiFailure } from './errors.js';
@@ -165,19 +165,7 @@ export class HarnessAccountService {
   /** Every change to the account, oldest first. */
   audit(id: string): AuditEntry[] {
     requireAccount(this.db, id);
-    return this.db
-      .select()
-      .from(schema.auditLog)
-      .where(eq(schema.auditLog.target, targetOf(id)))
-      .orderBy(asc(schema.auditLog.ts), asc(sql`"audit_log"."rowid"`))
-      .all()
-      .map((r) =>
-        AuditEntrySchema.parse({
-          ...r,
-          before: JSON.parse(r.beforeJson) as unknown,
-          after: JSON.parse(r.afterJson) as unknown,
-        }),
-      );
+    return auditOf(this.db, targetOf(id));
   }
 
   /** A Job's Harness Runs, in the order they started, and what they used together. */
@@ -240,21 +228,7 @@ function record(
   },
 ): void {
   const { after } = change;
-  const auditId = newId('aud');
-  tx.insert(schema.auditLog)
-    .values({
-      id: auditId,
-      ts: new Date().toISOString(),
-      actor: change.actor,
-      action: change.action,
-      target: targetOf(after.id),
-      jobId: null,
-      beforeJson: JSON.stringify(change.before),
-      afterJson: JSON.stringify(after),
-      policyRef: null,
-      correlationId: null,
-    })
-    .run();
+  const auditId = recordAudit(tx, { ...change, target: targetOf(after.id) });
   appendEvent(tx, {
     entityKind: 'harness_account',
     entityId: after.id,
