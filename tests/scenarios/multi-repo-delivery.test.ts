@@ -612,6 +612,84 @@ describe('an earlier PR closed after its merge was approved', { timeout: 150_000
   });
 });
 
+describe('the last unapproved PR merged on GitHub (human_approval)', { timeout: 150_000 }, () => {
+  /** api's merge approved, web's not. */
+  async function apiApproved(): Promise<{
+    d: Delivery;
+    opened: Awaited<ReturnType<typeof pullRequests>>;
+  }> {
+    const d = await deliver(['--merge-policy', 'human_approval']);
+    const opened = await pullRequests(d);
+    const item = await until(
+      async () =>
+        (await json<ItemBody[]>(d.rt.request('/v1/inbox'))).find(
+          (i) =>
+            i.kind === 'merge' &&
+            i.state === 'open' &&
+            i.subjectRef.startsWith(`${opened.api.id}@`),
+        ),
+      (i) => i?.options.some((o) => o.id === 'merge') === true,
+      "api's merge to be offered",
+    );
+    const res = await post(d.rt, `/v1/inbox/${item?.id ?? ''}/decide`, {
+      expectedVersion: item?.version,
+      subjectRef: item?.subjectRef,
+      option: 'merge',
+    });
+    expect(res.status).toBe(200);
+    return { d, opened };
+  }
+
+  const merges = (gh: FakeGitHub) =>
+    gh.requests
+      .filter((r) => r.method === 'PUT' && r.path.endsWith('/merge'))
+      .map((r) => r.path.split('/')[3]);
+
+  it('has the factory merge the approved one, and the Job completes', async () => {
+    const { d, opened } = await apiApproved();
+    d.gh.mergePullRequest(WEB, opened.web.number);
+    const done = await waitForJob(d.rt, d.job.id, terminal, 30_000);
+    expect(done.status, d.rt.output()).toBe('completed');
+    expect(merges(d.gh)).toEqual(['api']);
+    expect((await reportOf(d.rt, d.job.id)).repositories.map((r) => [r.name, r.status])).toEqual([
+      ['api', 'merged'],
+      ['web', 'merged'],
+    ]);
+  });
+
+  it('waits while a check of the approved one fails, and merges it once the check passes', async () => {
+    const { d, opened } = await apiApproved();
+    const check = (conclusion: 'failure' | 'success') => {
+      d.gh.setCheckRun(API, opened.api.headSha, { name: 'build', status: 'completed', conclusion });
+    };
+    check('failure');
+    await until(
+      () => pullRequests(d),
+      (p) => conditionOf(p.api, 'checks')?.status === 'fail',
+      "api's check to fail",
+    );
+    d.gh.mergePullRequest(WEB, opened.web.number);
+    await until(
+      () => pullRequests(d),
+      (p) => p.web.state === 'merged',
+      'web to be recorded merged',
+    );
+    // Several more polls: still nothing merged.
+    const seen = d.gh.requests.length;
+    await until(
+      () => Promise.resolve(d.gh.requests.length),
+      (n) => n > seen + 30,
+      'more polls',
+    );
+    expect(merges(d.gh)).toEqual([]);
+
+    check('success');
+    const done = await waitForJob(d.rt, d.job.id, terminal, 30_000);
+    expect(done.status, d.rt.output()).toBe('completed');
+    expect(merges(d.gh)).toEqual(['api']);
+  });
+});
+
 interface CleanupItemBody {
   id: string;
   jobId: string;

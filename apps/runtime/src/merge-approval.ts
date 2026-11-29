@@ -1471,6 +1471,45 @@ export function approveMerge(
   if (merge?.state === 'pending') step(merge, 'queued', { reason: 'the merge was approved' });
 }
 
+/**
+ * Read-only: whether the approvals already given are enough to start `merge`,
+ * with no `merge` item left to decide: a human merged the last PR not approved
+ * yet on GitHub (ADR-0076). The rule is {@link approveMerge}'s (each PR merged,
+ * or approved at its current SHAs). Time may have passed since the approvals,
+ * so each unmerged PR must also be open with its stored Merge Gate passing, and
+ * `merge_approval` must wait on the merge itself (no `ci_failed` or `pr_closed`).
+ */
+export function approvedMergeReady(tx: Tx | FactoryDb, state: JobState): boolean {
+  const holder = latestStageRun(state, 'merge_approval');
+  if (holder?.state !== 'waiting_human' || blockerOf(holder)?.reason !== 'awaiting_merge') {
+    return false;
+  }
+  if (latestStageRun(state, 'merge')?.state !== 'pending') return false;
+  if (mergePolicyOf(tx, state) !== 'human_approval') return false;
+  const unmerged = pullRequestsOfJob(tx, state.job.id).filter((pr) => pr.state !== 'merged');
+  return (
+    unmerged.length > 0 &&
+    unmerged.every(
+      (pr) =>
+        pr.state === 'open' &&
+        approvedMergeItem(tx, pr) !== undefined &&
+        storedGate(pr)?.verdict === 'pass',
+    )
+  );
+}
+
+/** Queues `merge` in a poll's transaction when {@link approvedMergeReady}; `true` when it did. */
+export function startApprovedMerge(tx: Tx, jobId: string, step: StageRunStepper): boolean {
+  const state = readJobState(tx, jobId);
+  const holder = latestStageRun(state, 'merge_approval');
+  const merge = latestStageRun(state, 'merge');
+  if (holder === undefined || merge === undefined || !approvedMergeReady(tx, state)) return false;
+  const reason = 'every pull request is merged on GitHub or approved';
+  step(holder, 'succeeded', { reason });
+  step(merge, 'queued', { reason });
+  return true;
+}
+
 /** What the merger does next for one PR, decided by plain code from the fresh read. */
 export type MergeStep =
   | { kind: 'already_merged'; mergeSha: string | null }

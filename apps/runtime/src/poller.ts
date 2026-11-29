@@ -43,11 +43,13 @@ import type { ArtifactStore } from './artifacts.js';
 import { changeJob, readJobState } from './engine.js';
 import {
   coordinatesOf,
+  approvedMergeReady,
   assessPoll,
   ciBlockerStep,
   POLLER,
   prClosedBlockerStep,
   recordPoll,
+  startApprovedMerge,
   trackedPullRequests,
   type Observation,
 } from './merge-approval.js';
@@ -238,6 +240,8 @@ export class GitHubPoller {
       ciBlockerStep(db, row.jobId).kind === 'none' &&
       // A pr_closed Blocker out of step with the PR's state (#64).
       prClosedBlockerStep(db, row.jobId).kind === 'none' &&
+      // Every PR is merged or approved, but no approval is left to start the merge (ADR-0076).
+      !approvedMergeReady(db, readJobState(db, row.jobId)) &&
       unseenFeedback(db, row.id, feedback).length === 0;
     if (quiet) {
       // A quiet poll: nothing new, so no event and no Job change; only when it was read.
@@ -300,7 +304,8 @@ export class GitHubPoller {
           const polled = recordPoll(tx, row.id, seen, opts, step, readJobState(tx, row.jobId));
           // A Repository checked again while a closed PR was decided goes next (ADR-0068).
           const rechecked = startRecheckedRepositories(tx, row.jobId, step, POLLER);
-          return { gate: polled, reworked: reworked || merging || rechecked };
+          const approved = !rechecked && startApprovedMerge(tx, row.jobId, step);
+          return { gate: polled, reworked: reworked || merging || rechecked || approved };
         },
       );
       this.deps.onCommit();
