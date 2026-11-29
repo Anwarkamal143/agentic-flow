@@ -42,6 +42,7 @@ import { and, desc, eq } from 'drizzle-orm';
 import type { ArtifactStore } from './artifacts.js';
 import { changeJob, readJobState } from './engine.js';
 import {
+  coordinatesOf,
   assessPoll,
   ciBlockerStep,
   POLLER,
@@ -172,7 +173,7 @@ export class GitHubPoller {
 
   private async poll(row: PullRequestRow): Promise<void> {
     const { github } = this.deps;
-    const repo = { owner: row.owner, name: row.name };
+    const repo = coordinatesOf(row);
     // First, so the window between GitHub's reads and the poll's write stays as short as before.
     const tip = await this.defaultTip(row);
     const pr = await this.read(`pr:${row.id}`, (etag) =>
@@ -322,7 +323,7 @@ export class GitHubPoller {
       .get();
     if (repository === undefined) throw new Error(`no Repository ${row.repositoryId}`);
     try {
-      return await defaultBranchTip(repository, { owner: row.owner, name: row.name });
+      return await defaultBranchTip(repository, coordinatesOf(row));
     } catch (err) {
       const output = (err instanceof Error ? err.message : String(err)).replace(/\s*\n\s*/g, ' ');
       throw new ReadFailed(
@@ -355,7 +356,7 @@ export class GitHubPoller {
     const body = renderedBody(db, artifacts, redact, row, ci);
     const hash = bodyHash(body);
     if (hash === row.bodySha256) return;
-    const res = await github.updatePullRequest({ owner: row.owner, name: row.name }, row.number, {
+    const res = await github.updatePullRequest(coordinatesOf(row), row.number, {
       body,
     });
     if (!res.ok) {

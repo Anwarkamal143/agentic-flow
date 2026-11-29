@@ -41,6 +41,7 @@ import {
   humanDecisionPoints,
   RepositorySetBySchema,
   InboxDecisionSchema,
+  IntakeItemOptionSchema,
   JobStatusSchema,
   TERMINAL_JOB_STATUSES,
   parallelWaves,
@@ -80,6 +81,7 @@ import { openBlockerItem, raiseCap, replaceBlocker } from './blocker-approvals.j
 import { clarificationCapHolder, continueAfterAnswers, grantRounds } from './clarification.js';
 import { applyCleanupDecision, checkCleanupAnswersOf } from './cleanup.js';
 import {
+  coordinatesOf,
   ciFailedHolder,
   label as pullRequestLabel,
   requireFailedChecks,
@@ -123,6 +125,15 @@ type Decider = (
   input: DecideInput,
   actor: string,
 ) => Approval | Promise<Approval>;
+
+/** A workflow run `rerun_checks` re-ran the failed jobs of, as its event says. */
+interface RequestedRerun {
+  pullRequest: string;
+  headSha: string;
+  workflowRunId: number;
+  workflow: string;
+  checks: string[];
+}
 
 /** Between an item's own reason and what the factory last reported on it. */
 const REPORT_SEPARATOR = ' Last attempt: ';
@@ -234,7 +245,7 @@ export class InboxService {
         refuseUnless(row, { actor, ...input });
         const jobId = decideIssueJob(tx, {
           approvalId: row.id,
-          option: input.option,
+          option: IntakeItemOptionSchema.parse(input.option),
           actor,
           createJob: this.createJob,
         });
@@ -647,7 +658,7 @@ export class InboxService {
     // Every read first: nothing is asked of GitHub until the whole plan is known.
     const plans: { pr: (typeof prs)[number]; plan: RerunPlan }[] = [];
     for (const pr of prs) {
-      const repo = { owner: pr.owner, name: pr.name };
+      const repo = coordinatesOf(pr);
       const readFailed = (what: string, failure?: GitHubFailure) =>
         new ApiFailure(
           502,
@@ -682,15 +693,9 @@ export class InboxService {
         `no failed check can be re-run with the factory's GitHub token${named === '' ? '' : `: ${named}`}. Re-run ${notRerun.length === 1 ? 'it' : 'them'} where ${notRerun.length === 1 ? 'it was' : 'they were'} made, rework, or cancel the Job`,
       );
     }
-    const requested: {
-      pullRequest: string;
-      headSha: string;
-      workflowRunId: number;
-      workflow: string;
-      checks: string[];
-    }[] = [];
+    const requested: RequestedRerun[] = [];
     for (const { pr, plan } of plans) {
-      const repo = { owner: pr.owner, name: pr.name };
+      const repo = coordinatesOf(pr);
       for (const run of plan.workflowRuns) {
         const res = await github.rerunFailedJobs(repo, run.id);
         if (!res.ok) {
@@ -777,7 +782,7 @@ export class InboxService {
     }
     const reopened: (typeof closed)[number][] = [];
     for (const pr of closed) {
-      const res = await github.reopenPullRequest({ owner: pr.owner, name: pr.name }, pr.number);
+      const res = await github.reopenPullRequest(coordinatesOf(pr), pr.number);
       if (!res.ok) {
         const answer = describeGitHubFailure(res.failure);
         this.reportOnItem(item, actor, {

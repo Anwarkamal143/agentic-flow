@@ -11,6 +11,7 @@
  */
 import { z } from 'zod';
 import { checkWriteOrigin } from '@/lib/loopback';
+import { refusal } from '@/lib/refusal';
 import { changeInboxItem, RuntimeUnavailable, type InboxAction } from '@/lib/runtime';
 
 export const dynamic = 'force-dynamic';
@@ -122,6 +123,11 @@ export async function POST(
       ? fields['return']
       : `/inbox/${id}`;
 
+  const item = {
+    href: `/inbox/${id}`,
+    label: 'Back to the item',
+    then: ', re-read it, and decide again.',
+  };
   try {
     const result = await changeInboxItem(
       id,
@@ -129,10 +135,10 @@ export async function POST(
       action === 'answer' ? { ...form.data, answers: answersOf(fields) } : form.data,
     );
     if (result.ok) return new Response(null, { status: 303, headers: { location: back } });
-    return refusal(result.status, `The ${action} was refused`, result.message, id);
+    return refusal(result.status, `The ${action} was refused`, result.message, item);
   } catch (err) {
     if (err instanceof RuntimeUnavailable) {
-      return refusal(503, 'The factory runtime is unavailable', err.message, id);
+      return refusal(503, 'The factory runtime is unavailable', err.message, item);
     }
     throw err;
   }
@@ -140,29 +146,4 @@ export async function POST(
 
 function isAction(value: string): value is InboxAction {
   return (ACTIONS as readonly string[]).includes(value);
-}
-
-/** A page a browser without scripts can show: what was refused, why, and the way back. */
-function refusal(status: number, title: string, message: string, id: string): Response {
-  const html = `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>${escape(title)}</title>
-<style>body{font-family:system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem;line-height:1.5}</style>
-</head><body><main role="alert">
-<h1>${escape(title)}</h1>
-<p>${escape(message)}</p>
-<p>Nothing was changed. <a href="/inbox/${escape(id)}">Back to the item</a>, re-read it, and decide again.</p>
-</main></body></html>`;
-  return new Response(html, {
-    status,
-    headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
-  });
-}
-
-function escape(value: string): string {
-  return value
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;');
 }

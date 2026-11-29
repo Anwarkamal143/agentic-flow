@@ -37,6 +37,7 @@ import {
   type EarlierPullRequest,
   type Blocker,
   type ExpiresPolicy,
+  type GitHubCoordinates,
   type MergeGate,
   type MergeApproval,
   type MergeMethod,
@@ -130,6 +131,12 @@ export function publishedBranchNumber(
 
 export const label = (pr: Pick<PullRequestRow, 'owner' | 'name' | 'number'>) =>
   `${pr.owner}/${pr.name}#${String(pr.number)}`;
+
+/** Where the PR is on GitHub. */
+export const coordinatesOf = (pr: Pick<PullRequestRow, 'owner' | 'name'>): GitHubCoordinates => ({
+  owner: pr.owner,
+  name: pr.name,
+});
 
 /**
  * `pull_request` succeeded: `merge_approval` waits for the human merge, with

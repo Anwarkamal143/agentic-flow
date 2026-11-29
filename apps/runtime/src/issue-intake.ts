@@ -31,6 +31,7 @@ import {
   type CreateJobFromIssueInput,
   type ExpiresPolicy,
   type IntakeCancelReason,
+  type IntakeItemOption,
   type IssueRef,
   type SourceIssue,
 } from '@factory/domain';
@@ -120,7 +121,7 @@ function sourceIssueOf(
  */
 export function decideIssueJob(
   tx: Tx,
-  ctx: { approvalId: string; option: string; actor: string; createJob: CreateJobIn },
+  ctx: { approvalId: string; option: IntakeItemOption; actor: string; createJob: CreateJobIn },
 ): string | undefined {
   const row = tx
     .select()
@@ -130,7 +131,7 @@ export function decideIssueJob(
   if (row === undefined || row.state !== 'offered') {
     throw new Error(`issue_job item ${ctx.approvalId} has no open offer`);
   }
-  if (ctx.option !== 'start_job') {
+  if (ctx.option === 'decline') {
     stepIntake(tx, row, { state: 'declined' });
     return undefined;
   }

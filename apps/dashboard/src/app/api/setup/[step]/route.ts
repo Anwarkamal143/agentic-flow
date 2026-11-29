@@ -20,6 +20,7 @@ import {
 } from '@factory/domain';
 import { z } from 'zod';
 import { checkWriteOrigin } from '@/lib/loopback';
+import { refusal } from '@/lib/refusal';
 import { RuntimeUnavailable, setupWrite } from '@/lib/runtime';
 
 export const dynamic = 'force-dynamic';
@@ -74,17 +75,22 @@ export async function POST(
   } catch {
     return Response.json({ error: 'invalid_request' }, { status: 400 });
   }
+  const back = {
+    href: `/setup/${step}`,
+    label: 'Back to the step',
+    then: ', re-read it, and try again.',
+  };
   const body = bodyOf(step, fields);
   if (body === undefined) return Response.json({ error: 'invalid_request' }, { status: 400 });
   try {
     const result = await setupWrite(step, body);
-    if (!result.ok) return refusal(result.status, 'The step was refused', result.message, step);
+    if (!result.ok) return refusal(result.status, 'The step was refused', result.message, back);
     const after = nextOnboardingStep(step);
     const location = after === null ? '/setup' : `/setup/${after}`;
     return new Response(null, { status: 303, headers: { location } });
   } catch (err) {
     if (err instanceof RuntimeUnavailable) {
-      return refusal(503, 'The factory runtime is unavailable', err.message, step);
+      return refusal(503, 'The factory runtime is unavailable', err.message, back);
     }
     throw err;
   }
@@ -124,29 +130,4 @@ function parseProfile(text: string): z.infer<typeof DetectedProfileSchema> | und
   } catch {
     return undefined;
   }
-}
-
-/** A page a browser without scripts can show: what was refused, why, and the way back. */
-function refusal(status: number, title: string, message: string, step: OnboardingStep): Response {
-  const html = `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>${escape(title)}</title>
-<style>body{font-family:system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem;line-height:1.5}</style>
-</head><body><main role="alert">
-<h1>${escape(title)}</h1>
-<p>${escape(message)}</p>
-<p>Nothing was changed. <a href="/setup/${step}">Back to the step</a>, re-read it, and try again.</p>
-</main></body></html>`;
-  return new Response(html, {
-    status,
-    headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
-  });
-}
-
-function escape(value: string): string {
-  return value
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;');
 }
