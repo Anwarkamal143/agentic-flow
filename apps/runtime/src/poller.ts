@@ -58,6 +58,7 @@ import {
   startFeedbackRework,
   unseenFeedback,
 } from './pr-feedback.js';
+import { startRecheckedRepositories } from './recheck.js';
 import { latestStageRun } from './replan.js';
 import { bodyHash, pullRequestBodyInput } from './pull-request.js';
 import { baseMoved, defaultBranchTip, startBaseMergeIn } from './base-change.js';
@@ -296,7 +297,9 @@ export class GitHubPoller {
               actor: POLLER,
             });
           const polled = recordPoll(tx, row.id, seen, opts, step, readJobState(tx, row.jobId));
-          return { gate: polled, reworked: reworked || merging };
+          // A Repository checked again while a closed PR was decided goes next (ADR-0068).
+          const rechecked = startRecheckedRepositories(tx, row.jobId, step, POLLER);
+          return { gate: polled, reworked: reworked || merging || rechecked };
         },
       );
       this.deps.onCommit();

@@ -7,7 +7,8 @@ import { removeWorktree } from '@factory/git';
 import { and, asc, eq, inArray } from 'drizzle-orm';
 import type { ArtifactStore } from './artifacts.js';
 import { buildDeliveryReport } from './delivery.js';
-import { changeJob, stepWorktree, type JobState } from './engine.js';
+import { changeJob, readJobState, stepWorktree, type JobState } from './engine.js';
+import { recheckAsked, startRecheckedRepositories } from './recheck.js';
 import { requireWorktree } from './worktree.js';
 import { heldRepositoryBlocker } from './writability.js';
 import { openContractJobItem } from './contract-job.js';
@@ -78,9 +79,20 @@ export async function runClosure(
     deps.onCommit();
   }
 
+  // A Repository checked again while the others were delivered goes first (ADR-0068): the
+  // report is written once its Stages have run.
+  if (recheckAsked(db, readJobState(db, jobId))) {
+    changeJob(db, { jobId, expectedVersion: 'current', actor: ACTOR }, (tx, _state, step) =>
+      startRecheckedRepositories(tx, jobId, step, ACTOR, { closing: true }),
+    );
+    deps.onCommit();
+    return;
+  }
+
   // A closure that stopped after recording its report resumes from that report:
-  // it is never written twice.
-  const existing = deps.artifacts.listForJob(jobId).find((a) => a.kind === 'report');
+  // it is never written twice. Each closure Stage Run writes its own; an earlier
+  // one's report is never rewritten (ADR-0068).
+  const existing = reportOf(deps, jobId, stageRunId);
   if (existing === undefined) {
     const content = deps.artifacts.writeContent(
       await buildDeliveryReport(db, jobId, (id) =>
@@ -89,7 +101,7 @@ export async function runClosure(
     );
     db.transaction(
       (tx) => {
-        deps.artifacts.record(tx, { jobId, kind: 'report', content }, ACTOR);
+        deps.artifacts.record(tx, { jobId, stageRunId, kind: 'report', content }, ACTOR);
       },
       { behavior: 'immediate' },
     );
@@ -149,13 +161,15 @@ export async function runClosure(
     deps.onCommit();
   }
 
-  const reportArtifact = deps.artifacts.listForJob(jobId).find((a) => a.kind === 'report');
+  const reportArtifact = reportOf(deps, jobId, stageRunId);
   if (reportArtifact === undefined) throw new Error(`Job ${jobId} has no Delivery Report`);
   const report = DeliveryReportSchema.parse(deps.artifacts.readJson(reportArtifact.id));
   changeJob(db, { jobId, expectedVersion: 'current', actor: ACTOR }, (tx, state, step) => {
     const run = requireStageRun(state, stageRunId, 'running');
     // A Partial Completion (#108, ADR-0068): a Repository held by repository_not_writable
-    // was not delivered, so the Job stays blocked on it until a human cancels.
+    // was not delivered, so the Job stays blocked on it until a human checks again (which
+    // may have happened since the report was built) or cancels.
+    if (startRecheckedRepositories(tx, jobId, step, ACTOR, { closing: true })) return;
     const held = heldRepositoryBlocker(tx, jobId);
     if (held !== undefined) {
       step(run, 'blocked', { blocker: held });
@@ -166,6 +180,25 @@ export async function runClosure(
     openContractJobItem(tx, { jobId, reportArtifactId: reportArtifact.id, report, actor: ACTOR });
   });
   deps.onCommit();
+}
+
+/**
+ * The Delivery Report this closure Stage Run recorded. One without a Stage Run
+ * (recorded before they were) is the first closure's.
+ */
+function reportOf(deps: Pick<ClosureDeps, 'db' | 'artifacts'>, jobId: string, stageRunId: string) {
+  const run = deps.db
+    .select({ attempt: schema.stageRuns.attempt })
+    .from(schema.stageRuns)
+    .where(eq(schema.stageRuns.id, stageRunId))
+    .get();
+  return deps.artifacts
+    .listForJob(jobId)
+    .find(
+      (a) =>
+        a.kind === 'report' &&
+        (a.stageRunId === stageRunId || (a.stageRunId === null && run?.attempt === 1)),
+    );
 }
 
 /** Fails a running closure the factory itself could not carry through (`factory_error`). */

@@ -133,8 +133,11 @@ export const label = (pr: Pick<PullRequestRow, 'owner' | 'name' | 'number'>) =>
 
 /**
  * `pull_request` succeeded: `merge_approval` waits for the human merge, with
- * one `merge` item per PR. `false` when the Job has no `merge_approval` (a
- * `feature` v5 Job, or no PR to merge): the caller queues closure.
+ * one `merge` item per PR not approved yet. A PR approved at its current SHAs
+ * before a held Repository was checked again keeps its approval (ADR-0068);
+ * when every PR has one, `merge` is queued at once. `false` when the Job has no
+ * `merge_approval` (a `feature` v5 Job, or no PR to merge): the caller queues
+ * closure.
  */
 export function openMergeApproval(tx: Tx, state: JobState, step: StageRunStepper): boolean {
   const run = latestStageRun(state, 'merge_approval');
@@ -147,9 +150,19 @@ export function openMergeApproval(tx: Tx, state: JobState, step: StageRunStepper
   }
   const queued = stepAndReread(tx, step, run, 'queued', { reason: 'the pull request is open' });
   const running = stepAndReread(tx, step, queued, 'running');
+  const undecided = prs.filter((pr) => approvedMergeItem(tx, pr) === undefined);
+  const merge = latestStageRun(state, 'merge');
+  if (undecided.length === 0 && merge?.state === 'pending') {
+    const reason = 'every pull request was approved before';
+    step(running, 'succeeded', { reason });
+    step(merge, 'queued', { reason });
+    return true;
+  }
   const policy = mergePolicyOf(tx, state);
   step(running, 'waiting_human', { blocker: awaitingMergeBlocker(tx, prs, first, policy) });
-  for (const pr of prs) openMergeItem(tx, state.job.id, running.id, pr, policy, ACTOR_OPENING);
+  for (const pr of undecided) {
+    openMergeItem(tx, state.job.id, running.id, pr, policy, ACTOR_OPENING);
+  }
   return true;
 }
 

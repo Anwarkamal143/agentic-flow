@@ -105,6 +105,7 @@ import { startContractJob, type CreateJobIn } from './contract-job.js';
 import { decideIssueJob, intakeOfItem } from './issue-intake.js';
 import { parseProcess } from './execution.js';
 import { openQuestionItem } from './questions.js';
+import { recheckHeldRepository, startRecheckedRepositories } from './recheck.js';
 import { stopIfAlive, worktreeStatus } from './recovery.js';
 import { requireWorktree } from './worktree.js';
 import { latestArtifact, openPlanItem, queueNextStage, startReplan } from './plan-approval.js';
@@ -793,8 +794,10 @@ export class InboxService {
       reopened.push(pr);
     }
     try {
-      this.decideOnly(item, input, actor, null, (tx, state) => {
+      this.decideOnly(item, input, actor, null, (tx, state, step) => {
         recordReopened(tx, state, reopened, item.id, actor);
+        // A Repository checked again meanwhile goes next (ADR-0068).
+        startRecheckedRepositories(tx, item.jobId, step, actor);
       });
     } catch (err) {
       // A poll may have seen it reopened and superseded the item meanwhile.
@@ -1328,9 +1331,8 @@ function requireAttemptRow(tx: Tx, id: string): typeof schema.attempts.$inferSel
  * ADR-0068). A refused push: `pull_request` is queued again (the PRs already
  * open are left as they are). A Task the preflight blocked: it is readied, so
  * the preflight runs again before its first Attempt, and its Stage queued
- * again. Refused (409 `partial_delivery_started`) once `execution` went on
- * without it: the other Repositories were delivered, and this Job can't bring
- * the held one back in; cancelling the Job remains.
+ * again. Once `execution` went on without it (a Partial Completion), its
+ * Repository's Stages run again instead, for it alone (`recheck.ts`).
  */
 function retryWritabilityCheck(
   tx: Tx,
@@ -1358,11 +1360,8 @@ function retryWritabilityCheck(
   const stageId = stageIdOfTask(tx, task.id);
   const stage = state.stageRuns.filter((r) => r.stageId === stageId).at(-1);
   if (stage === undefined || !['running', 'blocked', 'waiting_human'].includes(stage.state)) {
-    throw new ApiFailure(
-      409,
-      'partial_delivery_started',
-      `the Job's other Repositories were delivered without Task ${task.key}'s (its ${stageId} Stage is ${stage?.state ?? 'missing'}), so checking again can't bring it back into this Job; cancel the Job and create a new one for that Repository`,
-    );
+    recheckHeldRepository(tx, { jobId: item.jobId, actor, approvalId: item.id }, task, step);
+    return;
   }
   stepTask(tx, { jobId: item.jobId, actor }, task, 'ready', {
     reason: 'retry_check',

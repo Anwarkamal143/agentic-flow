@@ -5,7 +5,9 @@
  * to the Repository. A Job over `api` and `web` where the token can't push to
  * api: api's Task is blocked with the exact reason, web is delivered, and the
  * Delivery Report shows "partial completion: 1 of 2 delivered" while the Job
- * stays blocked and after it is cancelled. A single-repo Job blocked the same
+ * stays blocked and after it is cancelled; checking again once the permission
+ * is fixed delivers api in the same Job, in Delivery Order, without touching
+ * web, and the Job completes. A single-repo Job blocked the same
  * way runs once the permission is fixed and the human checks again; a push
  * GitHub refuses for lack of permission raises the same Blocker.
  *
@@ -78,7 +80,15 @@ interface ReportBody {
   }[];
 }
 
-function planTask(key: string, repository: string, writable: string, verify: object) {
+const EXISTS = (path: string) => ({ command: 'exists', args: [path] });
+
+function planTask(
+  key: string,
+  repository: string,
+  writable: string,
+  verify: object,
+  dependsOn: string[] = [],
+) {
   const [base] = (validOutput('planning') as { tasks: Record<string, unknown>[] }).tasks;
   return {
     ...structuredClone(base),
@@ -86,7 +96,7 @@ function planTask(key: string, repository: string, writable: string, verify: obj
     title: `${key} in ${repository}`,
     repository,
     scope: { writable: [writable], forbidden: [] },
-    dependsOn: [],
+    dependsOn,
     acceptance: ['AC-01'],
     verification: [{ key: 'test', ...verify, criteria: ['AC-01'] }],
   };
@@ -139,6 +149,86 @@ const TWO_REPOS = scriptWith(
   { 'api-sum': [APPROVE], 'web-page': [APPROVE], integration: [APPROVE, APPROVE] },
 );
 
+/** api, cli and web, independent. */
+const THREE_REPOS = scriptWith(
+  {
+    planning: [
+      {
+        output: {
+          tasks: [
+            planTask('api-sum', 'api', 'src/math.ts', { command: 'has-sum' }),
+            planTask('cli-main', 'cli', 'src/main.ts', EXISTS('src/main.ts')),
+            planTask('web-page', 'web', 'src/page.ts', EXISTS('src/page.ts')),
+          ],
+        },
+      },
+    ],
+  },
+  {
+    'api-sum': developerRun('src/math.ts', SUM_SOURCE),
+    'cli-main': developerRun('src/main.ts', 'export const main = 1;\n'),
+    'web-page': developerRun('src/page.ts', 'export const page = 1;\n'),
+  },
+  {
+    'api-sum': [APPROVE],
+    'cli-main': [APPROVE],
+    'web-page': [APPROVE],
+    integration: [APPROVE, APPROVE, APPROVE],
+  },
+);
+
+/** web's Task depends on api's, so api comes first in Delivery Order. */
+const API_THEN_WEB = scriptWith(
+  {
+    planning: [
+      {
+        output: {
+          tasks: [
+            planTask('api-sum', 'api', 'src/math.ts', { command: 'has-sum' }),
+            planTask('web-page', 'web', 'src/page.ts', EXISTS('src/page.ts'), ['api-sum']),
+          ],
+        },
+      },
+    ],
+  },
+  {
+    'api-sum': developerRun('src/math.ts', SUM_SOURCE),
+    'web-page': developerRun('src/page.ts', 'export const page = 1;\n'),
+  },
+  { 'api-sum': [APPROVE], 'web-page': [APPROVE], integration: [APPROVE, APPROVE] },
+);
+
+/**
+ * api's first Task is slow, so its permission can be lost while it runs: web goes on from it,
+ * and api's second Task is held. api comes before web, so web's merge waits on the held api.
+ */
+const API_LOSES_PERMISSION = scriptWith(
+  {
+    planning: [
+      {
+        output: {
+          tasks: [
+            planTask('api-sum', 'api', 'src/math.ts', { command: 'has-sum' }),
+            planTask('api-more', 'api', 'src/more.ts', EXISTS('src/more.ts'), ['api-sum']),
+            planTask('web-page', 'web', 'src/page.ts', EXISTS('src/page.ts'), ['api-sum']),
+          ],
+        },
+      },
+    ],
+  },
+  {
+    'api-sum': developerRun('src/math.ts', SUM_SOURCE).map((r) => ({ ...r, delayMs: 1_500 })),
+    'api-more': developerRun('src/more.ts', 'export const more = 1;\n'),
+    'web-page': developerRun('src/page.ts', 'export const page = 1;\n'),
+  },
+  {
+    'api-sum': [APPROVE],
+    'api-more': [APPROVE],
+    'web-page': [APPROVE],
+    integration: [APPROVE, APPROVE],
+  },
+);
+
 /** api alone. */
 const ONE_REPO = scriptWith(
   {
@@ -161,6 +251,7 @@ async function setup(
   names: string[],
   script: string,
   before: (gh: FakeGitHub) => void,
+  repoArgs: string[] = [],
 ): Promise<Setup> {
   const gh = await fakeGitHub();
   const sources: Record<string, string> = {};
@@ -190,6 +281,7 @@ async function setup(
       '--project',
       'demo',
       '--yes',
+      ...repoArgs,
     ]);
     expect(added.code, added.stderr).toBe(0);
   }
@@ -232,13 +324,59 @@ function decide(rt: RunningRuntime, item: ItemBody, option: string): Promise<Res
   });
 }
 
-async function reportOf(rt: RunningRuntime, jobId: string): Promise<ReportBody> {
+/** Every Delivery Report of the Job, oldest first. */
+async function reportsOf(rt: RunningRuntime, jobId: string): Promise<ReportBody[]> {
   const artifacts = await json<{ id: string; kind: string }[]>(
     rt.request(`/v1/jobs/${jobId}/artifacts`),
   );
-  const id = artifacts.find((a) => a.kind === 'report')?.id;
-  if (id === undefined) throw new Error('no Delivery Report');
-  return json<ReportBody>(rt.request(`/v1/artifacts/${id}/content`));
+  const reports: ReportBody[] = [];
+  for (const { id } of artifacts.filter((a) => a.kind === 'report')) {
+    reports.push(await json<ReportBody>(rt.request(`/v1/artifacts/${id}/content`)));
+  }
+  return reports;
+}
+
+async function reportOf(rt: RunningRuntime, jobId: string): Promise<ReportBody> {
+  const last = (await reportsOf(rt, jobId)).at(-1);
+  if (last === undefined) throw new Error('no Delivery Report');
+  return last;
+}
+
+interface PullRequestRecord {
+  id: string;
+  repositoryId: string;
+  mergedBefore: string[];
+  gate: { conditions: { id: string; status: string; reason: string }[] } | null;
+}
+
+const recordsOf = (rt: RunningRuntime, jobId: string) =>
+  json<PullRequestRecord[]>(rt.request(`/v1/jobs/${jobId}/pull-requests`));
+
+/** The `delivery_order` condition of the Repository's recorded PR, once its gate was evaluated. */
+async function deliveryOrderOf(s: Setup, jobId: string, name: string) {
+  const pr = (await recordsOf(s.rt, jobId)).find((p) => p.repositoryId === s.repos[name]?.id);
+  return pr?.gate?.conditions.find((c) => c.id === 'delivery_order');
+}
+
+/** What was done for a Repository: its Tasks, their Attempts, its PRs and its published branch. */
+async function workOf(s: Setup, jobId: string, name: string) {
+  const id = s.repos[name]?.id;
+  const tasks = (await tasksOf(s.rt, jobId)).filter((t) => t.repositoryId === id);
+  const attempts = await json<{ id: string; taskId: string }[]>(
+    s.rt.request(`/v1/jobs/${jobId}/attempts`),
+  );
+  return {
+    tasks: tasks.map((t) => [t.id, t.state]),
+    attempts: attempts.filter((a) => tasks.some((t) => t.id === a.taskId)).map((a) => a.id),
+    pullRequests: s.gh.pullRequests(`acme/${name}`).map((p) => p.number),
+    published: s.gh.branchHead(`acme/${name}`, `factory/${jobId}/integration`),
+  };
+}
+
+function mergeOnGitHub(gh: FakeGitHub, fullName: string): void {
+  const [pr] = gh.pullRequests(fullName);
+  if (pr === undefined) throw new Error(`no pull request on ${fullName}`);
+  gh.mergePullRequest(fullName, pr.number);
 }
 
 /** Polls `read` until `done` holds (30 s at most). */
@@ -323,11 +461,6 @@ describe('repository_not_writable and Partial Completion (D5, #108)', { timeout:
     expect(shown.stdout).toContain('partial completion: 1 of 2 delivered');
     expect(shown.stdout).toContain('    api: not delivered (repository_not_writable)');
 
-    // web is delivered without api, so checking again can't bring api into this Job.
-    const late = await decide(rt, await openItem(rt, created.id), 'retry_check');
-    expect(late.status).toBe(409);
-    expect(((await late.json()) as { error: string }).error).toBe('partial_delivery_started');
-
     // Cancelled: the report still shows the Partial Completion.
     const cancelled = await rt.home.cli(['job', 'cancel', created.id]);
     expect(cancelled.code, cancelled.stderr).toBe(0);
@@ -337,6 +470,196 @@ describe('repository_not_writable and Partial Completion (D5, #108)', { timeout:
     );
     const after = await rt.home.cli(['job', 'show', created.id]);
     expect(after.stdout).toContain('partial completion: 1 of 2 delivered');
+  });
+
+  it('checks again after a Partial Completion: the held Repository is delivered, the delivered one is not touched, and the Job completes', async () => {
+    const s = await setup(['api', 'web'], TWO_REPOS, (gh) => {
+      gh.denyPush(API);
+    });
+    const { rt, gh } = s;
+    const created = await createJob(s, ['api', 'web']);
+    await until(
+      () => Promise.resolve(gh.pullRequests(WEB)),
+      (prs) => prs.length === 1,
+      "web's pull request",
+    );
+    mergeOnGitHub(gh, WEB);
+    const blocked = (j: JobBody) =>
+      j.status === 'blocked' &&
+      j.stageRuns.some((r) => r.stageId === 'closure' && r.state === 'blocked');
+    await waitForJob(rt, created.id, blocked, 60_000);
+    const [first] = await reportsOf(rt, created.id);
+    const web = await workOf(s, created.id, 'web');
+
+    // Still not writable: nothing is delivered, and the Job is blocked again on a new item.
+    const item = await openItem(rt, created.id);
+    const again = await decide(rt, item, 'retry_check');
+    expect(again.status, await again.text()).toBe(200);
+    await until(
+      () => openItem(rt, created.id).catch(() => undefined),
+      (i) => i !== undefined && i.id !== item.id,
+      'a new Blocker Approval',
+    );
+    await waitForJob(rt, created.id, blocked, 30_000);
+    expect(gh.pullRequests(API)).toEqual([]);
+    expect((await reportOf(rt, created.id)).outcome).toBe('blocked');
+
+    // Fixed and checked again: api's Stages run, and only api's.
+    gh.allowPush(API);
+    expect((await decide(rt, await openItem(rt, created.id), 'retry_check')).status).toBe(200);
+    const waiting = await waitForJob(rt, created.id, (j) => j.status === 'waiting_human', 60_000);
+    expect(waiting.currentStage).toBe('merge_approval');
+    expect(gh.pullRequests(API)).toHaveLength(1);
+    mergeOnGitHub(gh, API);
+    const done = await waitForJob(rt, created.id, (j) => j.status === 'completed', 30_000);
+    expect(done.status, rt.output()).toBe('completed');
+    expect(await workOf(s, created.id, 'web'), 'web is not touched').toEqual(web);
+
+    // The earlier reports are kept as they were; the last one says what happened since.
+    const reports = await reportsOf(rt, created.id);
+    expect(reports).toHaveLength(3);
+    expect(reports[0]).toEqual(first);
+    expect(reports[0]?.partialCompletion?.line).toBe('partial completion: 1 of 2 delivered');
+    expect(reports[2]).toMatchObject({ outcome: 'completed', partialCompletion: null });
+    expect(reports[2]?.repositories.map((r) => [r.name, r.status])).toEqual([
+      ['api', 'merged'],
+      ['web', 'merged'],
+    ]);
+    expect(reports[2]?.notes.join('\n')).toContain(
+      'This report replaces 2 earlier Delivery Reports of this Job, kept as they were written',
+    );
+    const shown = await rt.home.cli(['job', 'show', created.id]);
+    expect(shown.stdout).not.toContain('partial completion');
+  });
+
+  it('checks again while the delivered pull request still waits for its merge: the later Repository joins it in Delivery Order', async () => {
+    const s = await setup(['api', 'web'], API_THEN_WEB, (gh) => {
+      gh.denyPush(WEB);
+    });
+    const { rt, gh } = s;
+    const created = await createJob(s, ['api', 'web']);
+    await waitForJob(rt, created.id, (j) => j.status === 'waiting_human', 90_000);
+    expect(gh.pullRequests(API)).toHaveLength(1);
+    const api = await workOf(s, created.id, 'api');
+
+    gh.allowPush(WEB);
+    const again = await decide(rt, await openItem(rt, created.id), 'retry_check');
+    expect(again.status, await again.text()).toBe(200);
+    const pending = await until(
+      () => deliveryOrderOf(s, created.id, 'web'),
+      (c) => c !== undefined,
+      "web's delivery_order condition",
+    );
+    expect(pending).toMatchObject({ status: 'pending' });
+    expect(pending?.reason).toContain('waits for acme/api#');
+    expect(await workOf(s, created.id, 'api'), 'api is not touched').toEqual(api);
+
+    mergeOnGitHub(gh, API);
+    await until(
+      () => deliveryOrderOf(s, created.id, 'web'),
+      (c) => c?.status === 'pass',
+      "web's turn to merge",
+    );
+    mergeOnGitHub(gh, WEB);
+    await waitForJob(rt, created.id, (j) => j.status === 'completed', 30_000);
+    const reports = await reportsOf(rt, created.id);
+    expect(reports, 'one closure, one report').toHaveLength(1);
+    expect(reports[0]).toMatchObject({ outcome: 'completed', partialCompletion: null });
+    expect((await recordsOf(rt, created.id)).map((p) => p.mergedBefore)).toEqual([[], []]);
+  });
+
+  it('checks again on the Repository that comes first in Delivery Order, which the delivered one waits for', async () => {
+    const s = await setup(['api', 'web'], API_LOSES_PERMISSION, () => undefined);
+    const { rt, gh } = s;
+    const created = await createJob(s, ['api', 'web']);
+    // The permission is lost while api's first Task runs.
+    await until(
+      () => json<unknown[]>(rt.request(`/v1/jobs/${created.id}/attempts`)),
+      (attempts) => attempts.length > 0,
+      "api-sum's Attempt",
+    );
+    gh.denyPush(API);
+    const held = await until(
+      () => deliveryOrderOf(s, created.id, 'web'),
+      (c) => c !== undefined,
+      "web's delivery_order condition",
+    );
+    expect(held).toMatchObject({ status: 'pending' });
+    expect(gh.pullRequests(API)).toEqual([]);
+    const web = await workOf(s, created.id, 'web');
+
+    // Until api is checked again, web could only be merged out of order.
+    gh.allowPush(API);
+    const again = await decide(rt, await openItem(rt, created.id), 'retry_check');
+    expect(again.status, await again.text()).toBe(200);
+    await waitForJob(rt, created.id, () => gh.pullRequests(API).length === 1, 60_000);
+    await waitForJob(rt, created.id, (j) => j.status === 'waiting_human', 30_000);
+    expect(await workOf(s, created.id, 'web'), 'web is not touched').toEqual(web);
+    expect((await deliveryOrderOf(s, created.id, 'web'))?.status).toBe('pending');
+    mergeOnGitHub(gh, API);
+    await until(
+      () => deliveryOrderOf(s, created.id, 'web'),
+      (c) => c?.status === 'pass',
+      "web's turn to merge",
+    );
+    mergeOnGitHub(gh, WEB);
+    await waitForJob(rt, created.id, (j) => j.status === 'completed', 30_000);
+    expect((await reportOf(rt, created.id)).outcome).toBe('completed');
+    expect((await recordsOf(rt, created.id)).map((p) => p.mergedBefore)).toEqual([[], []]);
+  });
+
+  it('keeps an approved merge when another Repository is checked again, and merges all of them once each is approved', async () => {
+    const s = await setup(
+      ['api', 'cli', 'web'],
+      THREE_REPOS,
+      (gh) => {
+        gh.denyPush(API);
+      },
+      ['--merge-policy', 'human_approval'],
+    );
+    const { rt, gh } = s;
+    const created = await createJob(s, ['api', 'cli', 'web']);
+    /** Approves the Repository's merge item once its gate lets it. */
+    const approve = async (name: string) => {
+      const pr = await until(
+        async () =>
+          (await recordsOf(rt, created.id)).find((p) => p.repositoryId === s.repos[name]?.id),
+        (p) => p !== undefined,
+        `${name}'s pull request`,
+      );
+      const item = await until(
+        async () => (await mergeItems()).find((i) => i.subjectRef.startsWith(`${pr?.id ?? ''}@`)),
+        (i) => i?.state === 'open' && i.options.some((o) => o.id === 'merge'),
+        `${name}'s merge to be offered`,
+      );
+      if (item === undefined) throw new Error(`no merge item for ${name}`);
+      const res = await decide(rt, item, 'merge');
+      expect(res.status, await res.text()).toBe(200);
+      return item;
+    };
+    const mergeItems = async () =>
+      (await json<ItemBody[]>(rt.request('/v1/inbox?all=true')))
+        .filter((i) => i.kind === 'merge')
+        .reverse();
+    const web = await approve('web');
+
+    gh.allowPush(API);
+    const again = await decide(rt, await openItem(rt, created.id), 'retry_check');
+    expect(again.status, await again.text()).toBe(200);
+    await approve('api');
+    const forWeb = (await mergeItems()).filter((i) => i.subjectRef === web.subjectRef);
+    expect(
+      forWeb.map((i) => i.state),
+      "web's approval stands",
+    ).toEqual(['decided']);
+    expect(gh.pullRequests(WEB)[0]?.merged).toBe(false);
+    await approve('cli');
+    await waitForJob(rt, created.id, (j) => j.status === 'completed', 30_000);
+    expect((await reportOf(rt, created.id)).repositories.map((r) => r.status)).toEqual([
+      'merged',
+      'merged',
+      'merged',
+    ]);
   });
 
   it('a single-repo Job blocked by the preflight runs once the permission is fixed and checked again', async () => {

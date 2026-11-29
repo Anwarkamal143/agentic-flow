@@ -142,7 +142,7 @@ const RETRY_CHECK: ApprovalOption = {
   id: 'retry_check',
   label: 'Check again',
   description:
-    "Once the Factory Clone is writable and the GitHub token may push to the repository, check again: a Task that never started is readied (the check runs before its first Attempt), and a refused push is tried again. Refused once the Job's other Repositories have been delivered without it; cancelling the Job remains.",
+    "Once the Factory Clone is writable and the GitHub token may push to the repository, check again: a Task that never started is readied (the check runs before its first Attempt), and a refused push is tried again. If the Job's other Repositories were delivered without it, the Stages from execution run again for this Repository only, once their delivery comes to rest; what was delivered is not touched.",
   agentProposed: false,
 };
 
