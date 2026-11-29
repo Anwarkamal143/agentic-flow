@@ -1,5 +1,7 @@
 # API-key billing for Claude Code (a permission expansion)
 
+> **Phase E design (2026-11-29, not built):** ADR-0079 adds a separate opt-in token grant for Tier 1 only, and in Tier 1 Docker must never save this key either.
+
 **Status:** accepted. Approved by the human on 2026-11-09 (PROGRESS.md "Human decisions", option (b): built after the Phase A gate, before Phase B).
 
 This is a **permission expansion**. Under `billing: "api_key"`, the factory hands a credential to the agent. ARCHITECTURE §11 Tier 0 says "secrets never in env unless a policy grants a named one", and this ADR is that grant, for exactly one name.

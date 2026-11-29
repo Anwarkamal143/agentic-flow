@@ -94,6 +94,8 @@ A job runs a **workflow snapshot**, a frozen copy of its recipe taken at creatio
 | `cancelled` | Cancelled by a human |
 | `rejected` | A stage run is `rejected` (at triage or plan approval). Derived straight from that state, never from an artifact |
 
+[Phase E] The `retrospective` is a follow-up Stage with its own status. The derivation **excludes it**, so it never changes `job.status` (ADR-0084).
+
 Board columns show **the current stage**. Status shows as a badge.
 
 ### 4.3 Stage-run states
@@ -303,11 +305,11 @@ TaskResult = {
 **The factory trusts none of it.** After the agent exits:
 1. Check that the worktree is clean apart from the result file. If not, commit the leftovers as a `wip` commit on the task branch and flag them for review (never discard them).
 2. Read the actual `head_sha` from git. Commits that are listed but missing are a protocol violation.
-3. **Path gate:** `git diff --name-only base_sha..head_sha` must be inside `writable` and outside `forbidden`. A violation fails the gate, with the offending paths attached A Task's `forbidden` includes its Repository's Sensitive Paths, frozen in the Job's per-Repository section; forbidden beats writable (ADR-0051, ADR-0061).
+3. **Path gate:** `git diff --name-only base_sha..head_sha` must be inside `writable` and outside `forbidden`. A violation fails the gate, with the offending paths attached A Task's `forbidden` includes its Repository's Sensitive Paths, frozen in the Job's per-Repository section; forbidden beats writable (ADR-0051, ADR-0061). [Phase E] A Scope Grant that names a Sensitive Path explicitly is a recorded exception (ADR-0081). The secret-scan Gate also scans every commit the Job adds (ADR-0080).
 4. Run every `verification` command in the worktree. [Phase D] Each entry names a Repository Profile command (with validated arguments when the command accepts them), resolved from the Job's frozen Effective Configuration, never a planner-written shell command: plan validation refuses an entry that names no profile command (`plan.verification_command`, ADR-0051, ADR-0064). Only a Plan accepted before that refusal can still hold free shell; it runs as written, since a stored Plan is never re-validated. Store the exit code and the redacted output as evidence tied to `head_sha`.
 5. Missing or invalid result → the attempt is `failed` with `invalid_output`. The commits are preserved.
 
-Question rules [Phase B]: the developer packet sets `may_ask_questions: true`; the reviewer can't ask. `needs_decision` without a blocking question, and `done` with a blocking question, are protocol violations that get the one re-prompt (ADR-0010). A `scope_change_request` is treated as `needs_decision` (§8); scope never changes mid-Plan ([Phase E] `scope_change` Approval).
+Question rules [Phase B]: the developer packet sets `may_ask_questions: true`; the reviewer can't ask. `needs_decision` without a blocking question, and `done` with a blocking question, are protocol violations that get the one re-prompt (ADR-0010). A `scope_change_request` is treated as `needs_decision` (§8); the Plan never changes ([Phase E] a `scope_change` Approval records a separate Scope Grant, ADR-0081).
 
 Plan Task fields [Phase B], beside those in PRODUCT_SPEC §7: `priority: low | normal | high` (default `normal`) and an optional `maxAttempts` that may only **narrow** the Effective Configuration. The Plan validator also rejects overlapping writable paths between Tasks no dependency path orders (either direction, transitively): a static-prefix overlap decides, and matching against the tracked files at the planning base in the Factory Clone names the paths. A planner's invalid Plan gets the one re-prompt; a Plan Edit's errors go back to the human.
 
@@ -318,7 +320,7 @@ Plan Task fields [Phase B], beside those in PRODUCT_SPEC §7: `priority: low | n
 3. When the human answers (each question by option or free text, in one `answerQuestion`), the factory starts a **fresh attempt** (`cause: answer`) on the same Task Branch, with the questions and answers in `context`. It counts against `max_questions` (default 3), not `max_attempts` or `max_retries`. `resume(sessionRef, …)` stays an extension point of the Harness contract, unused in Phase B.
 4. Interactive skills are never loaded into unattended runs. The harness is started in a mode that can't prompt on stdin, and stdin is closed.
 5. Non-blocking questions under `status: done` create no Inbox Item; they are recorded on the Attempt and listed as open in the Delivery Report.
-6. A `scope_change_request` becomes the same kind of Question, showing the request, answered with guidance or "replan with this request as feedback" (a Replan; the wider scope is then approved at `plan_approval`).
+6. A `scope_change_request` becomes the same kind of Question, showing the request, answered with guidance or "replan with this request as feedback" (a Replan; the wider scope is then approved at `plan_approval`). [Phase E] This is replaced: a scope request opens a `scope_change` Approval, and any ordinary questions a separate Question, in one transaction. Once everything required is answered, one new Attempt starts. It uses one `max_questions` round, but no Rework or Retry. Scope requests already open as Questions stay Questions and never grant paths (ADR-0081).
 
 ### 8.1 Blocker Approvals [Phase B]
 
@@ -338,6 +340,11 @@ Every human-kind Blocker opens an Inbox Approval (kind `blocker`) with fixed opt
 | `pr_closed` [Phase C] | reopen the PR (a refusal from GitHub is reported on the item, which stays open), cancel the Job. Held by `merge_approval`; raised by the poller when the PR is closed without merging, and closed by it when the PR is open again (ADR-0043). Never cancels the Job on its own |
 | `integration_rewrite` [Phase C] | force-push with lease (pinned to the last head the factory pushed; audited; the PR is updated in place), open a new PR on `factory/<job-id>/integration-<n>` (`integration-2` the first time; the old one closed with a marked comment), cancel the Job |
 | `repository_not_writable` [Phase D] | check again (a Task the preflight blocked is readied and checked again before its first Attempt; a refused push re-queues `pull_request`), cancel the Job. Kind `infrastructure`, so the Job is `blocked`. Raised by the preflight before a Task's first Attempt (the Factory Clone not writable, or the token without push permission on GitHub) and by a push GitHub refuses for lack of permission, with the exact reason. Checking again after a Partial Completion runs the Stages from `execution` again (`attempt + 1`) for the held Repository only, in Delivery Order; what was delivered is not touched, and the next closure writes a new Delivery Report (ADR-0068) |
+| `container_resources` [Phase E] | retry now, grant this Job specific resources (audited, within the Factory ceiling and available memory), cancel the Job (ADR-0078) |
+| `hook_unconfirmed` [Phase E] | retry now, cancel the Job (ADR-0086) |
+| secret found [Phase E] | rebuild from a clean base (after seeing every affected Task and Integration Branch), cancel the Job; once pushed: check again, cancel the Job, with no rebuild (ADR-0080) |
+
+[Phase E] Each Blocker has one owner: the Task for its Attempts and their reviews (the Integration Task for its Integration Review, ADR-0035), the Stage Run for a proposal Stage, or the follow-up for a retrospective. The follow-up's Blocker offers retry or dismiss, never cancelling the Job, and never affects `job.status`. A retry runs only the interrupted step, once the old process or container is confirmed stopped; otherwise it is `recovery_uncertain`. Waiting for Docker, an image, a budget or a Usage Window adds no "retry now" Approval.
 
 "Retry now" re-checks the pid and start time first; if the process is still alive it offers "kill and retry" instead. A human's word alone never starts a second process. A "replan" option counts against `max_replans`. Raising a cap is written to `audit_log` (`decided_by user:local`). Approvals stay pending (`remain_pending`, §17) and never auto-approve; "defer" only hides an item from the default view and can be undone.
 
@@ -347,7 +354,7 @@ Independence means:
 - A **fresh session**, with no access to the implementer's transcript or reasoning.
 - Inputs: the spec, the acceptance criteria, the diff `base_sha..head_sha`, the repo at `head_sha` (a separate read-only worktree, or the same one with writes forbidden), and the factory's verification evidence.
 - Output: a schema-validated review (outcome, findings with severity, fault_origin, location, recommendation, blocking).
-- Policy may require a **different model or harness** for high-risk tasks (`review.require_distinct_model: true`).
+- Policy may require a **different model or harness** for high-risk tasks (`review.require_distinct_model: true`). [Phase E] It compares the models the Harness reports, and the Task waits if they can't be confirmed different, never falling back (ADR-0085).
 - A review is valid only for its `head_sha`.
 
 **Integration review [Phase C].** Task reviews can't see problems *between* tasks: two changes that are each correct but inconsistent together, duplicated helpers, or a mandatory AC that no single task fully satisfies. So once integration is complete, one more fresh-session review runs against the **whole Specification**, with the diff `base_sha..integration_head_sha` and the evidence from the integration branch. It is valid only for that integration-branch SHA, and its findings route by `fault_origin` like any other review (§4.6). It is skipped when the Job has a single Task and integration changed nothing beyond that Task's reviewed diff. Staleness (§14) re-runs it whenever the integrated diff changes.
@@ -364,28 +371,28 @@ Independence means:
 - **Dependency Base [Phase B].** A Task with dependencies starts from the approved heads of the Tasks it depends on: one dependency's head directly, several merged in Plan order into a local commit in the Factory Clone. `base_sha` is that exact commit. This is **not** the Integration Branch (§14). A merge conflict is a human Blocker `base_merge_conflict` (§8.1), never an automatic replan. Only dependencies in the Task's own Repository make the base [Phase D]: a dependency in another Repository only orders the Task (it is `ready` once that Task is approved) and gives it that Task's result summary and diff as `context.upstream` (ADR-0052, ADR-0065).
 - **Port allocation:** each worktree leases a block of 10 ports. The factory exports `FACTORY_PORT_BASE` and `PORT`, and records the lease.
 - **Test databases and services:** export `FACTORY_TASK_ID` and recommend repo commands use it in DB names and container names. The repo profile can declare `services` that need serializing (`lock: shared-db`).
-- **Dependency installs:** use the shared package-manager store (pnpm store, npm cache, uv cache). Record disk usage per worktree. A cleanup job removes worktrees in `removed`-eligible states only.
-- **Setup command [MVP, Phase C].** A Repository may carry one setup command, set only by a human (`factory repo add --setup`), never inferred or taken from repo content. The factory runs it in each Worktree under the Tier 0 guardrail, with the shared caches and lifecycle scripts off, before the Harness Run and before verification: once per Worktree, and again when the dependency files change. Each run is recorded (`setup_runs`: exit code, redacted log, duration, `(head_sha, base_sha)`, disk usage). It must leave git status clean. A failure is the human Blocker `setup_failed`, never Rework (ADR-0047).
+- **Dependency installs:** use the shared package-manager store (pnpm store, npm cache, uv cache). [Phase E] Tier 1 shares no writable cache or dependency (ADR-0078). Record disk usage per worktree. A cleanup job removes worktrees in `removed`-eligible states only.
+- **Setup command [MVP, Phase C].** A Repository may carry one setup command, set only by a human (`factory repo add --setup`), never inferred or taken from repo content. The factory runs it in each Worktree under the Tier 0 guardrail, with the shared caches and lifecycle scripts off, before the Harness Run and before verification: once per Worktree, and again when the dependency files change. Each run is recorded (`setup_runs`: exit code, redacted log, duration, `(head_sha, base_sha)`, disk usage). It must leave git status clean. A failure is the human Blocker `setup_failed`, never Rework (ADR-0047). [Phase E] Under Tier 1, setup also runs again in a fresh copy of the exact commit for each verification (ADR-0078); Tier 0 doesn't change.
 - Worktree lifecycle: `active` → `preserved` (attempt over, not yet integrated) → `removed` (after integration + delivery, or explicit human discard). On cancel, a `cleanup` Approval asks whether to discard the preserved Worktrees (default keep); Task Branches are always kept. Any worktree with unknown status after a crash becomes `quarantined`, never auto-deleted.
 
 ## 11. Security tiers [MVP: Tier 0; v1: Tier 1]
 
 | | **Tier 0 — Local guardrail** (default) | **Tier 1 — Container** |
 |---|---|---|
-| Filesystem | The harness's own permission/allow-list flags; worktree as cwd; **post-run path gate** | Only the worktree and caches are mounted |
-| Environment | `env -i` plus an explicit allowlist; secrets never in env unless a policy grants a named one; `GH_TOKEN`, `GITHUB_TOKEN`, `GH_CONFIG_DIR` never (ADR-0032) | Same |
-| Network | Not enforced | Egress allowlist or none |
+| Filesystem | The harness's own permission/allow-list flags; worktree as cwd; **post-run path gate** | A self-contained copy of the Task's workspace, never the Factory Clone, with no shared cache; reviewers get a read-only copy (ADR-0078) |
+| Environment | `env -i` plus an explicit allowlist; secrets never in env unless a policy grants a named one; `GH_TOKEN`, `GITHUB_TOKEN`, `GH_CONFIG_DIR` never (ADR-0032) | Same. The credential for the chosen billing reaches only Harness Runs, never saved by Docker; the token is opt-in (ADR-0079) |
+| Network | Not enforced | An allowlist per kind of process, through the factory proxy; none for verification. An allowed host can still leak data |
 | Commands | Harness tool allow-lists and hooks to deny dangerous patterns (defense in depth only); `gh` denied to every Role, though the `gh` login on disk stays readable | Same, plus container limits |
-| Untrusted repo setup scripts | **Refused** (needs a human override per repo) | Allowed |
+| Untrusted repo setup scripts | **Refused** (needs a human override per repo) | Dockerfiles never; lifecycle scripts only if a human turns them on for the Repository (audited, frozen per Job) |
 | What we claim | "Guardrails; the agent runs as your user" | "Isolated" |
 
-The UI always shows the tier of every running attempt. Dangerous-operation policy (needs approval or is denied): force-push, protected-branch writes, `git reset --hard` or `git clean -fdx` outside the task worktree, destructive SQL (`DROP`, `TRUNCATE`, an unscoped `DELETE`), `curl|sh`, package publishing, permission or credential changes, and production deploys.
+The UI always shows the tier of every running attempt. [Phase E] `securityTier` is frozen per Job, lower levels can only make it stricter, and a Job that needs Tier 1 never falls back to Tier 0. Dangerous-operation policy (**always denied to agents**, with no Approval; a guardrail, ADR-0086): force-push, protected-branch writes, `git reset --hard` and `git clean` (everywhere), destructive SQL (`DROP`, `TRUNCATE`, an unscoped `DELETE`), `curl|sh`, package publishing, permission or credential changes, and production deploys.
 
 ## 12. Scheduler [MVP basic; v1 fairness]
 
 Loop (every 1–2 s, plus a wake-up after any relevant event):
 1. Select `ready` tasks ordered by `effective_priority = priority_weight + aging(wait_time) − project_share_penalty`. [Phase B: task priority, then time ready. Phase D, ADR-0050: `priority_weight + 0.5 × floor(wait_s / 60) − in_flight ÷ project limit` (0 when unlimited), shared by the proposal-Stage scheduler; `concurrency.perProjectJobs` counts Jobs with work in flight.]
-2. For each, check the capacity counters (global, per-project, per-repo, per-harness, per-job) and the usage-window state (§13). [Phase B: global (the Factory Level's `concurrency.global`, default 3; Phase D moved it out of `config.json`, ADR-0056), per repo and per job (Effective Configuration `concurrency.perRepository` / `perJob`, default 2 each, Job overrides may raise or lower). Phase D (ADR-0058): per project, `concurrency.perProjectJobs` (Factory Level, overridable per Project, read at each claim, default unlimited) as a `capacity.project` slot a Job holds while it has work in flight. Per-harness waits for Phase E. The proposal Stages keep their own one-slot scheduler.]
+2. For each, check the capacity counters (global, per-project, per-repo, per-harness, per-job) and the usage-window state (§13). [Phase B: global (the Factory Level's `concurrency.global`, default 3; Phase D moved it out of `config.json`, ADR-0056), per repo and per job (Effective Configuration `concurrency.perRepository` / `perJob`, default 2 each, Job overrides may raise or lower). Phase D (ADR-0058): per project, `concurrency.perProjectJobs` (Factory Level, overridable per Project, read at each claim, default unlimited) as a `capacity.project` slot a Job holds while it has work in flight. [Phase E] Per Harness Account, unlimited by default (ADR-0082). The proposal Stages keep their own one-slot scheduler.]
 3. Claim in one transaction: `INSERT INTO leases (...) ON CONFLICT DO NOTHING` for `('task', id)` plus the capacity tokens, then transition `ready → claimed` with an optimistic version check. If any step fails, roll back.
 4. Dispatch: create the worktree if needed, then `harness.start`. Heartbeat the lease every 15 s. A lease expires after 90 s without a heartbeat.
 5. On exit: release the lease and tokens in the same transaction as the attempt's state change.
@@ -397,6 +404,7 @@ Loop (every 1–2 s, plus a wake-up after any relevant event):
 
 - Record the harness-reported usage per attempt (tokens, duration, cost if the harness reports it), each value tagged `actual | estimated | unknown`.
 - **Subscription mode:** cost is `unknown/subscription`. The scheduler tracks a **usage-window state** per harness account: when the harness reports a rate or usage limit, it sets `paused_until`, stops new dispatches for that account, and resumes on its own afterwards. This is treated as capacity, not as a failure.
+- [Phase E] One active Harness Account per runtime, never switched automatically. Usage is saved once for every Harness Run, not only for Attempts. An interrupted implementation ends as `usage_limited`, and its new Attempt uses no Retry or Rework; an interrupted review runs again on its own. A dollar limit can't be set on a subscription account (ADR-0082).
 - API-key mode: compute an estimate from a configurable price table and mark it `estimated` unless the provider reports actual cost.
 
 ## 14. Git, staleness and delivery [Phase C]
@@ -427,8 +435,8 @@ Loop (every 1–2 s, plus a wake-up after any relevant event):
 ## 17. Operations [MVP basic; v1 full]
 
 - **Logs:** structured JSON (pino) with `job_id`, `task_id`, `attempt_id`, `correlation_id`. Agent stdout goes to per-attempt log artifacts, redacted on write.
-- **Redaction:** matches known secret patterns plus the values of any environment variable marked secret. It is applied before anything is persisted or streamed.
-- **Retention:** keep artifacts and logs for N days (default 30) for terminal jobs. Evidence and review artifacts for jobs that delivered are kept. Events and audit are never deleted (archived jobs stay queryable).
-- **Backup:** `factory backup` runs `VACUUM INTO` (safe while the runtime is running) and tars the artifacts.
+- **Redaction:** matches known secret patterns plus the values of any environment variable marked secret. It is applied before anything is persisted or streamed. [Phase E] A human can mark more variables as secret, by name only. The corpus also covers JSON-escaped, split and truncated secrets, the live tail, errors, exports and backups. Encoded or transformed secrets are a documented limitation.
+- **Retention:** keep artifacts and logs for N days (default 30) for terminal jobs. Evidence and review artifacts for jobs that delivered are kept. Events and audit are never deleted (archived jobs stay queryable). [Phase E] **The 30-day default doesn't turn deletion on:** nothing is deleted until a human previews and enables it (ADR-0083).
+- **Backup:** `factory backup` runs `VACUUM INTO` (safe while the runtime is running) and tars the artifacts. [Phase E] It also includes non-secret configuration, installed skills, a checked manifest, and a git bundle per Factory Clone with every commit the database needs, or it fails. It is not encrypted and has no uncommitted work. A restored factory starts in Restore Hold (ADR-0083).
 - **Event schema:** every event `type` has a `v` field. Consumers ignore event types they don't know.
-- **Approval expiry:** default `remain_pending`, with a reminder at 24 h. Approvals **never** auto-approve on timeout.
+- **Approval expiry:** default `remain_pending`; the 24 h reminder is [Phase F]. Approvals **never** auto-approve on timeout.

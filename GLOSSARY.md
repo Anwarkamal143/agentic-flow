@@ -35,7 +35,7 @@ The factory's own inspection of a Repository's files to propose a Repository Pro
 _Avoid_: Repo discovery, scanning, onboarding scan
 
 **Sensitive Path**:
-A path in a Repository that no Task may write, such as environment files or CI workflows. It is listed in the Repository Profile.
+A path in a Repository, such as environment files or CI workflows, that no Task may write unless a human explicitly grants that Task the path through a Scope Grant. It is listed in the Repository Profile.
 _Avoid_: Protected path, secret path
 
 ### Work
@@ -75,6 +75,10 @@ _Avoid_: Subtask, ticket, step
 **Plan**:
 The Task graph for a Job, together with each Task's scope and dependencies. Once approved it never changes; replanning produces a new Plan, and Tasks already approved carry over.
 _Avoid_: Roadmap, breakdown, schedule
+
+**Scope Grant**:
+A human's permission for one Task, under one Plan, to write specific paths the Plan doesn't allow. It never changes the Plan and is never wider than what was requested. A Sensitive Path is included only when the human chooses it explicitly.
+_Avoid_: Plan change, scope expansion, scope override
 
 **Plan Edit**:
 A human's replacement of the Plan while it awaits approval. It produces a new Plan without the planner, and it is not a Replan.
@@ -134,6 +138,10 @@ _Avoid_: Login, subscription, key
 The period during which a subscription-mode Harness Account is paused after the Harness reported a usage limit. New work for that account waits until it resets, and this is never a failure.
 _Avoid_: Quota, rate limit (on its own), allowance
 
+**Budget**:
+A limit a human sets on the tokens or money that a Job, a Project or a Harness Account may use. Reaching it warns, or stops new Harness Runs until a human adds to it or a new period starts. Usage that isn't known never counts as zero.
+_Avoid_: Quota, Usage Window, spending cap
+
 **GitHub Pause**:
 The factory-wide stop on GitHub API calls after GitHub answered with a rate limit. It lasts until GitHub's reset time, then calls resume on their own. Like a Usage Window, it is capacity and never a failure: no Stage Run changes and no Blocker is raised.
 _Avoid_: GitHub outage, GitHub failure
@@ -180,6 +188,14 @@ _Avoid_: Issue, comment, defect
 Where a Finding's root cause lies: in the implementation, the Plan, the specification, or the infrastructure (the setup, tooling or machine broke). It decides where Rework goes.
 _Avoid_: Root cause, category
 
+**Skill**:
+Reusable, text-only instructions that a human has reviewed and enabled, given to the developer for matching Tasks. It never grants a permission.
+_Avoid_: Plugin, tool, prompt
+
+**Learning**:
+A lesson proposed from a finished Job and used as context only after a human approves it. It covers one Repository or its Project, and never grants a permission.
+_Avoid_: Memory, rule, knowledge
+
 **Artifact**:
 An immutable stored output, such as a specification, plan, log, review or report.
 _Avoid_: File, attachment, output
@@ -217,6 +233,12 @@ _Avoid_: Merge order, release order
 **Partial Completion**:
 A multi-Repository Job in which some Repositories are delivered and others are not. The pull requests are never atomic.
 _Avoid_: Partial success, partial failure
+
+### Operations
+
+**Restore Hold**:
+The state a factory restored from a backup starts in. Its history can be viewed, but no work starts and nothing outside the factory changes until a human has confirmed that the original is stopped, reviewed the checks and released the hold. Unfinished Jobs then stay paused until each is resumed or canceled.
+_Avoid_: Maintenance mode, safe mode, pause
 
 ### Configuration
 

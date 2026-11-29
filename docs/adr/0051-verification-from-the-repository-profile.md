@@ -1,5 +1,7 @@
 # Verification commands come from the Repository Profile
 
+> **Phase E design (2026-11-29, not built):** Widening a Sensitive Path through `scope_change` is designed in ADR-0081.
+
 **Status:** accepted (Phase D design grilling, Q11, Q12, Q20, Q21, Q32, Q35; resolves spec issue 44; confirmed by the human 2026-11-17).
 
 The planner used to write each Task's verification as free shell commands, and one of them most likely installed dependencies, getting around the rule that setup is set only by a human (spec issue 44). A Task's verification now names commands of the confirmed Repository Profile, so what the factory runs as Evidence is always something a human confirmed.

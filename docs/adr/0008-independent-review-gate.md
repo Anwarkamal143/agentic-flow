@@ -1,5 +1,7 @@
 # The independent review Gate and the full approval rule (Phase A, issue #8)
 
+> **Phase E design (2026-11-29, not built):** `review.require_distinct_model` is designed in ADR-0085.
+
 Choices made while adding the reviewer Harness Run to Task execution and making approval use the full rule. All are routine and reversible.
 
 - **Where the review sits.** After the developer Harness Run, the factory's own Gates run first (ADR-0007). The review runs only when they pass: every required verification command exited 0 on the current commit, HEAD did not move, verification left the Worktree clean, and no mandatory criterion's verifying commands failed (no review could rescue that). Then one transaction records the Task Result claim, the verification runs and their Evidence, and moves the Attempt and the Task to `in_review` (new Attempt state). So the Evidence the reviewer is sent is stored before it starts.

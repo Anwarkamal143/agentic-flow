@@ -1,0 +1,15 @@
+# Skills, learnings and the retrospective follow-up
+
+**Status:** accepted as a design (Phase E grilling, 2026-11-29; summary confirmed by the human directly the same day). Not built: Phase E needs its own go-ahead.
+
+Skills and learnings change what agents do, so a Repository or an issue must not be able to add one. A retrospective also has to run after a Job is over without reopening it, though a Job's status comes from its Stage Runs.
+
+## Decision
+
+- **Skills** are built in or installed from a local folder by a human who reviews the full contents before enabling a version for a Project; never discovered in a Repository or downloaded. Each version is stored unchanged with its hash, and each Job freezes the versions it may use. They are text only, with no scripts, and grant nothing. Interactive skills are refused for unattended runs. A skill needs a valid eval case, and the human sees whether that case has run on the real Harness.
+- **Selecting skills** is code: every rule in PRODUCT_SPEC §14 filters them, then most matching triggers, name and version order them. At most 3 are used, 16 KiB each and 32 KiB in total. They go **only in the developer's Task Packet, never the Review Packet**, even if a skill lists the reviewer Role.
+- **Learnings** are used only after a human approves them, with or without edits. Each covers one Repository (the default) or its whole Project, never another Project, reaches only Jobs created after approval, and grants nothing. Code orders them without embeddings: Repository before Project, then matching paths, newest approval and id; at most 10 and 8 KiB in total. Only the planner and developer get them, so Reviews stay independent. A retired learning reaches no new Job and keeps its history.
+- **Recording:** a skill or learning that doesn't fit is left out whole, with the reason, and what each Harness Run got is listed.
+- **The `retrospective` Stage** is off by default per Project, in a new Recipe version (frozen Workflow Snapshots don't change). As `closure` finishes a Job, including a Partial Completion, its transaction queues it as a **follow-up**; for a failed Job, the transaction that records the failure does. Canceled and rejected Jobs get none. The follow-up has its own status, **explicitly excluded from the derived Job status**: it can't reopen a Job, change its outcome, or delay Delivery or the Delivery Report.
+- **How it runs:** it reads only stored, redacted Artifacts, has no write tools, and proposes at most 3 schema-checked learnings that link to their sources; all its text is untrusted. It obeys budgets, Usage Windows, capacity and Restore Hold, and stored output is never regenerated. A Blocker on it belongs only to the follow-up and offers retry or dismiss; dismissing keeps its Artifacts and logs.
+- **If a Partial Completion resumes,** the old follow-up stops and its undecided proposals become `cancelled` (superseded), never rejected: only a human rejects one. Their Artifacts are kept, and a new follow-up is queued when the Job finishes again.
