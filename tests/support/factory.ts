@@ -14,7 +14,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { loadavg, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { onTestFinished } from 'vitest';
 import { cliEntry, runtimeEntry, tinyTsScript } from './paths.js';
@@ -210,7 +210,25 @@ async function waitForRuntimeRecord(
     }
     await new Promise((r) => setTimeout(r, 50));
   }
-  throw new Error(`runtime did not become ready within 10s:\n${output()}`);
+  throw new Error(`runtime did not become ready within 10s (${startState(child)}):\n${output()}`);
+}
+
+/**
+ * Why a start may be late: little CPU time means it waited (for a CPU, the
+ * disk or a lock); a lot means it was busy. A start takes about 1 s of it.
+ */
+function startState(child: ChildProcess): string {
+  const load = `load average ${loadavg()
+    .map((l) => l.toFixed(1))
+    .join(' ')}`;
+  try {
+    const ps = execFileSync('ps', ['-o', 'stat=,time=', '-p', String(child.pid)], {
+      encoding: 'utf8',
+    });
+    return `its state and CPU time: ${ps.trim().replace(/\s+/g, ' ')}; ${load}`;
+  } catch {
+    return `its state could not be read; ${load}`;
+  }
 }
 
 /**
