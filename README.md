@@ -11,7 +11,7 @@ A **local-first, multi-project software factory** for coding agents. You describ
 
 It can always tell you what is happening, why, who or what is responsible, what evidence exists, and what happens next.
 
-> **Status:** Phases A, B and C are accepted (walking skeleton, human-in-the-loop with a parallel DAG, GitHub delivery). The Phase D design (multi-project, multi-repo, onboarding) is agreed, but no Phase D code exists yet. See [Project status](#project-status).
+> **Status:** Phases A, B and C are accepted (walking skeleton, human-in-the-loop with a parallel DAG, GitHub delivery). Phase D (multi-project, multi-repo, onboarding) is complete and **waiting for human review**; it is not accepted, and it has run only with the Fake harness and the fake GitHub. See [Project status](#project-status).
 
 ---
 
@@ -81,7 +81,7 @@ flowchart LR
 
 - **`apps/runtime`** owns everything stateful: the scheduler, the dispatcher, agent child processes, worktrees, the outbox publisher, the GitHub poller and the HTTP API. It runs whether or not a browser is open, and binds to `127.0.0.1` only.
 - **`apps/cli`** is a thin client. `factory start` launches the runtime in the background with a pidfile and a log file.
-- **`apps/dashboard`** is a presentation layer. Its only write controls are on the Inbox, through server-side calls to the runtime.
+- **`apps/dashboard`** is a presentation layer. Its only write controls are on the Inbox and the setup wizard, through server-side calls to the runtime.
 
 ### Job lifecycle (the `feature` recipe)
 
@@ -422,7 +422,7 @@ git fetch <clone_path> factory/<job-id>/integration
   // …or the scripted Fake harness, for deterministic runs:
   // "harness": { "id": "fake", "script": "/abs/path/to/script.yaml" },
 
-  "concurrency": { "global": 3 },   // tasks in flight across the whole factory
+  "concurrency": { "global": 3 },   // copied into the Factory Level on the first start, then ignored
 
   "github": {
     "token": "gh",                  // a token *reference*: "gh" or "env:NAME", never a value
@@ -442,11 +442,12 @@ git fetch <clone_path> factory/<job-id>/integration
 
 ### Effective configuration
 
-Each job freezes its **effective configuration** when it is created (`maxAttempts`, `maxRetries`, `maxQuestions`, `maxReplans`, `planApproval`, `toolPolicies`, `concurrency`, …). Later config edits never change a running job. Today there are three levels: recipe defaults < project < job overrides. Phase D adds the full hierarchy (recipe < Factory < project < repository < job < task, ADR-0049). Permission-related values may only be **narrowed** at a more specific level.
+Each job freezes its **effective configuration** when it is created (`maxAttempts`, `maxRetries`, `maxQuestions`, `maxReplans`, `planApproval`, `toolPolicies`, `concurrency`, …). Later config edits never change a running job. The levels, from least to most specific, are recipe < Factory < project < repository < job < task (ADR-0049, ADR-0057). Permission-related values (`mergePolicy`, `planApproval`) may only be **narrowed** below a level that sets them. `concurrency.global`, `concurrency.perProjectJobs` and `scheduling.*` are never frozen: the scheduler reads them at each claim.
 
 | Concurrency limit | Default | Set by |
 |---|---|---|
 | global | 3 | the Factory Level: `factory config set concurrency.global <n>` (a `config.json` value is copied in once, on the first start, then ignored) |
+| per project (jobs in flight) | unlimited | `concurrency.perProjectJobs` at the Factory Level or on the project |
 | per repository | 2 | effective config, or `job create --per-repository` |
 | per job | 2 | effective config, or `job create --per-job` |
 
@@ -486,13 +487,16 @@ Run commands with `pnpm factory <cmd>` (or `node apps/cli/dist/main.js <cmd>`). 
 | `init [--workspace-root <dir>]` | Create the factory home, the API token and the config |
 | `start` / `stop` / `status` | Start the runtime in the background, stop it cleanly, or report whether it is running |
 | `doctor` | Check the tools and whether credentials are present (it never reads their values) |
-| `config show` / `config set <key> <value> [--expect-version <n>]` | Show or change the Factory Level, the factory-wide configuration in the database (today `concurrency.global`). Each change bumps its version and is audited |
+| `config show` / `config set <key> <value> [--expect-version <n>]` | Show or change the Factory Level, the factory-wide configuration in the database. Each change bumps its version and is audited |
+| `config export` / `config import <file> [--apply --expect-version <n>]` | Print the configuration as YAML, or show the diff for a file and, with `--apply`, apply it in one audited change. An import never deletes anything or registers a repository |
 | `project create <name>` / `project list` / `project show <project>` | Create a project (the only way one comes to exist), list projects with their repositories and active jobs, or show one with the config set on it |
 | `project config set <project> <key> <value>` | Set one project config key, dotted when nested (`concurrency.perJob`). New jobs use it; jobs already created keep their frozen configuration |
-| `repo add <path> [options]` | Register a repository in an existing project (`--project`; unset: the only project; an unknown one is refused): make its factory clone and save its confirmed Repository Profile (Profile Detection proposes the package manager, named commands, CI files with candidate checks, instruction files and Sensitive Paths from the checkout's HEAD; setup is never detected). Options: `--project`, `--test-command`, `--typecheck-command`, `--setup`, `--github owner/name`, `--required-check <name>`…, `--merge-policy never_auto\|human_approval`, `--merge-method merge\|squash\|rebase`, `--yes` |
+| `repo add <path> [options]` | Register a repository in an existing project (`--project`; unset: the only project; an unknown one is refused): make its factory clone and save its confirmed Repository Profile (Profile Detection proposes the package manager, named commands, CI files with candidate checks, instruction files and Sensitive Paths from the checkout's HEAD; setup is never detected). Options: `--project`, `--test-command`, `--typecheck-command`, `--setup`, `--github owner/name`, `--required-check <name>`…, `--merge-policy never_auto\|human_approval`, `--merge-method merge\|squash\|rebase`, `--intake-label <label>`, `--yes` |
 | `repo profile detect <repo> [--yes]` | Re-run Profile Detection and show the diff against the saved profile; saved once confirmed |
 | `repo profile set <repo> <key> <value>` | Set one profile field: `commands.<name>`, `commands.<name>.acceptsArgs`, `packageManager`, `sensitivePaths`, `instructionFiles`, `requiredChecks`, `setup` |
-| `job create --title <t> [--project <p>] [--repo <id\|name>] [--description <d>]` | Create a job. Without `--project`, the only project; without `--repo`, the project's only repository. `--per-repository`/`--per-job` override the concurrency limits. `--merge-policy` may only be stricter than the repository's |
+| `repo intake set <repo> <label>` / `repo intake off <repo>` | Turn GitHub Issues intake on or off: each open issue with the label becomes an Inbox item that offers to start a job |
+| `job create --from-issue owner/name#N [--repo <id\|name>]…` | Create a job from a GitHub issue. Its text becomes an untrusted description |
+| `job create --title <t> [--project <p>] [--repo <id\|name>]… [--description <d>]` | Create a job. Without `--project`, the only project. Repeat `--repo` for a multi-repo job; without it, the project's only repository, or triage chooses when there are several. `--per-repository`/`--per-job` override the concurrency limits. `--merge-policy` may only be stricter than the repository's |
 | `job list` / `job show <id>` | List jobs (newest first), or show one job: status, stages, workflow snapshot, config |
 | `job cancel <id> [--reason <t>]` | Cancel a job. Prints its cleanup approval and the questions it asks |
 | `job replan <id> --feedback <t>` | Request a replan during execution. Unaffected tasks keep their work |
@@ -518,10 +522,12 @@ Run commands with `pnpm factory <cmd>` (or `node apps/cli/dist/main.js <cmd>`). 
 | `/` (jobs) | the job list with the current stage and a status badge |
 | `/jobs/[id]` | the job's timeline (events), stages, the plan view, tasks, attempts, evidence, reviews, pull requests and worktrees |
 | `/activity` | running attempts, with the live redacted output tail and the security tier |
-| `/inbox`, `/inbox/[id]` | open decisions. **These are the dashboard's only write controls.** Each action names the item and its version, and is checked for a loopback `Host` and the dashboard's own `Origin` |
+| `/projects`, `/projects/[id]`, `/repositories/[id]` | projects and repositories, with a read-only preview of the configuration a new job would get |
+| `/setup`, `/setup/[step]` | the onboarding wizard. It writes through the runtime only, with the same request checks as the Inbox |
+| `/inbox`, `/inbox/[id]` | open decisions. **The Inbox and the setup wizard are the dashboard's only write controls.** Each Inbox action names the item and its version, and is checked for a loopback `Host` and the dashboard's own `Origin` |
 | `/artifacts/[id]` | the content of an artifact (spec, plan, review, report, log) |
 
-The board, project and system-health pages are not built yet.
+The board and system-health pages are not built yet.
 
 ---
 
@@ -532,8 +538,10 @@ The API is served at `http://127.0.0.1:7420/v1`, and every request needs `Author
 | Area | Endpoints |
 |---|---|
 | System | `GET /status`, `GET /doctor`, `GET /github`, `POST /shutdown` |
-| Projects and repositories | `GET /projects`, `GET\|PUT /projects/:id/config`, `GET\|POST /repositories`, `POST /repositories/inspect` |
-| Jobs | `GET\|POST /jobs`, `GET /jobs/:id`, `…/artifacts`, `…/acceptance-criteria`, `…/tasks`, `…/attempts`, `…/reviews`, `…/logs`, `…/pull-requests`, `…/worktrees`, `…/audit`, `…/events`, `POST /jobs/:id/cancel`, `POST /jobs/:id/replan` |
+| Configuration | `GET /factory/config`, `POST /factory/config/set`, `GET /factory/config/audit`, `GET /config/export`, `POST /config/import`, `GET /config/audit` |
+| Onboarding | `GET /onboarding`, `GET /onboarding/checks`, `POST /onboarding/steps/:step` |
+| Projects and repositories | `GET\|POST /projects`, `GET /projects/:ref`, `GET …/effective-config`, `POST …/config`, `POST …/config/set`, `GET\|POST /repositories`, `POST /repositories/inspect`, `GET /repositories/:id/effective-config`, `POST /repositories/:ref/profile/detect \| apply \| set`, `POST /repositories/:ref/intake` |
+| Jobs | `GET\|POST /jobs`, `POST /jobs/from-issue`, `GET /jobs/:id`, `…/artifacts`, `…/acceptance-criteria`, `…/tasks`, `…/attempts`, `…/reviews`, `…/logs`, `…/pull-requests`, `…/worktrees`, `…/audit`, `…/events`, `POST /jobs/:id/cancel`, `POST /jobs/:id/replan` |
 | Plan | `GET /jobs/:id/plan`, `POST …/plan/approve \| reject \| request-changes \| edit` |
 | Inbox | `GET /inbox`, `GET /inbox/:id`, `POST /inbox/:id/decide \| answer \| defer \| undefer` |
 | Live | `GET /events`, `GET /events/stream` (SSE; reconnect with `Last-Event-ID` to resume with no gaps or duplicates), `GET /activity`, `GET /attempts/:id/tail` |
@@ -602,7 +610,7 @@ Agents working on this repo follow [`CLAUDE.md`](CLAUDE.md). In short: work only
 apps/
   runtime/      HTTP API, scheduler, dispatcher, engine, poller, merger, recovery (the only DB writer)
   cli/          the `factory` command: a thin API client
-  dashboard/    Next.js App Router + Tailwind v4; presentation only, Inbox writes via the runtime
+  dashboard/    Next.js App Router + Tailwind v4; presentation only, Inbox and setup writes via the runtime
 packages/
   domain/       entities, state machines, Task Packet/Result and plan schemas (Zod), pure rules; no I/O
   db/           Drizzle schema and migrations (SQLite, WAL)
@@ -615,8 +623,8 @@ fixtures/       a script that generates the tiny-ts fixture repo
 scripts/        dev.mjs (pnpm dev)
 docs/
   spec/         PRODUCT_SPEC.md · ARCHITECTURE.md · ROADMAP.md
-  adr/          architecture decision records (0001–0053)
-  phases/       phase reports (A.md, B.md, C.md)
+  adr/          architecture decision records (0001–0074)
+  phases/       phase reports (A.md to D.md)
   agents/       issue tracker, triage labels and domain-doc conventions for agents
 GLOSSARY.md     the domain vocabulary
 PROGRESS.md     the durable implementation status
@@ -633,7 +641,7 @@ PROGRESS.md     the durable implementation status
 | **A** Walking skeleton | plan → implement → verify → review → a local branch, with crash recovery | ✅ Accepted 2026-11-09 | 7 / 7 |
 | **B** Human in the loop + parallel DAG | plan approval, the Inbox, questions, a concurrent DAG, leases, rework routing, caps, live activity, cancel cleanup | ✅ Accepted 2026-11-14 | 8 / 8 |
 | **C** GitHub delivery | the integration branch, the integration review, PRs, CI polling, staleness, the Merge Gate, the PR feedback loop | ✅ Accepted 2026-11-17 | 8 / 8 (C7 `[real]` on the sandbox repo) |
-| **D** Multi-project, multi-repo, onboarding | the config hierarchy, fair scheduling, profile detection, multi-repo jobs, the clarification engine, GitHub Issues intake, config export/import, the onboarding wizard | 📐 Design agreed (ADR-0049–0053), no code yet | 0 / 5 |
+| **D** Multi-project, multi-repo, onboarding | the config hierarchy, fair scheduling, profile detection, multi-repo jobs, the clarification engine, GitHub Issues intake, config export/import, the onboarding wizard | ⏳ Awaiting human review, not accepted | 5 / 5 (Fake harness and fake GitHub only) |
 | **E** Policy hardening, budgets, evals | Tier 1 containers, the dangerous-operation policy, budgets, the redaction corpus, `pnpm eval`, backup/restore | Not started | — |
 | **F** Later | deploys, more harnesses, Linear/Jira/Slack, webhooks, GitLab, Postgres, … | Each item needs an explicit go-ahead | — |
 
@@ -643,7 +651,7 @@ timeline
     Phase A (accepted) : Walking skeleton : Fake harness + Claude Code : Crash recovery
     Phase B (accepted) : Inbox and questions : Parallel DAG : Rework routing and caps
     Phase C (accepted) : Integration branch : PRs, CI and Merge Gate : PR feedback loop
-    Phase D (design agreed) : Config hierarchy : Fair scheduling : Multi-repo jobs : Onboarding
+    Phase D (awaiting review) : Config hierarchy : Fair scheduling : Multi-repo jobs : Onboarding
     Phase E : Containers : Budgets : Evals
     Phase F : Later items
 ```
@@ -657,8 +665,9 @@ These are highlights. The full, current list is in [`PROGRESS.md`](PROGRESS.md#k
 - Single local user only (no RBAC). The actors are `user:local`, `agent:<harness>/<attempt>` and `system:<component>`.
 - The harness is chosen by editing `config.json` by hand. Without one, jobs wait at `triage`.
 - `repo add` takes a local path only (registering by URL isn't built). Profile Detection covers `package.json` projects and GitHub Actions workflows only. There is no `repo list` CLI command (the API has one).
-- Single-repository jobs only, until Phase D.
-- Phase C GitHub behavior is tested against a fake GitHub. Only C7 (and the check re-run test) ran against the real GitHub. A real `git push` uses git's own credentials (for example `gh auth setup-git`).
+- Multi-repo PRs are not atomic: each is merged on its own, and a human can merge them out of order on GitHub. The factory flags this but cannot prevent it.
+- Before a head is verified, unpublished agent commits whose messages would close a GitHub issue, and the new commits after them, are made again. Their signatures are lost (ADR-0072).
+- The GitHub behavior of Phases C and D is tested against a fake GitHub. Only C7 (and the check re-run test) ran against the real GitHub. A real `git push` uses git's own credentials (for example `gh auth setup-git`).
 - Tier 0 is a guardrail: the network isn't restricted, and the setup command runs on the host as your user.
 - Budgets, the 24 h approval reminder, and the backup/retention jobs are v1 (Phase E).
 
