@@ -266,7 +266,7 @@ ADR-0049 to ADR-0053 record the design agreed with the human. ADR-0054 to ADR-00
 **For the human to decide:**
 
 1. **Accept or reject Phase D: accepted 2026-11-29.** When the gate ran, no Phase D code had been merged to `main` (the design docs had, #116). PR #118's description says "Closes" for #93 to #115, so merging it closes all of them. Phase E waits for your go-ahead.
-2. **Commit rewriting:** the human asked for the fix, and the record is crash-safe now (ADR-0076). It was also tried on the real GitHub (2026-11-29, ADR-0046): a merge with the keyword broken in the commit, the title and the body left the issue open. **Still open:** that run failed its own check as inconclusive, and the corrected `[real]` test hasn't been run. There was no control with a whole keyword.
+2. **Commit rewriting:** the human asked for the fix, and the record is crash-safe now (ADR-0076). It was also tried on the real GitHub (2026-11-29, ADR-0046): two merges with the keyword broken in the commit, the title and the body each left the issue open. The `[real]` test passed in run 3; run 1 failed on an npm crash in the sandbox's CI, and run 2 was inconclusive. **Not shown:** that GitHub read the agent's own commit, and a control with a whole keyword.
 3. **A real multi-repo run.** No exit test needs one, but nothing in Phase D has been tested beyond the fakes.
 4. **Spec issues 46 and 47,** when planning Phase E.
 

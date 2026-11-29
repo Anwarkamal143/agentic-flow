@@ -41,7 +41,7 @@ The runtime keeps the token reference `gh`. Its pushes are plain git (ADR-0036),
 
 **The sandbox's CI uses Node 24** (for npm 11), through the workflow update above. Node 22's npm 10 crashes on the fixture's `npm install` ("Cannot read properties of null (reading 'edgesOut')"), reproduced with npm 10.9.4 and CI's 10.9.9; npm 11 installs it. The same npm 10.9.9 worked on 2026-11-17 and the sandbox has no lockfile, so a newer indirect dependency is the likely trigger (not confirmed).
 
-**Runs (2026-11-29). Neither passed:**
+**Runs (2026-11-29): 1 of 3 passed:**
 
 1. **Failed** before any merge (`factory-sandbox#10`, issue #9): the npm crash failed the required check. Nothing was merged.
 2. **Failed as inconclusive** (`factory-sandbox#12`, issue #11; merged as `4fcb156` after the human's approval). The test waited for GitHub to list the agent's commit (`d612ddc`) on the issue's timeline, and GitHub never did. It listed the merge commit, 2 seconds after the merge. What was seen:
@@ -49,7 +49,9 @@ The runtime keeps the token reference `gh`. Its pushes are plain git (ADR-0036),
    - Both commits are on `main`.
    - The issue stayed open for 10 min 12 s after the merge, until the test closed it. The timeline has no other `closed` event.
 
-Since then, the test waits for the merge commit, whose message it also checks for the broken keyword. **That version hasn't been run.** Run 2 stays recorded as failed. There is no control with a whole keyword.
+3. **Passed** on `49eb359` (`factory-sandbox#14`, issue #13; merged as `72b54b9` after the human's approval). After run 2, the test waits for the merge commit instead, and also checks that its message has the broken keyword. GitHub listed the merge commit 2 seconds after the merge. The issue stayed open for 2 min 10 s, until the test closed it; the timeline has no other `closed` event.
+
+Runs 1 and 2 stay recorded as failed. **Not shown:** that GitHub read the agent's own commit (it is on `main`, but GitHub never listed it), and that a whole keyword would have closed the issue (there is no control; that is GitHub's documented behaviour).
 
 ## Consequences
 
