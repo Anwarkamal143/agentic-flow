@@ -46,6 +46,7 @@ export const SANDBOX_WORKFLOW_PATH = '.github/workflows/ci.yml';
 /** How every workflow these tests seed starts; only such a workflow is ever replaced. */
 const SEED_HEADER = "# Seeded by the Software Factory's";
 
+/** Node 24 for its npm 11: Node 22's npm 10 crashes on `npm install` of the fixture (ADR-0046). */
 const WORKFLOW = `${SEED_HEADER} [real] tests (tests/support/sandbox.ts).
 name: ci
 on:
@@ -62,7 +63,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       - run: npm install --no-audit --no-fund
       - run: npm run typecheck
       - run: npm test

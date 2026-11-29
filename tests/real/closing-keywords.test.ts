@@ -84,6 +84,7 @@ interface ItemBody {
   kind: string;
   state: string;
   version: number;
+  why: string;
   options: { id: string }[];
   decidedBy: string | null;
   decision: { option: string } | null;
@@ -287,9 +288,14 @@ describe('closing keywords [real] on GitHub', () => {
             const job = await jobOf();
             if (job.status !== 'active' && job.status !== 'waiting_human')
               throw new Error(`the Job ended ${job.status} before its merge was offered`);
-            return (await json<ItemBody[]>(rt.request('/v1/inbox'))).find(
-              (i) => i.jobId === jobId && i.options.some((o) => o.id === 'merge'),
+            const items = (await json<ItemBody[]>(rt.request('/v1/inbox'))).filter(
+              (i) => i.jobId === jobId,
             );
+            // A failed check, or any other Blocker, waits for a human: the merge won't be offered.
+            const blocker = items.find((i) => i.kind === 'blocker');
+            if (blocker !== undefined)
+              throw new Error(`blocked before its merge was offered: ${blocker.why}`);
+            return items.find((i) => i.options.some((o) => o.id === 'merge'));
           },
           (i) => i !== undefined,
           30 * MINUTE,
