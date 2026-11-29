@@ -11,7 +11,7 @@ A **local-first, multi-project software factory** for coding agents. You describ
 
 It can always tell you what is happening, why, who or what is responsible, what evidence exists, and what happens next.
 
-> **Status:** Phases A, B and C are accepted (walking skeleton, human-in-the-loop with a parallel DAG, GitHub delivery). Phase D (multi-project, multi-repo, onboarding) is complete and **waiting for human review**; it is not accepted, and it has run only with the Fake harness and the fake GitHub. See [Project status](#project-status).
+> **Status:** Phases A, B, C and D are accepted (walking skeleton, human-in-the-loop with a parallel DAG, GitHub delivery, multi-project and multi-repo with onboarding). Phase D has run only with the Fake harness and the fake GitHub. See [Project status](#project-status).
 
 ---
 
@@ -641,7 +641,7 @@ PROGRESS.md     the durable implementation status
 | **A** Walking skeleton | plan → implement → verify → review → a local branch, with crash recovery | ✅ Accepted 2026-11-09 | 7 / 7 |
 | **B** Human in the loop + parallel DAG | plan approval, the Inbox, questions, a concurrent DAG, leases, rework routing, caps, live activity, cancel cleanup | ✅ Accepted 2026-11-14 | 8 / 8 |
 | **C** GitHub delivery | the integration branch, the integration review, PRs, CI polling, staleness, the Merge Gate, the PR feedback loop | ✅ Accepted 2026-11-17 | 8 / 8 (C7 `[real]` on the sandbox repo) |
-| **D** Multi-project, multi-repo, onboarding | the config hierarchy, fair scheduling, profile detection, multi-repo jobs, the clarification engine, GitHub Issues intake, config export/import, the onboarding wizard | ⏳ Awaiting human review, not accepted | 5 / 5 (Fake harness and fake GitHub only) |
+| **D** Multi-project, multi-repo, onboarding | the config hierarchy, fair scheduling, profile detection, multi-repo jobs, the clarification engine, GitHub Issues intake, config export/import, the onboarding wizard | ✅ Accepted 2026-11-29 | 5 / 5 (Fake harness and fake GitHub only) |
 | **E** Policy hardening, budgets, evals | Tier 1 containers, the dangerous-operation policy, budgets, the redaction corpus, `pnpm eval`, backup/restore | Not started | — |
 | **F** Later | deploys, more harnesses, Linear/Jira/Slack, webhooks, GitLab, Postgres, … | Each item needs an explicit go-ahead | — |
 
@@ -651,7 +651,7 @@ timeline
     Phase A (accepted) : Walking skeleton : Fake harness + Claude Code : Crash recovery
     Phase B (accepted) : Inbox and questions : Parallel DAG : Rework routing and caps
     Phase C (accepted) : Integration branch : PRs, CI and Merge Gate : PR feedback loop
-    Phase D (awaiting review) : Config hierarchy : Fair scheduling : Multi-repo jobs : Onboarding
+    Phase D (accepted) : Config hierarchy : Fair scheduling : Multi-repo jobs : Onboarding
     Phase E : Containers : Budgets : Evals
     Phase F : Later items
 ```
