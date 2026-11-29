@@ -10,9 +10,8 @@
  * the same transaction that completes the Stage Run, so a finished Stage is
  * never run (or generated) again.
  */
-import { rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { appendEvent, schema, type FactoryDb, type Tx } from '@factory/db';
+import { schema, type FactoryDb, type Tx } from '@factory/db';
 import {
   ClarificationQuestionSchema,
   PlanProposalSchema,
@@ -39,6 +38,7 @@ import { z } from 'zod';
 import { claimNextProposalStage, resumeProposalSlot } from './claim.js';
 import type { ArtifactStore } from './artifacts.js';
 import { changeJob, readJobState, stepTask, type JobState } from './engine.js';
+import { finishHarnessRun, startHarnessRun } from './harness-runs.js';
 import { newId } from './ids.js';
 import { PassLoop } from './pass-loop.js';
 import {
@@ -357,10 +357,9 @@ export class StageScheduler {
     const clarification = roundsSummary(rounds);
     // A proposal Run is never re-attached: a Stage Run left running starts again.
     const spool = join(this.opts.spoolRoot, `${run.id}-${String(input.n)}`);
-    rmSync(spool, { recursive: true, force: true });
-    let started: HarnessRun;
-    try {
-      started = await harness.start({
+    const subject = { stageRunId: run.id, n: input.n };
+    const started = await startHarnessRun(this.opts, harness, {
+      start: {
         role: stage.role,
         prompt: input.prompt,
         cwd: input.cwd,
@@ -369,63 +368,50 @@ export class StageScheduler {
         limits: { wallClockMs: this.opts.wallClockMs ?? 600_000, maxTurns: PROPOSAL_MAX_TURNS },
         policy: input.policy,
         spool,
-      });
-    } catch (err) {
+      },
+      payload: {
+        ...subject,
+        template: { id: PROMPT_TEMPLATE_ID, hash: PROMPT_TEMPLATE_HASH },
+        ...(rejected === undefined ? {} : { reprompt: { issues: rejected } }),
+        ...(clarification === undefined ? {} : { clarification }),
+        ...(replan === undefined ? {} : { replan }),
+        ...(respec === undefined
+          ? {}
+          : {
+              respec: {
+                specArtifactId: respec.specArtifactId,
+                feedback: respec.feedback,
+                requestArtifactId: respec.requestArtifactId,
+              },
+            }),
+      },
+    });
+    if (started.kind === 'not_started') {
       return {
         kind: 'harness_failed',
-        message: `the ${harness.id} Harness did not start: ${err instanceof Error ? err.message : String(err)}`,
+        message: `the ${harness.id} Harness did not start: ${started.message}`,
       };
     }
-    this.current = started;
-    this.event(run, started.executionId, 'harness_run.started', {
-      stageRunId: run.id,
-      stageId: run.stageId,
-      role: stage.role,
-      harnessId: harness.id,
-      n: input.n,
-      template: { id: PROMPT_TEMPLATE_ID, hash: PROMPT_TEMPLATE_HASH },
-      ...(started.sessionRef === undefined ? {} : { sessionRef: started.sessionRef }),
-      ...(rejected === undefined ? {} : { reprompt: { issues: rejected } }),
-      ...(clarification === undefined ? {} : { clarification }),
-      ...(replan === undefined ? {} : { replan }),
-      ...(respec === undefined
-        ? {}
-        : {
-            respec: {
-              specArtifactId: respec.specArtifactId,
-              feedback: respec.feedback,
-              requestArtifactId: respec.requestArtifactId,
-            },
+    const { judged: outcome } = await finishHarnessRun(this.opts, harness, {
+      jobId: run.jobId,
+      run: started.run,
+      spool,
+      payload: { ...subject, stageId: run.stageId },
+      inFlight: (current) => {
+        this.current = current;
+      },
+      judge: async (result) =>
+        respecAsks(
+          this.evaluate(stage, result, {
+            ...(await this.planContext(stage, run, input.repositories)),
+            repositoryCandidates: input.candidates,
           }),
-    });
-    // Progress isn't stored yet, only counted; draining keeps the stream from backing up.
-    const drained = (async () => {
-      let count = 0;
-      for await (const event of started.events) if (event.kind !== 'usage') count++;
-      return count;
-    })();
-    const result = await started.result;
-    const eventCount = await drained;
-    this.current = undefined;
-    rmSync(spool, { recursive: true, force: true });
-    const outcome = respecAsks(
-      this.evaluate(stage, result, {
-        ...(await this.planContext(stage, run, input.repositories)),
-        repositoryCandidates: input.candidates,
+          respec,
+        ),
+      record: (_tx, _result, judged) => ({
+        outcome: judged.kind,
+        ...(judged.kind === 'invalid' ? { issues: judged.issues } : {}),
       }),
-      respec,
-    );
-    this.event(run, started.executionId, 'harness_run.finished', {
-      stageRunId: run.id,
-      stageId: run.stageId,
-      harnessId: harness.id,
-      n: input.n,
-      exit: result.exit,
-      durationMs: result.durationMs,
-      events: eventCount,
-      usage: result.usage,
-      outcome: outcome.kind,
-      ...(outcome.kind === 'invalid' ? { issues: outcome.issues } : {}),
     });
     return outcome;
   }
@@ -612,25 +598,6 @@ export class StageScheduler {
         if (run.stageId === 'planning') cancelUnfinishedTasks(tx, run.jobId, ACTOR);
       },
     );
-    this.opts.onCommit();
-  }
-
-  private event(
-    run: StageRunRow,
-    executionId: string,
-    type: string,
-    payload: Record<string, unknown>,
-  ): void {
-    this.opts.db.transaction((tx) => {
-      appendEvent(tx, {
-        entityKind: 'harness_run',
-        entityId: executionId,
-        jobId: run.jobId,
-        type,
-        actor: ACTOR,
-        payload,
-      });
-    });
     this.opts.onCommit();
   }
 

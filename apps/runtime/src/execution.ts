@@ -133,6 +133,7 @@ import {
   type JobState,
   type StageRunStepper,
 } from './engine.js';
+import { finishHarnessRun, startHarnessRun } from './harness-runs.js';
 import { newId } from './ids.js';
 import { latestStageRunOfTask, stageIdOfTask } from './task-stage.js';
 import { PassLoop } from './pass-loop.js';
@@ -2420,7 +2421,6 @@ export class TaskScheduler {
   ): Promise<{ result: HarnessRawResult | undefined; sessionRef: string | undefined }> {
     const { harness } = ctx;
     const spool = this.spoolOf(ctx.attemptId, `${input.role}-${String(input.run)}`);
-    rmSync(spool, { recursive: true, force: true });
     const record: AttemptProcess = {
       kind: 'harness',
       role: input.role,
@@ -2429,10 +2429,8 @@ export class TaskScheduler {
       startedAt: Date.now(),
       wallClockMs: input.wallClockMs,
     };
-    this.recordProcess(this.opts.db, ctx.attemptId, record);
-    let started: HarnessRun;
-    try {
-      started = await harness.start({
+    const started = await startHarnessRun(this.opts, harness, {
+      start: {
         role: input.role,
         prompt: input.prompt,
         cwd: ctx.path,
@@ -2445,48 +2443,38 @@ export class TaskScheduler {
         limits: { wallClockMs: input.wallClockMs, maxTurns: MAX_TURNS },
         policy: toolPolicyOf(ctx.job.configSnapshotJson, input.role),
         spool,
-      });
-    } catch (err) {
-      this.opts.log(`task scheduler: the ${harness.id} Harness did not start: ${String(err)}`);
+      },
+      payload: {
+        attemptId: ctx.attemptId,
+        taskId: ctx.task.id,
+        n: input.run,
+        template: input.template,
+        ...(input.reprompt === undefined ? {} : { reprompt: { issues: input.reprompt } }),
+      },
+      starting: () => {
+        this.recordProcess(this.opts.db, ctx.attemptId, record);
+      },
+      started: (tx, run) => {
+        if (input.role === 'developer' && run.sessionRef !== undefined) {
+          tx.update(schema.attempts)
+            .set({ sessionRef: run.sessionRef })
+            .where(eq(schema.attempts.id, ctx.attemptId))
+            .run();
+        }
+        this.recordProcess(tx, ctx.attemptId, {
+          ...record,
+          executionId: run.executionId,
+          ...(run.process === undefined ? {} : { pid: run.process.pid, token: run.process.token }),
+        });
+        return run.pid === undefined ? {} : { pid: run.pid };
+      },
+    });
+    if (started.kind === 'not_started') {
+      this.opts.log(`task scheduler: the ${harness.id} Harness did not start: ${started.message}`);
       this.recordProcess(this.opts.db, ctx.attemptId, undefined);
       return { result: undefined, sessionRef: undefined };
     }
-    this.opts.db.transaction((tx) => {
-      if (input.role === 'developer' && started.sessionRef !== undefined) {
-        tx.update(schema.attempts)
-          .set({ sessionRef: started.sessionRef })
-          .where(eq(schema.attempts.id, ctx.attemptId))
-          .run();
-      }
-      this.recordProcess(tx, ctx.attemptId, {
-        ...record,
-        executionId: started.executionId,
-        ...(started.process === undefined
-          ? {}
-          : { pid: started.process.pid, token: started.process.token }),
-      });
-      appendEvent(tx, {
-        entityKind: 'harness_run',
-        entityId: started.executionId,
-        jobId: ctx.job.id,
-        type: 'harness_run.started',
-        actor: ACTOR,
-        payload: {
-          attemptId: ctx.attemptId,
-          taskId: ctx.task.id,
-          stageId: stageIdOfTask(this.opts.db, ctx.task.id),
-          role: input.role,
-          harnessId: harness.id,
-          n: input.run,
-          template: input.template,
-          ...(started.sessionRef === undefined ? {} : { sessionRef: started.sessionRef }),
-          ...(started.pid === undefined ? {} : { pid: started.pid }),
-          ...(input.reprompt === undefined ? {} : { reprompt: { issues: input.reprompt } }),
-        },
-      });
-    });
-    this.opts.onCommit();
-    return this.finishRun(ctx, input, started, evaluate);
+    return this.finishRun(ctx, input, started.run, evaluate);
   }
 
   /**
@@ -2542,79 +2530,64 @@ export class TaskScheduler {
       if (spool !== undefined) rmSync(spool, { recursive: true, force: true });
       return { result: undefined, sessionRef: undefined };
     }
-    ctx.slot.run = started;
-    // Progress events are counted; the Run's output is stored as its log (below).
-    const drained = (async () => {
-      let count = 0;
-      for await (const event of started.events) if (event.kind !== 'usage') count++;
-      return count;
-    })();
-    const result = await started.result;
-    const events = await drained;
-    ctx.slot.run = undefined;
-    const judged = evaluate?.(result);
-    // The Run's output, redacted on write like every Artifact (ADR-0011), for `factory logs`.
-    const content = this.opts.artifacts.writeContent({
-      source: 'harness',
-      role: input.role,
-      n: input.run,
-      harnessId: harness.id,
-      executionId: started.executionId,
-      exit: result.exit,
-      durationMs: result.durationMs,
-      output: result.output,
-    } satisfies HarnessLogContent);
-    this.opts.db.transaction((tx) => {
-      const log = this.opts.artifacts.record(
-        tx,
-        {
-          jobId: ctx.job.id,
-          taskId: ctx.task.id,
-          attemptId: ctx.attemptId,
-          kind: 'log',
-          content,
-        },
-        ACTOR,
-      );
-      const attempt = requireAttempt(tx, ctx.attemptId);
-      tx.update(schema.attempts)
-        .set({
-          processJson: null,
-          ...(input.role === 'developer'
-            ? {
-                usageJson: JSON.stringify(
-                  attempt.usageJson === null
-                    ? usageOf(result)
-                    : addUsage(UsageSchema.parse(JSON.parse(attempt.usageJson)), usageOf(result)),
-                ),
-              }
-            : {}),
-        })
-        .where(eq(schema.attempts.id, ctx.attemptId))
-        .run();
-      appendEvent(tx, {
-        entityKind: 'harness_run',
-        entityId: started.executionId,
-        jobId: ctx.job.id,
-        type: 'harness_run.finished',
-        actor: ACTOR,
-        payload: {
-          attemptId: ctx.attemptId,
-          taskId: ctx.task.id,
+    const { result } = await finishHarnessRun(this.opts, harness, {
+      jobId: ctx.job.id,
+      run: started,
+      spool,
+      payload: {
+        attemptId: ctx.attemptId,
+        taskId: ctx.task.id,
+        role: input.role,
+        n: input.run,
+      },
+      inFlight: (run) => {
+        ctx.slot.run = run;
+      },
+      judge: (result) => ({
+        outcome: evaluate?.(result),
+        // The Run's output, redacted on write like every Artifact (ADR-0011), for `factory logs`.
+        content: this.opts.artifacts.writeContent({
+          source: 'harness',
           role: input.role,
-          harnessId: harness.id,
           n: input.run,
+          harnessId: harness.id,
+          executionId: started.executionId,
           exit: result.exit,
           durationMs: result.durationMs,
-          events,
-          usage: result.usage,
-          outputArtifactId: log.id,
-          ...(judged === undefined ? {} : judged),
-        },
-      });
+          output: result.output,
+        } satisfies HarnessLogContent),
+      }),
+      record: (tx, result, { outcome, content }) => {
+        const log = this.opts.artifacts.record(
+          tx,
+          {
+            jobId: ctx.job.id,
+            taskId: ctx.task.id,
+            attemptId: ctx.attemptId,
+            kind: 'log',
+            content,
+          },
+          ACTOR,
+        );
+        const attempt = requireAttempt(tx, ctx.attemptId);
+        tx.update(schema.attempts)
+          .set({
+            processJson: null,
+            ...(input.role === 'developer'
+              ? {
+                  usageJson: JSON.stringify(
+                    attempt.usageJson === null
+                      ? usageOf(result)
+                      : addUsage(UsageSchema.parse(JSON.parse(attempt.usageJson)), usageOf(result)),
+                  ),
+                }
+              : {}),
+          })
+          .where(eq(schema.attempts.id, ctx.attemptId))
+          .run();
+        return { outputArtifactId: log.id, ...(outcome ?? {}) };
+      },
     });
-    this.opts.onCommit();
-    if (spool !== undefined) rmSync(spool, { recursive: true, force: true });
     return { result, sessionRef: started.sessionRef };
   }
 
