@@ -5,6 +5,8 @@
  */
 import { execFile, spawn } from 'node:child_process';
 
+export { readAddedCommits, type AddedCommit, type AddedFile } from './added-commits.js';
+
 export class GitError extends Error {
   constructor(
     message: string,

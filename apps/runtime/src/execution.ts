@@ -12,7 +12,7 @@
  * verification command is run again by the factory, its exit code recorded as
  * Evidence tied to `(head_sha, base_sha)`.
  */
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { appendEvent, schema, type FactoryDb, type Tx } from '@factory/db';
 import {
@@ -61,6 +61,10 @@ import {
   integrationReviewSkip,
   type IntegrationReviewSkip,
   type Redactor,
+  type ReworkRoute,
+  secretBlocker,
+  type Secret,
+  type SecretScan,
   setupEnvironment,
   setupNeeded,
   neutraliseClosingKeywords,
@@ -74,7 +78,6 @@ import {
   changedPaths,
   commitsBetween,
   fetchBranchHead,
-  fetchRemote,
   isAncestor,
   releaseBranch,
   rewordCommits,
@@ -160,6 +163,13 @@ import {
 } from './base-change.js';
 import { blockOnForeignRewrite } from './foreign-push.js';
 import { frozenRepositoryConfig } from './repositories.js';
+import {
+  fetchBase,
+  hasPassedScan,
+  scanForSecrets,
+  secretStageOf,
+  type SecretScanDeps,
+} from './secret-scan.js';
 import { dependencyHashOf, diskUsageBytes, recordSetupRun, setupRunsOf } from './setup.js';
 import { renderTaskPrompt, TASK_TEMPLATE_HASH, TASK_TEMPLATE_ID } from './task-packet.js';
 import { upstreamContext } from './upstream-context.js';
@@ -234,6 +244,8 @@ export interface TaskSchedulerOptions {
   github?: GitHubPort;
   /** The runtime's redactor: what the factory sends GitHub is redacted first. Required with `github`. */
   redact?: Redactor;
+  /** The secret values redaction knows, for the secret-scan Gate. They are never stored. */
+  knownSecrets: () => readonly Secret[];
 }
 
 export { CRASH_POINTS, type CrashPoint } from './closure.js';
@@ -280,6 +292,13 @@ type TaskRow = typeof schema.tasks.$inferSelect;
 
 /** What the setup step found (ADR-0047). */
 type SetupStep = { kind: 'ready' } | { kind: 'stopped' } | { kind: 'failed'; detail: string };
+
+function scanFailedOutcome(
+  scan: Pick<SecretScan, 'status' | 'matches' | 'matchCount' | 'error'>,
+): Outcome {
+  const blocker = secretBlocker(scan, 'unapproved');
+  return { state: 'failed', exitReason: 'secret_scan_failed', detail: blocker.detail, blocker };
+}
 
 function setupFailedOutcome(detail: string): Outcome {
   return { state: 'failed', exitReason: 'setup_failed', detail };
@@ -575,6 +594,7 @@ export class TaskScheduler {
       artifacts: this.opts.artifacts,
       github,
       redact,
+      scan: this.scanDeps,
       onCommit: this.opts.onCommit,
       log: this.opts.log,
       closed: () => this.closed,
@@ -729,24 +749,31 @@ export class TaskScheduler {
     // So is a foreign push Attempt, in the Worktree already moved to the foreign head (ADR-0042).
     // A failed setup is not a verdict on the work: its Retry is redone the same way (ADR-0047).
     const setupFailed = previous?.exitReason === 'setup_failed';
+    // Nor is a secret scan that couldn't finish: only the factory's checks run again (ADR-0088).
+    const scanFailed =
+      previous?.exitReason === 'secret_scan_failed' ||
+      (previous?.state === 'interrupted' && previous.cause === 'rescan');
     const remerge =
       previous !== undefined &&
       FACTORY_MADE.has(AttemptCauseSchema.parse(previous.cause)) &&
-      (previous.state === 'interrupted' || setupFailed);
+      (previous.state === 'interrupted' || setupFailed || scanFailed);
+    const rescan = scanFailed && !remerge ? previous : undefined;
     const cause: AttemptCause =
       previous === undefined
         ? 'initial'
         : remerge
           ? AttemptCauseSchema.parse(previous.cause)
-          : previous.state === 'interrupted' || setupFailed
-            ? 'retry'
-            : previous.state === 'needs_decision'
-              ? 'answer'
-              : 'rework';
+          : rescan !== undefined
+            ? 'rescan'
+            : previous.state === 'interrupted' || setupFailed
+              ? 'retry'
+              : previous.state === 'needs_decision'
+                ? 'answer'
+                : 'rework';
     const priorFindings =
       previous === undefined
         ? []
-        : cause === 'retry' || cause === 'answer'
+        : cause === 'retry' || cause === 'answer' || cause === 'rescan'
           ? TaskPacketSchema.parse(JSON.parse(previous.packetJson)).context.priorFindings
           : attemptFindings(db, previous);
     // Every question asked so far on this Task, with the human's answers (ADR-0023).
@@ -771,12 +798,9 @@ export class TaskScheduler {
       // A new Worktree in the Factory Clone only: from its Dependency Base, or else
       // from the freshly fetched default branch. One setup per clone at a time.
       const base = await this.withClone(clone, async () => {
-        await fetchRemote(clone);
+        const sha = await fetchBase(db, repo);
         const dependencyBase = await makeDependencyBase(db, clone, task);
         if (dependencyBase.kind !== 'none') return dependencyBase;
-        const sha =
-          (await resolveCommit(clone, `refs/remotes/origin/${repo.defaultBranch}`)) ??
-          (await resolveCommit(clone, `refs/heads/${repo.defaultBranch}`));
         if (sha === undefined)
           throw new Error(`the Factory Clone has no ${repo.defaultBranch} to start from`);
         return { sha, dependencies: [] };
@@ -836,7 +860,10 @@ export class TaskScheduler {
     });
     await this.withClone(clone, async () => {
       await excludeResultFile(clone);
-      if (worktree.reused) {
+      if (rescan !== undefined) {
+        // The same work is checked again, so its Task Result still counts.
+        this.restoreResult(path, rescan.id);
+      } else if (worktree.reused) {
         // A Task Result left by the Attempt before must never be read as this one's.
         rmSync(join(path, dirname(RESULT_FILE)), { recursive: true, force: true });
       } else {
@@ -907,8 +934,14 @@ export class TaskScheduler {
             n,
             cause,
             state: 'running',
-            harnessId: remerge ? MERGE_HARNESS_ID : harness.id,
-            harnessVersion: remerge ? null : this.opts.harnessVersion,
+            harnessId: rescan?.harnessId ?? (remerge ? MERGE_HARNESS_ID : harness.id),
+            harnessVersion:
+              rescan === undefined
+                ? remerge
+                  ? null
+                  : this.opts.harnessVersion
+                : rescan.harnessVersion,
+            developerExitJson: rescan?.developerExitJson ?? null,
             tier: TIER,
             promptTemplateId: remerge ? MERGE_TEMPLATE.id : TASK_TEMPLATE_ID,
             promptTemplateHash: remerge ? MERGE_TEMPLATE.hash : TASK_TEMPLATE_HASH,
@@ -986,7 +1019,12 @@ export class TaskScheduler {
     };
     if (await this.stopped(ctx)) return;
     if (remerge) {
-      this.toVerifying(ctx, undefined);
+      this.toVerifying(ctx, null);
+      await this.verifyStep(ctx);
+      return;
+    }
+    if (rescan !== undefined) {
+      this.toVerifying(ctx, rescan.developerExitJson);
       await this.verifyStep(ctx);
       return;
     }
@@ -1028,10 +1066,7 @@ export class TaskScheduler {
     });
     const sources = integrationSources(db, task);
     const built = await this.withClone(clone, async () => {
-      await fetchRemote(clone);
-      const baseSha =
-        (await resolveCommit(clone, `refs/remotes/origin/${repo.defaultBranch}`)) ??
-        (await resolveCommit(clone, `refs/heads/${repo.defaultBranch}`));
+      const baseSha = await fetchBase(db, repo);
       if (baseSha === undefined)
         throw new Error(`the Factory Clone has no ${repo.defaultBranch} to integrate onto`);
       const merge = await mergeTaskBranches(clone, {
@@ -1232,10 +1267,7 @@ export class TaskScheduler {
       throw new Error(`the Worktree of Task ${task.key} is ${worktree.state}, not preserved`);
     }
     const built = await this.withClone(clone, async () => {
-      await fetchRemote(clone);
-      const baseSha =
-        (await resolveCommit(clone, `refs/remotes/origin/${repo.defaultBranch}`)) ??
-        (await resolveCommit(clone, `refs/heads/${repo.defaultBranch}`));
+      const baseSha = await fetchBase(db, repo);
       if (baseSha === undefined)
         throw new Error(`the Factory Clone has no ${repo.defaultBranch} to merge in`);
       const merged = await mergeBaseIn(clone, {
@@ -1558,10 +1590,13 @@ export class TaskScheduler {
       await changedPathKinds(path, baseSha, headSha),
       definition.scope,
     );
+    const stopped = await this.secretGate(ctx, headSha);
     let outcome: Outcome;
     let verificationRuns: VerificationRunRecord[] = [];
     let decision: IntegrationReviewSkip | undefined;
-    if (scopeViolations.length > 0) {
+    if (stopped !== undefined) {
+      outcome = stopped;
+    } else if (scopeViolations.length > 0) {
       outcome = {
         state: 'failed',
         exitReason: 'gates_failed',
@@ -1815,7 +1850,7 @@ export class TaskScheduler {
       if (run < DEVELOPER_RUNS)
         rmSync(join(path, dirname(RESULT_FILE)), { recursive: true, force: true });
     }
-    this.toVerifying(ctx, result);
+    this.toVerifying(ctx, result === undefined ? null : JSON.stringify(result.exit));
     await this.verifyStep(ctx);
   }
 
@@ -1864,7 +1899,11 @@ export class TaskScheduler {
     let outcome: Outcome;
     let verificationRuns: VerificationRunRecord[] = [];
     let skip: IntegrationReviewSkip | undefined;
-    if (!cleanExit) {
+    // First, whatever else is wrong: no later Attempt can take a secret out of these commits.
+    const stopped = await this.secretGate(ctx, inspection.headSha);
+    if (stopped !== undefined) {
+      outcome = stopped;
+    } else if (!cleanExit) {
       outcome = {
         state: 'failed',
         exitReason: 'harness_failed',
@@ -2018,6 +2057,11 @@ export class TaskScheduler {
           }
         : await this.runReviewer(ctx, facts.headSha, scope, from);
     if (reviewed === undefined) return; // stopped during the review
+    // The rules may have changed while the reviewer ran.
+    const at = { headSha: facts.headSha, baseSha: ctx.baseSha };
+    const stopped = hasPassedScan(this.opts.db, ctx.attemptId, at, this.opts.knownSecrets())
+      ? undefined
+      : await this.secretGate(ctx, facts.headSha);
     finishReview(
       this.opts,
       {
@@ -2044,7 +2088,7 @@ export class TaskScheduler {
           worktreeId: ctx.worktreeId,
           baseSha: ctx.baseSha,
           inspection: facts,
-          outcome,
+          outcome: this.requireScan(tx, ctx.attemptId, at, stopped ?? outcome),
           usage,
           from: 'in_review',
           artifacts: this.opts.artifacts,
@@ -2052,6 +2096,69 @@ export class TaskScheduler {
       },
     );
     this.dropSpools(ctx.attemptId);
+  }
+
+  private get scanDeps(): SecretScanDeps {
+    const { db, knownSecrets, onCommit } = this.opts;
+    return { db, knownSecrets, onCommit };
+  }
+
+  /**
+   * The secret-scan Gate on an Attempt's head (ADR-0088): `undefined` when it
+   * passed, else how the Attempt ends. It is never Rework: a match stays in
+   * git history, and a scan that couldn't finish says nothing about the work.
+   */
+  private async secretGate(ctx: AttemptContext, headSha: string): Promise<Outcome | undefined> {
+    const { db } = this.opts;
+    const { attemptId, n } = ctx;
+    const scan = await scanForSecrets(this.scanDeps, {
+      ...{ jobId: ctx.job.id, taskId: ctx.task.id, attemptId },
+      purpose: 'approval',
+      repositoryId: ctx.repo.id,
+      ...{ headSha, baseSha: ctx.baseSha },
+    });
+    if (scan.status === 'passed') return undefined;
+    if (scan.status === 'failed') return scanFailedOutcome(scan);
+    // A foreign push was fetched from the remote, so its head is there.
+    const foreign = requireAttempt(db, attemptId).cause === 'foreign_push';
+    const stage = await secretStageOf(db, scan, ctx.repo.id, foreign ? [headSha] : []);
+    const blocker = secretBlocker(scan, stage);
+    return {
+      state: 'failed',
+      exitReason: 'secret_found',
+      detail: blocker.detail,
+      findings: [gateFinding({ id: attemptId, n }, 'secret_scan', blocker.detail)],
+      blocker,
+    };
+  }
+
+  /** A passed scan of exactly these SHAs, with the current rules, is a condition of every approval. */
+  private requireScan(
+    tx: Tx,
+    attemptId: string,
+    at: { headSha: string; baseSha: string },
+    outcome: Outcome,
+  ): Outcome {
+    if (outcome.state !== 'passed') return outcome;
+    if (hasPassedScan(tx, attemptId, at, this.opts.knownSecrets())) return outcome;
+    const error = 'the rules changed after the last scan, or these commits were not scanned';
+    return scanFailedOutcome({ status: 'failed', matches: [], matchCount: 0, error });
+  }
+
+  /** Puts back the Task Result of Attempt `attemptId` if the review already removed the file. */
+  private restoreResult(worktree: string, attemptId: string): void {
+    const file = join(worktree, RESULT_FILE);
+    if (lstatOrUndefined(file) !== undefined) return;
+    const stored = this.opts.db
+      .select({ id: schema.artifacts.id })
+      .from(schema.artifacts)
+      .where(
+        and(eq(schema.artifacts.attemptId, attemptId), eq(schema.artifacts.kind, 'task_result')),
+      )
+      .get();
+    if (stored === undefined) return;
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify(this.opts.artifacts.readJson(stored.id)), { flag: 'wx' });
   }
 
   /** The reviewer Harness Runs of {@link reviewStep}; `undefined` when the work stopped. */
@@ -2398,12 +2505,12 @@ export class TaskScheduler {
   }
 
   /** The developer is done: records how its last Run ended, and moves the Attempt and the Task to `verifying`. */
-  private toVerifying(ctx: AttemptContext, result: HarnessRawResult | undefined): void {
+  private toVerifying(ctx: AttemptContext, developerExitJson: string | null): void {
     const jobId = ctx.job.id;
     changeJob(this.opts.db, { jobId, expectedVersion: 'current', actor: ACTOR }, (tx) => {
       stepAttempt(tx, { jobId, actor: ACTOR }, ctx.attemptId, 'running', {
         state: 'verifying',
-        developerExitJson: result === undefined ? null : JSON.stringify(result.exit),
+        developerExitJson,
       });
       stepTask(tx, { jobId, actor: ACTOR }, requireTask(tx, ctx.task.id, 'running'), 'verifying', {
         payload: { attemptId: ctx.attemptId },
@@ -2635,11 +2742,14 @@ export class TaskScheduler {
           });
         }
         this.recordVerification(tx, input);
-        if (input.enterReview !== undefined && input.outcome.state === 'passed') {
+        const at = { headSha: input.inspection.headSha, baseSha: input.baseSha };
+        const outcome = this.requireScan(tx, input.attemptId, at, input.outcome);
+        if (input.enterReview !== undefined && outcome.state === 'passed') {
           enterIntegrationReview(tx, input.jobId, step, input.enterReview);
         }
         endAttempt(tx, state, step, {
           ...input,
+          outcome,
           from: 'verifying',
           artifacts: this.opts.artifacts,
         });
@@ -3314,21 +3424,24 @@ function endAttempt(
     readyDependents(tx, op, taskId);
   } else {
     const attempt = requireAttempt(tx, attemptId);
-    const route = routeFailedAttempt({
-      exitReason: outcome.exitReason,
-      findings: attemptFindings(tx, attempt),
-      // A Retry redoes an interrupted Attempt: it never counts toward the Rework cap.
-      n: attemptsCountedForRework(
-        tx
-          .select({ cause: schema.attempts.cause })
-          .from(schema.attempts)
-          .where(eq(schema.attempts.taskId, taskId))
-          .all()
-          .map((a) => ({ cause: AttemptCauseSchema.parse(a.cause) })),
-      ),
-      maxAttempts: task.maxAttempts,
-      cause: AttemptCauseSchema.parse(attempt.cause),
-    });
+    const route: ReworkRoute =
+      outcome.blocker !== undefined
+        ? { kind: 'blocked', blocker: outcome.blocker }
+        : routeFailedAttempt({
+            exitReason: outcome.exitReason,
+            findings: attemptFindings(tx, attempt),
+            // A Retry redoes an interrupted Attempt: it never counts toward the Rework cap.
+            n: attemptsCountedForRework(
+              tx
+                .select({ cause: schema.attempts.cause })
+                .from(schema.attempts)
+                .where(eq(schema.attempts.taskId, taskId))
+                .all()
+                .map((a) => ({ cause: AttemptCauseSchema.parse(a.cause) })),
+            ),
+            maxAttempts: task.maxAttempts,
+            cause: AttemptCauseSchema.parse(attempt.cause),
+          });
     if (route.kind === 'fail') {
       stepTask(tx, op, task, 'failed', { reason, payload });
     } else if (route.kind === 'replan' || route.kind === 'respecify') {

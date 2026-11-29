@@ -101,6 +101,12 @@ export const repositories = sqliteTable(
      * ADR-0072); null: no intake. Only with GitHub coordinates.
      */
     intakeLabel: text('intake_label'),
+    /**
+     * The default branch's head when the factory last fetched it (ADR-0088). The
+     * secret-scan Gate leaves out its history. Kept here because a Harness can
+     * move the clone's own refs; null until the first fetch.
+     */
+    fetchedBaseSha: text('fetched_base_sha'),
     createdAt: text('created_at').notNull(),
   },
   (t) => [
@@ -514,6 +520,39 @@ export const setupRuns = sqliteTable(
     index('setup_runs_attempt').on(t.attemptId),
     index('setup_runs_worktree').on(t.worktreeId),
   ],
+);
+
+/**
+ * One run of the secret-scan Gate (ADR-0088), tied to `(head_sha, base_sha)`
+ * and the rules it used. It holds each match's rule and place, never a value.
+ */
+export const secretScans = sqliteTable(
+  'secret_scans',
+  {
+    id: text('id').primaryKey(),
+    jobId: text('job_id')
+      .notNull()
+      .references(() => jobs.id),
+    taskId: text('task_id')
+      .notNull()
+      .references(() => tasks.id),
+    attemptId: text('attempt_id').references(() => attempts.id),
+    /** `approval | push | published` (`SecretScanPurpose`). */
+    purpose: text('purpose').notNull(),
+    headSha: text('head_sha').notNull(),
+    baseSha: text('base_sha').notNull(),
+    remoteBaseSha: text('remote_base_sha'),
+    rulesVersion: text('rules_version').notNull(),
+    /** `passed | found | failed`: only `passed` lets anything through. */
+    status: text('status').notNull(),
+    /** JSON array of `SecretMatch`, at most `MAX_STORED_MATCHES`. */
+    matchesJson: text('matches_json').notNull(),
+    matchCount: integer('match_count').notNull(),
+    /** Why it couldn't finish; null unless `failed`. */
+    error: text('error'),
+    createdAt: text('created_at').notNull(),
+  },
+  (t) => [index('secret_scans_job').on(t.jobId), index('secret_scans_attempt').on(t.attemptId)],
 );
 
 /** A recorded verdict, valid only for its `(head_sha, base_sha)`. */

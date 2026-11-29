@@ -15,11 +15,14 @@ import type {
   PullRequestRecord,
   Repository,
   Review,
+  SecretScan,
   Task,
 } from '@factory/domain';
 import {
   API_KEY_BILLING_NOTE,
   costTagOf,
+  describeSecretMatch,
+  describeSecretScan,
   emptyDeliveryNote,
   SECURITY_TIER_LABELS,
 } from '@factory/domain';
@@ -167,7 +170,7 @@ export async function jobShow(id: string, opts: { json: boolean }): Promise<numb
     return 0;
   }
   const path = `/v1/jobs/${encodeURIComponent(id)}`;
-  const [criteria, tasks, attempts, worktrees, artifacts, reviews, pullRequests, github] =
+  const [criteria, tasks, attempts, worktrees, artifacts, reviews, pullRequests, scans, github] =
     await Promise.all([
       api.json<AcceptanceCriterion[]>('GET', `${path}/acceptance-criteria`),
       api.json<Task[]>('GET', `${path}/tasks`),
@@ -176,11 +179,13 @@ export async function jobShow(id: string, opts: { json: boolean }): Promise<numb
       api.json<Artifact[]>('GET', `${path}/artifacts`),
       api.json<Review[]>('GET', `${path}/reviews`),
       api.json<PullRequestRecord[]>('GET', `${path}/pull-requests`),
+      api.json<SecretScan[]>('GET', `${path}/secret-scans`),
       api.json<GitHubState>('GET', '/v1/github'),
     ]);
   writeJob(job);
   writePlan(criteria, tasks);
   writeAttempts(tasks, attempts, worktrees, reviews);
+  writeSecretScans(scans);
   writePullRequests(pullRequests, github);
   // The newest: closure writes another once a held Repository was checked again (ADR-0068).
   const report = artifacts.filter((a) => a.kind === 'report').at(-1);
@@ -570,6 +575,17 @@ function writeAttempts(
         );
       }
     }
+  }
+  process.stdout.write(lines.join('\n') + '\n');
+}
+
+/** The secret-scan Gate's results: each match's rule and place, never its value. */
+function writeSecretScans(scans: SecretScan[]): void {
+  if (scans.length === 0) return;
+  const lines = ['Secret scans (every commit the Job adds):'];
+  for (const scan of scans) {
+    lines.push(`  ${scan.status.padEnd(7)} ${oneLine(describeSecretScan(scan))}`);
+    for (const m of scan.matches) lines.push(`    ${oneLine(describeSecretMatch(m))}`);
   }
   process.stdout.write(lines.join('\n') + '\n');
 }

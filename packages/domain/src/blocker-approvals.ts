@@ -152,6 +152,14 @@ const RETRY_CHECK: ApprovalOption = {
   agentProposed: false,
 };
 
+const RESCAN: ApprovalOption = {
+  id: 'rescan',
+  label: 'Scan again',
+  description:
+    "Once its cause is fixed, repeat the secret scan. Before approval, the factory's own checks run again on the same work, with no developer Harness Run; before a push, delivery is tried again and scans first. Nothing passes until a scan finishes and finds nothing.",
+  agentProposed: false,
+};
+
 /** The Blocker reasons that open a Blocker Approval, with their options (§8.1). */
 const OPTIONS: Partial<Record<BlockerReason, readonly ApprovalOption[]>> = {
   rework_cap_reached: [GRANT, REPLAN, CANCEL_JOB],
@@ -176,6 +184,11 @@ const OPTIONS: Partial<Record<BlockerReason, readonly ApprovalOption[]>> = {
   integration_rewrite: [FORCE_PUSH_WITH_LEASE, NEW_PR, CANCEL_JOB],
   // A permission, not the work (#108): a human fixes it and checks again.
   repository_not_writable: [RETRY_CHECK, CANCEL_JOB],
+  // There is no option to ignore a secret (ADR-0080).
+  secret_found: [CANCEL_JOB],
+  secret_found_approved: [CANCEL_JOB],
+  secret_exposed: [CANCEL_JOB],
+  secret_scan_failed: [RESCAN, CANCEL_JOB],
 };
 
 /** The option a Blocker Approval recommends, if any (§8.1). */
@@ -210,6 +223,10 @@ const TITLES: Partial<Record<BlockerReason, string>> = {
   base_merge_conflict: "can't start: its Dependency Base conflicts",
   spec_finding_unresolved: 'has a Specification Finding to decide',
   repository_not_writable: "can't start: its Repository is not writable",
+  secret_found: 'has a secret in its commits',
+  secret_found_approved: 'has a secret in approved commits',
+  secret_exposed: 'has a secret that is already on GitHub: rotate it',
+  secret_scan_failed: "can't go on: its secret scan didn't finish",
 };
 
 /** The option that starts a Replan from an Inbox Item (a Blocker Approval or a scope change Question). */

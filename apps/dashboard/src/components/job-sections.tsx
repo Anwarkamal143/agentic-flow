@@ -10,9 +10,15 @@ import type {
   RepositorySetBy,
   PullRequestRecord,
   Review,
+  SecretScan,
   Task,
 } from '@factory/domain';
-import { emptyDeliveryNote, SECURITY_TIER_LABELS } from '@factory/domain';
+import {
+  describeSecretMatch,
+  describeSecretScan,
+  emptyDeliveryNote,
+  SECURITY_TIER_LABELS,
+} from '@factory/domain';
 import type { ReactNode } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -324,6 +330,39 @@ function MergeGateView({ pr }: { pr: PullRequestRecord }) {
         </ul>
       )}
     </div>
+  );
+}
+
+/** The secret-scan Gate's results (ADR-0088): each match's rule and place, never its value. */
+export function SecretScans({ scans }: { scans: SecretScan[] }) {
+  return (
+    <Card data-testid="secret-scans">
+      <CardHeader>
+        <CardTitle>Secret scans</CardTitle>
+        <CardDescription>
+          Every commit this Job adds is scanned before approval and before each push. A match shows
+          its rule and place only. There is no way to ignore one. Encoded secrets can be missed.
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        {scans.length === 0 ? (
+          <Empty>Nothing has been scanned yet.</Empty>
+        ) : (
+          <ul className="space-y-2 text-sm">
+            {scans.map((scan) => (
+              <li key={scan.id}>
+                <State value={scan.status} /> {describeSecretScan(scan)}
+                {scan.matches.map((match, i) => (
+                  <p key={i} className="font-mono text-xs break-all">
+                    {describeSecretMatch(match)}
+                  </p>
+                ))}
+              </li>
+            ))}
+          </ul>
+        )}
+      </CardContent>
+    </Card>
   );
 }
 

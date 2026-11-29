@@ -28,6 +28,7 @@ import {
   type Onboarding,
   redactJson,
   type Redactor,
+  type SecretScan,
   OnboardingStepInputSchemas,
   OnboardingStepSchema,
   type OnboardingStepInput,
@@ -98,6 +99,8 @@ export interface AppDeps {
   artifacts: ArtifactStore;
   /** The (redacted) Harness and verification output of a Job's Attempts. */
   logs(jobId: string): JobLogEntry[];
+  /** The Job's secret scans: rules and places, never values (ADR-0088). */
+  secretScans(jobId: string): SecretScan[];
   /** The running Attempts and their redacted tails (ADR-0018). */
   activity: ActivityService;
   outbox: Outbox;
@@ -236,6 +239,11 @@ export function createApp(deps: AppDeps): Hono {
     const id = c.req.param('id');
     deps.jobs.get(id); // 404 for an unknown Job
     return c.json(deps.logs(id));
+  });
+  app.get('/v1/jobs/:id/secret-scans', (c) => {
+    const id = c.req.param('id');
+    deps.jobs.get(id); // 404 for an unknown Job
+    return c.json(deps.secretScans(id));
   });
   app.get('/v1/jobs/:id/pull-requests', (c) => c.json(deps.jobs.pullRequests(c.req.param('id'))));
   app.get('/v1/jobs/:id/worktrees', (c) => c.json(deps.jobs.worktrees(c.req.param('id'))));

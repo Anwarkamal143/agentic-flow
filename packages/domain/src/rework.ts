@@ -165,6 +165,17 @@ export const BlockerReasonSchema = z.enum([
    * opened) or cancels the Job. Held by the Stage Run only.
    */
   'clarification_cap_reached',
+  /**
+   * A commit the Job adds holds a secret (ADR-0080, ADR-0088). The reason says
+   * how far the commit got, which decides the options: `secret_found`: in no
+   * approved or published work; `secret_found_approved`: in approved work, not
+   * published; `secret_exposed`: on the remote, so it must be rotated.
+   */
+  'secret_found',
+  'secret_found_approved',
+  'secret_exposed',
+  /** The secret scan couldn't finish, so nothing passes it (ADR-0088). */
+  'secret_scan_failed',
 ]);
 
 /**
@@ -245,6 +256,10 @@ export function routeFailedAttempt(input: {
           'look at the setup log on the Attempt, fix the cause (the network, the registry, the lockfile), then decide the Blocker Approval in the Inbox: retry (the setup runs again first) or cancel the Job',
       },
     };
+  }
+  if (input.exitReason === 'secret_found' || input.exitReason === 'secret_scan_failed') {
+    // The caller knows how far the commits got (`secretBlocker`); the Task never just fails.
+    throw new Error(`${input.exitReason} is blocked by its scan, not routed`);
   }
   if (!REWORKABLE.includes(input.exitReason)) return { kind: 'fail' };
   if (

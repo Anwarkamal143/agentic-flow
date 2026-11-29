@@ -60,6 +60,7 @@ import { Merger } from './merger.js';
 import { GitHubPauseGate } from './github-pause.js';
 import { GitHubPoller } from './poller.js';
 import { createFromIssue, IssueIntakePoller } from './issue-intake.js';
+import { secretScansOf } from './secret-scan.js';
 import { learnSecretVariables } from './secret-variables.js';
 import { applyLeaseKnobs, parseLeaseKnobs } from './sweeper.js';
 
@@ -310,6 +311,7 @@ const tasks = new TaskScheduler({
   ...(crashAt === undefined ? {} : { crashAt }),
   github: githubPort,
   redact,
+  knownSecrets: redaction.known,
   onCommit: () => {
     notify();
   },
@@ -446,6 +448,7 @@ const app = createApp({
   ),
   artifacts,
   logs: (jobId) => jobLogs(database.db, artifacts, jobId),
+  secretScans: (jobId) => secretScansOf(database.db, jobId),
   activity: new ActivityService(database.db, redaction.redactUnfinished),
   redact,
   outbox,

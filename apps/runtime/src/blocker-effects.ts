@@ -92,6 +92,40 @@ export function retryWritabilityCheck(
 }
 
 /**
+ * `rescan` on a `secret_scan_failed` Blocker Approval (ADR-0088). Held by
+ * `pull_request`: it is queued again, and scans before anything else. Held by
+ * a Task: it is readied, and its next Attempt repeats only the factory's checks.
+ */
+export function applyRescan(
+  tx: Tx,
+  op: { item: ApprovalRow; actor: string },
+  state: JobState,
+  step: StageRunStepper,
+): void {
+  const { item, actor } = op;
+  const reason = `Blocker Approval ${item.id}: ${actor} asked to scan again`;
+  const run = state.stageRuns.find((r) => r.id === item.stageRunId);
+  if (run?.stageId === 'pull_request') {
+    const held =
+      run.blockerJson === null ? undefined : BlockerSchema.parse(JSON.parse(run.blockerJson));
+    if (run.state !== 'waiting_human' || held?.reason !== 'secret_scan_failed') {
+      throw new Error(`Blocker Approval ${item.id} holds no failed secret scan`);
+    }
+    step(run, 'queued', { reason });
+    return;
+  }
+  const { task, blocker } = blockedTaskOf(tx, item);
+  if (blocker.reason !== 'secret_scan_failed') {
+    throw new Error(`Blocker Approval ${item.id} holds no failed secret scan`);
+  }
+  stepTask(tx, { jobId: item.jobId, actor }, task, 'ready', {
+    reason: 'rescan',
+    payload: { approvalId: item.id, attemptId: blocker.attemptId },
+  });
+  requeueExecution(tx, state, step, reason, task);
+}
+
+/**
  * Re-queues the Stage `task` runs in (`execution`, or `integration` or
  * `integration_review` for the Integration Task) once a Blocker is cleared,
  * so the next claim picks it up.

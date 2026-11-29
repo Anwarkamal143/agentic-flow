@@ -116,7 +116,9 @@ export type AttemptState = z.infer<typeof AttemptStateSchema>;
  * the runtime stopped while the Attempt was in progress and its Harness
  * process did not survive (state `interrupted`, set by recovery).
  * `setup_failed`: the Repository's setup command failed in the Worktree, or
- * left it changed (ADR-0047); a human decides, never Rework.
+ * left it changed (ADR-0047); a human decides, never Rework. `secret_found`:
+ * a commit holds a secret, which Rework can't take out of history;
+ * `secret_scan_failed`: the scan couldn't finish, so it never passes (ADR-0088).
  */
 export const AttemptExitReasonSchema = z.enum([
   'completed',
@@ -131,6 +133,8 @@ export const AttemptExitReasonSchema = z.enum([
   'cancelled',
   'interrupted',
   'setup_failed',
+  'secret_found',
+  'secret_scan_failed',
 ]);
 export type AttemptExitReason = z.infer<typeof AttemptExitReasonSchema>;
 
@@ -146,6 +150,8 @@ export type AttemptExitReason = z.infer<typeof AttemptExitReasonSchema>;
  * or re-run (ADR-0041). `foreign_push`: someone else pushed to the Integration
  * Branch on GitHub; the factory fetches that head, never overwrites it, and
  * verifies and reviews it like its own; no Harness runs (ADR-0042).
+ * `rescan`: a human asked to repeat a secret scan that couldn't finish: the
+ * factory's own checks run again on the same work, with no developer Run (ADR-0088).
  */
 export const AttemptCauseSchema = z.enum([
   'initial',
@@ -155,6 +161,7 @@ export const AttemptCauseSchema = z.enum([
   'merge',
   'base_merge',
   'foreign_push',
+  'rescan',
 ]);
 export type AttemptCause = z.infer<typeof AttemptCauseSchema>;
 
@@ -163,13 +170,20 @@ export type AttemptCause = z.infer<typeof AttemptCauseSchema>;
  * cap): every Attempt but a Retry, which redoes an interrupted one, an
  * answer Attempt, which `max_questions` caps instead, a base merge, which
  * the default branch moving caused, not a verdict on the work (ADR-0041), and
- * a foreign push, which someone else's commits caused (ADR-0042). Pure.
+ * a foreign push, which someone else's commits caused (ADR-0042), and a
+ * rescan, which repeats only the factory's checks (ADR-0088). Pure.
  */
 export function attemptsCountedForRework(attempts: readonly { cause: AttemptCause }[]): number {
   return attempts.filter((a) => !UNCOUNTED.has(a.cause)).length;
 }
 
-const UNCOUNTED = new Set<AttemptCause>(['retry', 'answer', 'base_merge', 'foreign_push']);
+const UNCOUNTED = new Set<AttemptCause>([
+  'retry',
+  'answer',
+  'base_merge',
+  'foreign_push',
+  'rescan',
+]);
 
 /** How far a usage value can be trusted (ARCHITECTURE §13). */
 export const UsageTagSchema = z.enum(['actual', 'estimated', 'unknown']);

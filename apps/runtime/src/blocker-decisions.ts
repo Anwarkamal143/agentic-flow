@@ -18,6 +18,7 @@ import { inspectSpool } from '@factory/harness';
 import { eq } from 'drizzle-orm';
 import {
   applyGrant,
+  applyRescan,
   applyRetry,
   applyRework,
   blockedTaskOf,
@@ -89,6 +90,11 @@ export class BlockerDecisions {
         return;
       case 'retry_check':
         this.retryCheck(item, input, actor);
+        return;
+      case 'rescan':
+        this.decisions.decideOnly(item, input, actor, null, (tx, state, step) => {
+          applyRescan(tx, { item, actor }, state, step);
+        });
         return;
       case 'grant_replan':
         this.grantReplan(item, input, actor);

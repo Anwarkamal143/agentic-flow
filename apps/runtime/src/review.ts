@@ -29,6 +29,7 @@ import {
   type AttemptExitReason,
   type AttemptFinding,
   type AttemptState,
+  type Blocker,
   type EvidenceVerdict,
   type GateRef,
   type ReviewPacket,
@@ -268,6 +269,8 @@ export interface AttemptOutcome {
   exitReason: AttemptExitReason;
   detail: string;
   findings?: AttemptFinding[];
+  /** The Blocker it ends on whatever the routing says: the secret-scan Gate's (ADR-0088). */
+  blocker?: Pick<Blocker, 'kind' | 'reason' | 'detail' | 'requiredAction'>;
 }
 
 /** The reviewer's proposal and what it was given, or why there is none. */

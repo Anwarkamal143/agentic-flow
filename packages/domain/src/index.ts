@@ -10,6 +10,7 @@ export * from './findings.js';
 export * from './review.js';
 export * from './rework.js';
 export * from './redaction.js';
+export * from './secret-scan.js';
 export * from './logs.js';
 export * from './recovery.js';
 export * from './tool-policy.js';

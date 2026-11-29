@@ -127,12 +127,16 @@ export function createLearningRedactor(initial: readonly Secret[]): {
   /** Like `redact`, for text still being written: its end may be the start of a secret. */
   redactUnfinished: Redactor;
   learn: (secret: Secret) => void;
+  /** Every secret learned so far, for the secret-scan Gate. Never store or show a value. */
+  known: () => readonly Secret[];
 } {
   const literals: { text: string; replacement: string }[] = [];
   const plains: PlainSecret[] = [];
+  const secrets: Secret[] = [];
   const learn = (s: Secret): void => {
     if (s.value.length < MIN_SECRET_LENGTH) return;
     if (literals.some((l) => l.text === s.value)) return;
+    secrets.push(s);
     const replacement = `[REDACTED:${s.name}]`;
     literals.push({ text: s.value, replacement });
     const escaped = JSON.stringify(s.value).slice(1, -1);
@@ -154,7 +158,7 @@ export function createLearningRedactor(initial: readonly Secret[]): {
     return redactKeyEnds(out);
   };
   const redactUnfinished: Redactor = (text) => redactStart(redact(text), plains);
-  return { redact, redactUnfinished, learn };
+  return { redact, redactUnfinished, learn, known: () => secrets };
 }
 
 /** Text that ends with this much of a value is taken for the start of it. */
