@@ -12,7 +12,7 @@ import type { ApprovalOption } from './approvals.js';
  * The Merge Policy (Q5, ADR-0038), stored on the Repository. `never_auto` (the
  * default): the factory never merges; a human merges on GitHub.
  * `human_approval`: the factory merges after a human approves the `merge`
- * Inbox Item. `auto_if_low_risk_and_green` is refused until Phase E.
+ * Inbox Item. `auto_if_low_risk_and_green` is refused (Phase F, spec issue 47).
  */
 export const MergePolicySchema = z.enum(['never_auto', 'human_approval']);
 export type MergePolicy = z.infer<typeof MergePolicySchema>;

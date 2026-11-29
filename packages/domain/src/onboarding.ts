@@ -105,7 +105,7 @@ export const POLICY_PRESETS: readonly PolicyPreset[] = [
     id: 'controlled_autonomy',
     label: 'Controlled autonomy',
     description:
-      'Merges low-risk, green pull requests itself: not available yet (it needs the auto_if_low_risk_and_green Merge Policy, Phase E).',
+      'Merges low-risk, green pull requests itself: not available yet (it needs the auto_if_low_risk_and_green Merge Policy, Phase F).',
     available: false,
     default: false,
   },
@@ -195,7 +195,7 @@ export function presetChanges(
         ok: false,
         code: 'preset_not_available',
         message:
-          'Controlled autonomy is not available yet: it needs the auto_if_low_risk_and_green Merge Policy (Phase E, spec issue 47)',
+          'Controlled autonomy is not available yet: it needs the auto_if_low_risk_and_green Merge Policy (Phase F, spec issue 47)',
       };
     case 'advanced':
       if (input.planApproval === undefined || input.mergePolicy === undefined) {

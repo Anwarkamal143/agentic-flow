@@ -147,7 +147,7 @@ The developer contract (it goes into the prompt template and is enforced where p
 
 ## 9. Merge and deploy policy [MVP merge; Later deploy]
 
-Merge policies per repo: `never_auto` (default), `human_approval`, `auto_if_low_risk_and_green`. Job overrides can only make a policy stricter.
+Merge policies per repo: `never_auto` (default), `human_approval`, `auto_if_low_risk_and_green` (Later: Phase F, not available yet). Job overrides can only make a policy stricter.
 
 - `never_auto`: the factory never merges. A human merges on GitHub, and polling detects it.
 - `human_approval`: the factory merges after an Inbox Approval.
@@ -195,7 +195,7 @@ This is one cleanup Approval per Job, created after the steps above. It asks thr
 
 MVP: `factory init` creates `~/.factory`, generates the token, detects Node, git, gh and Claude Code (presence and version only; auth status only where it can be detected safely), and asks for the workspace root. `factory doctor` re-runs the checks with actionable fixes. `factory repo add <path|url>` creates the factory's own clone (your checkout is never modified; ADR-0001), generates a repository profile, and **asks for confirmation of any detected commands** before saving them.
 
-v1: a dashboard wizard with steps for basics, harnesses, GitHub, first project and repo, policy preset (Manual / **Assisted (default)** / Controlled autonomy / Advanced), concurrency, and verification. It supports save and resume. Onboarding can't finish while mandatory checks fail.
+v1: a dashboard wizard with steps for basics, harnesses, GitHub, first project and repo, policy preset (Manual / **Assisted (default)** / Controlled autonomy (Later: Phase F, shown but not available yet) / Advanced), concurrency, and verification. It supports save and resume. Onboarding can't finish while mandatory checks fail.
 
 Repository profiles **never modify** existing `CLAUDE.md` or `AGENTS.md`. The factory's own instructions are injected into the Task Packet at runtime and are not written into the repo.
 

@@ -14,4 +14,4 @@ ARCHITECTURE §15 listed "invariants > org > project > repo > recipe defaults > 
 ## Consequences
 
 - A Repository registered after a Job's creation is not available to that Job.
-- Re-snapshotting a Job is deferred (spec issue 46).
+- Re-snapshotting a Job is deferred to Phase F (spec issue 46).

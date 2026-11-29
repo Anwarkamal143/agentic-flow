@@ -10,5 +10,5 @@ Presets, chosen so the default keeps PRODUCT_SPEC §9's `never_auto`:
 |---|---|---|---|
 | Manual | required | `never_auto` | `concurrency.global` 1 |
 | **Assisted (default)** | required | `never_auto` | |
-| Controlled autonomy | shown disabled, "not available yet" | | needs `auto_if_low_risk_and_green` (spec issue 47) |
+| Controlled autonomy | shown disabled, "not available yet" | | needs `auto_if_low_risk_and_green` (Phase F, spec issue 47) |
 | Advanced | field by field | | `human_approval` is chosen here or per Repository |

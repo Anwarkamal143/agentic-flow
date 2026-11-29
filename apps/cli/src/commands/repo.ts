@@ -69,7 +69,7 @@ export async function repoAdd(opts: RepoAddOptions): Promise<number> {
   const mergePolicy = MergePolicySchema.safeParse(opts.mergePolicy ?? 'never_auto');
   if (!mergePolicy.success) {
     process.stderr.write(
-      `factory: --merge-policy takes ${MergePolicySchema.options.join(' or ')} (auto_if_low_risk_and_green is not available until Phase E)\n`,
+      `factory: --merge-policy takes ${MergePolicySchema.options.join(' or ')} (auto_if_low_risk_and_green is not available yet: Phase F)\n`,
     );
     return 2;
   }

@@ -92,7 +92,7 @@ Exit tests:
 
 ## Phase F — Later (each one needs explicit human go-ahead)
 
-Deployment and release management; additional harness adapters (Codex, OpenCode, Gemini CLI); Linear, Jira and Slack; webhooks or a tunnel; GitLab and Bitbucket; Postgres and remote runners; a visual workflow designer; scheduled autonomous mode; incident recipes.
+Deployment and release management; additional harness adapters (Codex, OpenCode, Gemini CLI); Linear, Jira and Slack; webhooks or a tunnel; GitLab and Bitbucket; Postgres and remote runners; a visual workflow designer; scheduled autonomous mode; incident recipes; the `auto_if_low_risk_and_green` Merge Policy and the Controlled autonomy preset that needs it; re-snapshotting a Job (a human re-freezes its Effective Configuration), which needs a design for Jobs already running.
 
 ---
 

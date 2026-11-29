@@ -249,8 +249,8 @@ The review-fix branch then passed 967/967 tests in 120 files on `0e5e2ca` (log).
 |---|---|
 | 44 A planner-written command could install dependencies | Resolved (ADR-0051), implemented by #104 |
 | 45 The order of configuration levels | Resolved (ADR-0049) |
-| 46 Re-snapshotting a Job | **Open:** deferred past Phase D; decide its phase along with Phase E |
-| 47 `auto_if_low_risk_and_green` is in no phase's scope | **Open:** the human decides whether Phase E includes it. The wizard shows Controlled autonomy as "not available yet" |
+| 46 Re-snapshotting a Job | **Decided after this report (2026-11-29):** Phase F |
+| 47 `auto_if_low_risk_and_green` is in no phase's scope | **Decided after this report (2026-11-29):** Phase F, not Phase E. The wizard shows Controlled autonomy as "not available yet" |
 | 48 Where D2 measures "before its second" | Resolved by the human |
 | 49 How D2 measures waits | Resolved by the human |
 | 50 `Refs #N` in another Repository | Resolved (ADR-0072): the factory writes `Refs owner/name#N`. Spec #93 itself isn't edited |
@@ -268,7 +268,7 @@ ADR-0049 to ADR-0053 record the design agreed with the human. ADR-0054 to ADR-00
 1. **Accept or reject Phase D: accepted 2026-11-29.** When the gate ran, no Phase D code had been merged to `main` (the design docs had, #116). PR #118's description says "Closes" for #93 to #115, so merging it closes all of them. Phase E waits for your go-ahead.
 2. **Commit rewriting:** the human asked for the fix, and the record is crash-safe now (ADR-0076). It was also tried on the real GitHub (2026-11-29, ADR-0046): two merges with the keyword broken in the commit, the title and the body each left the issue open. The `[real]` test passed in run 3; run 1 failed on an npm crash in the sandbox's CI, and run 2 was inconclusive. **Not shown:** that GitHub read the agent's own commit, and a control with a whole keyword.
 3. **A real multi-repo run.** No exit test needs one, but nothing in Phase D has been tested beyond the fakes.
-4. **Spec issues 46 and 47,** when planning Phase E.
+4. **Spec issues 46 and 47: decided 2026-11-29.** Both are in Phase F.
 
 **Suggested at the gate, and what happened since (ADR-0076; no tickets were created):**
 
