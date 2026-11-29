@@ -1,7 +1,8 @@
 /**
  * The GitHub poller (#58, ADR-0037; Q23). Every `github.pollIntervalMs`
  * (default 30 s) it reads each PR whose Job waits in `merge_approval` (a
- * closed one too, so a reopen on GitHub is seen, #64): the
+ * closed one too, so a reopen on GitHub is seen, #64), and, to record only, each
+ * open one while a held Repository is checked again (ADR-0076): the
  * PR (state, head, base, `mergeable_state`, merge), the check runs and commit
  * statuses on its head, and its reviews. ETags are kept in memory only and
  * sent as `If-None-Match`; a 304 reuses the value read before. What it saw is
@@ -61,7 +62,12 @@ import {
   startFeedbackRework,
   unseenFeedback,
 } from './pr-feedback.js';
-import { startRecheckedRepositories } from './recheck.js';
+import {
+  pullRequestsWhileRechecking,
+  rechecking,
+  recordsWhileRechecking,
+  startRecheckedRepositories,
+} from './recheck.js';
 import { latestStageRun } from './replan.js';
 import { bodyHash, pullRequestBodyInput } from './pull-request.js';
 import { baseMoved, defaultBranchTip, startBaseMergeIn } from './base-change.js';
@@ -119,7 +125,10 @@ export class GitHubPoller {
 
   /** One poll of every tracked PR. Never "worked": the timer drives the next one. */
   private async pass(): Promise<boolean> {
-    const tracked = trackedPullRequests(this.deps.db);
+    const tracked = [
+      ...trackedPullRequests(this.deps.db),
+      ...pullRequestsWhileRechecking(this.deps.db),
+    ];
     // A PR no longer polled forgets its backoff.
     for (const id of this.backoff.keys()) {
       if (!tracked.some((pr) => pr.id === id)) this.backoff.delete(id);
@@ -218,6 +227,10 @@ export class GitHubPoller {
     // The row changed while GitHub was read (the PR was updated in place, ADR-0039, ADR-0041):
     // what was read may predate it, so nothing is recorded; the next poll reads afresh.
     if (before === undefined || before.version !== row.version) return;
+    if (rechecking(db, readJobState(db, row.jobId))) {
+      this.recordWhileRechecking(before, seen, opts);
+      return;
+    }
     const assessed = assessPoll(db, before, seen, opts);
     let gate: MergeGate = assessed.gate;
     // The default branch moved under the head the factory pushed (C2): merge it in (ADR-0041).
@@ -314,6 +327,37 @@ export class GitHubPoller {
       gate = recorded.gate;
     }
     if (seen.state === 'open') await this.updateBody(row.id, gate, seen.checks);
+  }
+
+  /**
+   * A poll while a held Repository is checked again (ADR-0076): only the PR's
+   * own facts are recorded. No feedback, base merge-in, foreign push or body
+   * update starts here: `merge_approval` reads them once it waits again.
+   */
+  private recordWhileRechecking(
+    before: PullRequestRow,
+    seen: Observation,
+    opts: { now: string; graceMs: number },
+  ): void {
+    const { db } = this.deps;
+    if (!recordsWhileRechecking(before, seen)) return;
+    const { changes, gateChanged } = assessPoll(db, before, seen, opts);
+    if (changes.length === 0 && !gateChanged) {
+      db.update(schema.pullRequests)
+        .set({ lastPolledAt: opts.now })
+        .where(eq(schema.pullRequests.id, before.id))
+        .run();
+      return;
+    }
+    changeJob(
+      db,
+      { jobId: before.jobId, expectedVersion: 'current', actor: POLLER },
+      (tx, state, step) => {
+        if (!rechecking(tx, state)) return;
+        recordPoll(tx, before.id, seen, opts, step, state);
+      },
+    );
+    this.deps.onCommit();
   }
 
   /**

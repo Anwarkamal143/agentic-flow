@@ -343,14 +343,14 @@ describe('crash recovery (A5)', () => {
       await json<EventBody[]>(again.request(`/v1/jobs/${created.id}/events?limit=1000`))
     ).filter((e) => e.type === 'attempt.commits_reworded');
     expect(reworded, 'recorded once').toHaveLength(1);
-    const before = git(repo.clonePath, [
-      'rev-parse',
-      `refs/factory/reworded/${attempt?.id ?? ''}`,
-    ]).trim();
+    const [registered] = await json<{ clonePath: string }[]>(again.request('/v1/repositories'));
+    if (registered === undefined) throw new Error('no Repository');
+    const shaOf = (rev: string) => git(registered.clonePath, ['rev-parse', rev]).trim();
+    const before = shaOf(`refs/factory/reworded/${attempt?.id ?? ''}`);
     expect(reworded[0]?.payload).toMatchObject({
       fromSha: before,
       toSha: attempt?.headSha,
-      reworded: [git(repo.clonePath, ['rev-parse', `${before}~1`]).trim()],
+      reworded: [shaOf(`${before}~1`)],
     });
   });
 

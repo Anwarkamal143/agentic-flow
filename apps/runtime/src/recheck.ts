@@ -14,13 +14,19 @@
  */
 import { appendEvent, schema, type FactoryDb, type Tx } from '@factory/db';
 import { BlockerSchema } from '@factory/domain';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, gt, isNull, sql } from 'drizzle-orm';
+import { z } from 'zod';
 import { readJobState, stepTask, type JobState, type StageRunStepper } from './engine.js';
-import { supersedeHeldBlockerItems, supersedeMergeItems } from './merge-approval.js';
+import {
+  supersedeHeldBlockerItems,
+  supersedeMergeItems,
+  type Observation,
+} from './merge-approval.js';
 import { latestArtifact } from './plan-approval.js';
 import { addStageRun, latestStageRun } from './replan.js';
 
 type TaskRow = typeof schema.tasks.$inferSelect;
+type PullRequestRow = typeof schema.pullRequests.$inferSelect;
 
 /** The Stages a held Repository goes through once it is writable, in Recipe order. */
 const HELD_STAGES = [
@@ -119,6 +125,68 @@ export function recheckAsked(tx: Tx | FactoryDb, state: JobState): boolean {
   return (
     latestStageRun(state, 'execution')?.state === 'succeeded' &&
     planTasksIn(tx, state.job.id, 'ready').length > 0
+  );
+}
+
+/**
+ * Whether a held Repository's new Stage Runs are under way and haven't reached
+ * `pull_request` yet: the open PRs are still polled then, to record only
+ * ({@link recordsWhileRechecking}; ADR-0076). Not from `pull_request` on: it
+ * updates a PR at the version it read.
+ */
+export function rechecking(tx: Tx | FactoryDb, state: JobState): boolean {
+  const next = latestStageRun(state, 'pull_request');
+  if (next?.state !== 'pending' || next.attempt === 1) return false;
+  const { events } = schema;
+  const created = tx
+    .select({ payload: events.payloadJson })
+    .from(events)
+    .where(
+      and(
+        eq(events.jobId, state.job.id),
+        eq(events.entityId, next.id),
+        eq(events.type, 'stage_run.created'),
+      ),
+    )
+    .get();
+  if (created === undefined) return false;
+  return CreatedSchema.parse(JSON.parse(created.payload)).reason === CAUSE;
+}
+
+const CreatedSchema = z.object({ reason: z.string() });
+
+/** The open PRs of the Jobs whose held Repository is being checked again ({@link rechecking}). */
+export function pullRequestsWhileRechecking(db: FactoryDb): PullRequestRow[] {
+  const rows = db
+    .selectDistinct({ pr: schema.pullRequests })
+    .from(schema.pullRequests)
+    .innerJoin(
+      schema.stageRuns,
+      and(
+        eq(schema.stageRuns.jobId, schema.pullRequests.jobId),
+        eq(schema.stageRuns.stageId, 'pull_request'),
+        eq(schema.stageRuns.state, 'pending'),
+        gt(schema.stageRuns.attempt, 1),
+      ),
+    )
+    .where(and(eq(schema.pullRequests.state, 'open'), isNull(schema.pullRequests.replacedById)))
+    .all()
+    .map((r) => r.pr);
+  return rows.filter((pr) => rechecking(db, readJobState(db, pr.jobId)));
+}
+
+/**
+ * Whether a poll made while {@link rechecking} is recorded: a merge, or news
+ * of the same open head and base. A closed PR, a moved base and a push need a
+ * decision or a new verification, so the next `merge_approval` handles them.
+ */
+export function recordsWhileRechecking(
+  pr: Pick<PullRequestRow, 'headSha' | 'baseSha'>,
+  seen: Pick<Observation, 'state' | 'headSha' | 'baseSha'>,
+): boolean {
+  return (
+    seen.state === 'merged' ||
+    (seen.state === 'open' && seen.headSha === pr.headSha && seen.baseSha === pr.baseSha)
   );
 }
 
