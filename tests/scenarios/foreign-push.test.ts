@@ -24,6 +24,7 @@ import {
 } from '../support/factory.js';
 import { fakeGitHub, type FakeGitHub } from '../support/github.js';
 import {
+  addRepository,
   createProject,
   declareCommands,
   json,
@@ -157,8 +158,7 @@ async function start(integration: Record<string, unknown>[], reviews: Record<str
   });
   const rt = await startRuntime(home, { env: { ...gh.gitEnv(), GH_ACCESS } });
   await createProject(rt, 'demo');
-  const added = await rt.home.cli(['repo', 'add', src, '--project', 'demo', '--yes']);
-  expect(added.code, added.stderr).toBe(0);
+  await addRepository(rt, src);
   const [repo] = await json<RepoBody[]>(rt.request('/v1/repositories'));
   if (repo === undefined) throw new Error('no Repository');
   await declareCommands(rt, repo.id);

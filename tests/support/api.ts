@@ -73,8 +73,7 @@ export async function registeredRepo(
   opts: { planApproval?: 'required' | 'skip' } = {},
 ): Promise<{ id: string; projectId: string }> {
   await createProject(rt, 'demo');
-  const res = await rt.home.cli(['repo', 'add', tinyTsRepo(), '--project', 'demo', '--yes']);
-  if (res.code !== 0) throw new Error(`repo add failed: ${res.stderr}`);
+  await addRepository(rt, tinyTsRepo());
   const [repo] = (await (await rt.request('/v1/repositories')).json()) as [
     { id: string; projectId: string },
   ];
@@ -108,10 +107,40 @@ export async function declareCommands(
   }
 }
 
-/** Creates a Project (`factory project create`); `repo add --project` needs an existing one. */
+/**
+ * Registers the checkout at `path` with the requests `factory repo add <path>
+ * --project demo --yes` makes: inspect it, then register it with the detected
+ * profile. For setup only: the scenarios about the command or its flags
+ * (`repo-add.test.ts` and others) run it.
+ */
+export async function addRepository(
+  rt: RunningRuntime,
+  path: string,
+  project = 'demo',
+): Promise<void> {
+  const inspected = await post(rt, '/v1/repositories/inspect', { path });
+  if (!inspected.ok) throw new Error(`inspect failed: ${await inspected.text()}`);
+  const { detected } = await json<{ detected: unknown }>(inspected);
+  const res = await post(rt, '/v1/repositories', {
+    path,
+    project,
+    profile: detected,
+    mergePolicy: 'never_auto',
+    mergeMethod: 'merge',
+  });
+  if (res.status !== 201) throw new Error(`repo add failed: ${await res.text()}`);
+}
+
+/**
+ * Creates a Project with the request `factory project create` makes (the
+ * `projects` scenarios run the command itself); `repo add --project` needs an
+ * existing one.
+ */
 export async function createProject(rt: RunningRuntime, name = 'demo'): Promise<void> {
-  const res = await rt.home.cli(['project', 'create', name]);
-  if (res.code !== 0) throw new Error(`project create failed: ${res.stderr}`);
+  const res = await post(rt, '/v1/projects', { name });
+  if (res.status !== 201) {
+    throw new Error(`project create failed: ${String(res.status)} ${await res.text()}`);
+  }
 }
 
 /** Sets the Project's config to {@link phaseAConfig}. Call before creating the Job. */

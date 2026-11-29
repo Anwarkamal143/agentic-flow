@@ -20,6 +20,7 @@ import {
   type RunningRuntime,
 } from '../support/factory.js';
 import {
+  addRepository,
   createProject,
   declareCommands,
   json,
@@ -151,8 +152,7 @@ async function twoRepoRuntime(): Promise<{ rt: RunningRuntime; api: RepoBody; we
   const rt = await startRuntime(home);
   await createProject(rt, 'demo');
   for (const name of ['api', 'web']) {
-    const res = await rt.home.cli(['repo', 'add', tinyTsRepo(name), '--project', 'demo', '--yes']);
-    if (res.code !== 0) throw new Error(`repo add ${name} failed: ${res.stderr}`);
+    await addRepository(rt, tinyTsRepo(name));
   }
   const repos = await json<RepoBody[]>(rt.request('/v1/repositories'));
   const byName = (name: string) => {

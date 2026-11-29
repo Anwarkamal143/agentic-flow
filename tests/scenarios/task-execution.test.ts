@@ -13,6 +13,7 @@ import {
   type RunningRuntime,
 } from '../support/factory.js';
 import {
+  addRepository,
   capAttempts,
   createProject,
   declareCommands,
@@ -132,8 +133,7 @@ async function executionRuntime(script: string, env?: NodeJS.ProcessEnv) {
   const rt = await startRuntime(home, env === undefined ? undefined : { env });
   const source = tinyTsRepo();
   await createProject(rt, 'demo');
-  const res = await rt.home.cli(['repo', 'add', source, '--project', 'demo', '--yes']);
-  if (res.code !== 0) throw new Error(`repo add failed: ${res.stderr}`);
+  await addRepository(rt, source);
   const [repo] = await json<[{ id: string; projectId: string; clonePath: string }]>(
     rt.request('/v1/repositories'),
   );

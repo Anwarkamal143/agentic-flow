@@ -596,6 +596,7 @@ flowchart TB
 ```
 
 - Scenario tests never import runtime internals or open the database. The helpers are in `tests/support/` (`factory.ts`, `dashboard.ts`, `github.ts`, `sandbox.ts`).
+- The full suite takes under 5 minutes on an 8-core laptop (ADR-0075). On a Mac that may sleep, run `caffeinate -i pnpm test`: sleep slows the suite and causes timeouts.
 - Every phase exit test uses the **Fake harness** unless it is marked `[real]`.
 
 ### How work is done on this repo
@@ -623,7 +624,7 @@ fixtures/       a script that generates the tiny-ts fixture repo
 scripts/        dev.mjs (pnpm dev)
 docs/
   spec/         PRODUCT_SPEC.md · ARCHITECTURE.md · ROADMAP.md
-  adr/          architecture decision records (0001–0074)
+  adr/          architecture decision records (0001–0076)
   phases/       phase reports (A.md to D.md)
   agents/       issue tracker, triage labels and domain-doc conventions for agents
 GLOSSARY.md     the domain vocabulary

@@ -24,6 +24,7 @@ import {
 } from '../support/factory.js';
 import { fakeGitHub } from '../support/github.js';
 import {
+  addRepository,
   createProject,
   declareCommands,
   json,
@@ -453,8 +454,7 @@ describe('the planner prompt: contract and deferred contract step (story 60)', (
     const rt = await startRuntime(home);
     killGroupsOnFinish(rt);
     await createProject(rt, 'demo');
-    const added = await rt.home.cli(['repo', 'add', tinyTsRepo(), '--project', 'demo', '--yes']);
-    expect(added.code, added.stderr).toBe(0);
+    await addRepository(rt, tinyTsRepo());
     const [repo] = await json<RepoBody[]>(rt.request('/v1/repositories'));
     if (repo === undefined) throw new Error('no Repository');
     expect((await post(rt, '/v1/jobs', { repositoryId: repo.id, title: 'Add sum()' })).status).toBe(

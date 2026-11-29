@@ -1,6 +1,6 @@
 # Phase D follow-ups: crash-safe Attempt inspection, an approved merge that could wait for ever, polling during a re-check
 
-**Status:** accepted (2026-11-29, asked for by the human: fix what the Phase D report left open). The choices below are routine and reversible. Amends ADR-0012 (a resumed verification), ADR-0038 (when `merge` starts), ADR-0068 (polling while a held Repository is checked again) and ADR-0072 (the rewording event). ADR-0075 is the test suite's speed, on its own branch.
+**Status:** accepted (2026-11-29, asked for by the human: fix what the Phase D report left open). The choices below are routine and reversible. Amends ADR-0012 (a resumed verification), ADR-0038 (when `merge` starts), ADR-0068 (polling while a held Repository is checked again) and ADR-0072 (the rewording event). ADR-0075 (the test suite's speed) was made on its own branch and merged into this one.
 
 ## Context
 
@@ -23,7 +23,7 @@ The Phase D gate left these open (`docs/phases/D.md`, "Follow-ups"):
 
 ## The late runtime starts: not proven
 
-- **Measured on this machine:** a start takes about 1.0 to 1.3 s. In one CPU profile, about 45% of it was Node reading `package.json` files. ADR-0075 found that they are drizzle-orm's, and its preload for test runtimes cut the start to about 0.5 s here. That fix stays on its branch.
+- **Measured on this machine:** a start takes about 1.0 to 1.3 s. In one CPU profile, about 45% of it was Node reading `package.json` files. ADR-0075 found that they are drizzle-orm's, and its preload for test runtimes cut the start to about 0.5 s here. It is merged into this branch, for test runtimes only: a runtime started by `factory start` still takes about 1 s.
 - **Ruled out:** sleep. The Mac's power log has no sleep or wake between 14:08 and 14:21, when the run with the 6 failures ran (2026-11-29). A later run that did overlap sleeps passed.
 - **Consistent with load, not proof of it:** ADR-0075 got the same error with too many workers. Another project's tests were running just before the failed run started, and the 5-minute load average just after it was 10.3 (the highest 1-minute average in the later green run on `109f7ff` was 9.5). No load was logged during the failed run itself.
 - **Now:** the timeout error also gives the process's state, its CPU time and the load average, to tell a process that waited from one that was busy. The 10 s limit is unchanged, and the cause is still open.

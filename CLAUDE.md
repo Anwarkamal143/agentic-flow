@@ -89,6 +89,9 @@ pnpm dev           # factory start + the dashboard (next dev) on http://127.0.0.
 Scenario tests spawn the built runtime and CLI as child processes against a temporary `FACTORY_HOME`
 (helper: `tests/support/factory.ts`). They never import runtime internals or open the database. The dashboard scenario
 also runs the built dashboard (`next start`, helper `tests/support/dashboard.ts`) and reads its pages over HTTP.
+Setup is shared for speed (ADR-0075): the global setup runs `factory init` and the fixture generator once, and
+`initializedHome` and `tinyTsRepo` copy the result; `createProject` and `addRepository` use the API. A test about one of
+those commands must run the command itself (`generatedTinyTsRepo` for the generator).
 Unit tests (`tests/unit/`) cover pure `@factory/domain` rules only, such as the approval rule and the review validation rules.
 Integration tests (`tests/integration/`, ADR-0025) open a real SQLite file with `openDatabase` and call functions the
 built runtime exports from real child processes, such as two processes racing `claimNextTask` (B2). They may seed

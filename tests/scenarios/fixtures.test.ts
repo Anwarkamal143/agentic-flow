@@ -1,11 +1,11 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { git, tinyTsRepo } from '../support/factory.js';
+import { git, generatedTinyTsRepo } from '../support/factory.js';
 
 describe('fixture generator: tiny-ts', () => {
   it('creates a TypeScript + Vitest Repository with one module, from scratch', () => {
-    const repo = tinyTsRepo();
+    const repo = generatedTinyTsRepo();
 
     const pkg = JSON.parse(readFileSync(join(repo, 'package.json'), 'utf8')) as {
       scripts: Record<string, string>;
@@ -22,6 +22,8 @@ describe('fixture generator: tiny-ts', () => {
   });
 
   it('is deterministic: two runs produce the same commit', () => {
-    expect(git(tinyTsRepo(), ['rev-parse', 'HEAD'])).toBe(git(tinyTsRepo(), ['rev-parse', 'HEAD']));
+    expect(git(generatedTinyTsRepo(), ['rev-parse', 'HEAD'])).toBe(
+      git(generatedTinyTsRepo(), ['rev-parse', 'HEAD']),
+    );
   });
 });
