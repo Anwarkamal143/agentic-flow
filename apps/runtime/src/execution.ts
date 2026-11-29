@@ -63,6 +63,7 @@ import {
   type Redactor,
   setupEnvironment,
   setupNeeded,
+  neutraliseClosingKeywords,
   type SetupLogContent,
 } from '@factory/domain';
 import type { GitHubPort } from '@factory/github';
@@ -76,6 +77,7 @@ import {
   fetchRemote,
   isAncestor,
   releaseBranch,
+  rewordCommits,
   resetWorktreeTo,
   resolveCommit,
   treeOf,
@@ -296,6 +298,8 @@ interface Inspection extends GitFacts {
     | { kind: 'missing' }
     | { kind: 'invalid'; issues: RuleIssue[]; content: unknown }
     | { kind: 'valid'; value: TaskResult };
+  /** The commits whose closing keywords were broken by this inspection, if any. */
+  reworded?: Awaited<ReturnType<typeof rewordCommits>>;
 }
 
 interface VerificationRunRecord {
@@ -353,7 +357,13 @@ type Outcome = AttemptOutcome;
 
 /** Where a pinned ref keeps each Attempt's head, so later Attempts can't lose its commits. */
 export function attemptRef(attemptId: string): string {
-  return `refs/factory/attempts/${attemptId}`;
+  return `${ATTEMPT_REFS}${attemptId}`;
+}
+const ATTEMPT_REFS = 'refs/factory/attempts/';
+
+/** Where the head an Attempt's developer left is kept, once its closing keywords were broken. */
+function rewordedRef(attemptId: string): string {
+  return `refs/factory/reworded/${attemptId}`;
 }
 
 export class TaskScheduler {
@@ -1825,7 +1835,13 @@ export class TaskScheduler {
     const cleanExit = developerExit?.kind === 'exited' && developerExit.code === 0;
 
     // Trust nothing the Harness said: read the Worktree and git.
-    const inspection = await inspect(path, baseSha);
+    const inspection = await inspect(path, baseSha, attemptId);
+    if (inspection.reworded !== undefined) {
+      this.event(ctx.job.id, 'attempt', attemptId, 'attempt.commits_reworded', {
+        reason: 'closing_keywords',
+        ...inspection.reworded,
+      });
+    }
     // Every Attempt's head stays reachable, whatever a later Attempt does to the branch.
     await updateRef(ctx.repo.clonePath, attemptRef(attemptId), inspection.headSha);
     const scopeViolations = checkPathScope(
@@ -3034,14 +3050,32 @@ export class TaskScheduler {
 
 /**
  * What is really in the Worktree: leftovers committed as a flagged WIP commit
- * (never discarded), the head and commits read from git, and the Task Result
- * parsed and checked against git.
+ * (never discarded), closing keywords broken in the messages of its new
+ * commits, the head and commits read from git, and the Task Result parsed and
+ * checked against git.
  */
-async function inspect(worktree: string, baseSha: string): Promise<Inspection> {
-  const wipCommit = (await commitLeftovers(worktree))?.sha ?? null;
+async function inspect(worktree: string, baseSha: string, attemptId: string): Promise<Inspection> {
+  const left = await commitLeftovers(worktree);
+  // The commits are pushed, so "fixes #12" in one would close an unrelated issue when merged
+  // (ADR-0072). Broken before anything is tied to a SHA; a commit of an earlier Attempt, or one
+  // someone else pushed, is never made again.
+  const pin = rewordedRef(attemptId);
+  const reworded = await rewordCommits(
+    worktree,
+    { base: baseSha, keep: `${ATTEMPT_REFS}*`, pin },
+    neutraliseClosingKeywords,
+  );
+  // The WIP commit is the head.
+  const wipCommit = left === undefined ? null : (reworded?.toSha ?? left.sha);
   const headSha = await resolveCommit(worktree, 'HEAD');
   if (headSha === undefined) throw new Error(`the Worktree ${worktree} has no HEAD`);
   const commits = (await commitsBetween(worktree, baseSha, headSha)).map((c) => c.sha);
+  // The Task Result names the commits as the developer made them.
+  const before = await resolveCommit(worktree, pin);
+  const named =
+    before === undefined
+      ? commits
+      : [...commits, ...(await commitsBetween(worktree, baseSha, before)).map((c) => c.sha)];
 
   const result = readTaskResult(worktree);
   const violations: RuleIssue[] = [];
@@ -3057,7 +3091,7 @@ async function inspect(worktree: string, baseSha: string): Promise<Inspection> {
   if (result.kind === 'valid') {
     for (const claimed of result.value.commits) {
       const lower = claimed.toLowerCase();
-      if (lower.length < 7 || !commits.some((c) => c.startsWith(lower))) {
+      if (lower.length < 7 || !named.some((c) => c.startsWith(lower))) {
         violations.push({
           rule: 'result.commits_exist',
           message: `the Task Result lists commit ${claimed}, which is not on the Task Branch (base..head)`,
@@ -3065,7 +3099,7 @@ async function inspect(worktree: string, baseSha: string): Promise<Inspection> {
       }
     }
   }
-  return { headSha, commits, wipCommit, result, violations };
+  return { headSha, commits, wipCommit, result, violations, reworded };
 }
 
 /** The Task Result the Harness left in the Worktree, parsed and schema-checked. */

@@ -217,42 +217,48 @@ async function twoRepositories(rt: RunningRuntime, sources: Record<string, strin
   return { api: byName('api'), web: byName('web') };
 }
 
+/** A Job over api and web whose Plan defers the contract step, run until its PRs are open. */
+async function delivered() {
+  const gh = await fakeGitHub();
+  const sources: Record<string, string> = {};
+  for (const [name, full] of [
+    ['api', API],
+    ['web', WEB],
+  ] as const) {
+    const src = tinyTsRepo(name);
+    git(src, ['remote', 'add', 'origin', gh.addRepository(full, src).remoteUrl]);
+    sources[name] = src;
+  }
+  const home = await initializedHome();
+  useFakeHarness(home, SCRIPT);
+  patchFactoryConfig(home, {
+    github: {
+      token: 'env:GH_ACCESS',
+      apiBaseUrl: gh.url,
+      pollIntervalMs: 250,
+      checksGraceMs: 0,
+    },
+  });
+  const rt = await startRuntime(home, { env: { ...gh.gitEnv(), GH_ACCESS } });
+  const { api, web } = await twoRepositories(rt, sources);
+  for (const repo of [api, web]) await declareCommands(rt, repo.id);
+  await skipPlanApproval(rt, api.projectId);
+  const res = await post(rt, '/v1/jobs', {
+    repositoryIds: [api.id, web.id],
+    title: 'Add and use sum()',
+  });
+  expect(res.status).toBe(201);
+  const created = (await res.json()) as JobBody;
+  const job = await waitForJob(rt, created.id, (j) => j.status !== 'active', 90_000);
+  expect(job.status, rt.output()).toBe('waiting_human');
+  return { gh, rt, api, web, job };
+}
+
 const terminal = (j: JobBody) => ['completed', 'failed', 'cancelled'].includes(j.status);
 
 describe('the contract step as a follow-up Job (#110)', { timeout: 150_000 }, () => {
   it('never runs the deferred Task, reports it pending, and offers a follow-up Job once every PR merged', async () => {
-    const gh = await fakeGitHub();
-    const sources: Record<string, string> = {};
-    for (const [name, full] of [
-      ['api', API],
-      ['web', WEB],
-    ] as const) {
-      const src = tinyTsRepo(name);
-      git(src, ['remote', 'add', 'origin', gh.addRepository(full, src).remoteUrl]);
-      sources[name] = src;
-    }
-    const home = await initializedHome();
-    useFakeHarness(home, SCRIPT);
-    patchFactoryConfig(home, {
-      github: {
-        token: 'env:GH_ACCESS',
-        apiBaseUrl: gh.url,
-        pollIntervalMs: 250,
-        checksGraceMs: 0,
-      },
-    });
-    const rt = await startRuntime(home, { env: { ...gh.gitEnv(), GH_ACCESS } });
-    const { api, web } = await twoRepositories(rt, sources);
-    for (const repo of [api, web]) await declareCommands(rt, repo.id);
-    await skipPlanApproval(rt, api.projectId);
-    const res = await post(rt, '/v1/jobs', {
-      repositoryIds: [api.id, web.id],
-      title: 'Add and use sum()',
-    });
-    expect(res.status).toBe(201);
-    const created = (await res.json()) as JobBody;
-    const job = await waitForJob(rt, created.id, (j) => j.status !== 'active', 90_000);
-    expect(job.status, rt.output()).toBe('waiting_human');
+    const { gh, rt, api, web, job } = await delivered();
 
     // The deferred Task is never a Task of the Job; the Plan view lists it as deferred.
     const tasks = await json<TaskBody[]>(rt.request(`/v1/jobs/${job.id}/tasks`));
@@ -366,6 +372,39 @@ describe('the contract step as a follow-up Job (#110)', { timeout: 150_000 }, ()
     expect(again.stderr).toContain('item_not_open');
     const jobs = await json<JobBody[]>(rt.request('/v1/jobs'));
     expect(jobs.filter((j) => j.title.startsWith('Contract step:'))).toHaveLength(1);
+  });
+
+  it('declined, it creates no Job, and is not offered again', async () => {
+    const { gh, rt, job } = await delivered();
+    const prs = await json<{ owner: string; name: string; number: number }[]>(
+      rt.request(`/v1/jobs/${job.id}/pull-requests`),
+    );
+    for (const pr of prs) gh.mergePullRequest(`${pr.owner}/${pr.name}`, pr.number);
+    const done = await waitForJob(rt, job.id, terminal, 30_000);
+    expect(done.status, rt.output()).toBe('completed');
+    const contractItems = async () =>
+      (await json<ItemBody[]>(rt.request('/v1/inbox?all=true'))).filter(
+        (i) => i.kind === 'contract_job',
+      );
+    const [item] = await until(contractItems, (items) => items.length > 0, 'the contract item');
+    if (item === undefined) throw new Error('no contract item');
+    const decide = (option: string, version: number) =>
+      rt.home.cli(['inbox', 'decide', item.id, option, '--expect-version', String(version)]);
+    const declined = await decide('decline', item.version);
+    expect(declined.code, declined.stderr).toBe(0);
+    expect(declined.stdout).not.toContain('follow-up Job:');
+
+    const [after, ...others] = await contractItems();
+    expect(others).toEqual([]);
+    expect(after).toMatchObject({ state: 'decided', decision: { option: 'decline' } });
+    expect(after?.decision?.followUpJobId).toBeUndefined();
+    // Declining is final: the item can't start the Job any more.
+    const late = await decide('start_job', after?.version ?? 0);
+    expect(late.code).not.toBe(0);
+    expect(late.stderr).toContain('item_not_open');
+    const jobs = await json<JobBody[]>(rt.request('/v1/jobs'));
+    expect(jobs.map((j) => j.id)).toEqual([job.id]);
+    expect((await json<JobBody>(rt.request(`/v1/jobs/${job.id}`))).status).toBe('completed');
   });
 });
 

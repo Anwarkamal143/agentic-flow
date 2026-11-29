@@ -212,8 +212,19 @@ export async function buildDeliveryReport(
   if (pullRequests.length > 0) {
     notes[0] = `The Integration Branch was pushed to GitHub and opened as pull request ${opened}; it and the Task Branches are also local branches in the Factory Clone at ${repo.clonePath} (ADR-0001). Only the Integration Branch was pushed.`;
   }
+  const earlierReports = db
+    .select({ id: schema.artifacts.id })
+    .from(schema.artifacts)
+    .where(and(eq(schema.artifacts.jobId, jobId), eq(schema.artifacts.kind, 'report')))
+    .all();
+  if (earlierReports.length > 0) {
+    notes.push(
+      `This report replaces ${String(earlierReports.length)} earlier Delivery Report${earlierReports.length === 1 ? '' : 's'} of this Job, kept as ${earlierReports.length === 1 ? 'it was' : 'they were'} written (${earlierReports.map((r) => r.id).join(', ')}): a Repository held by repository_not_writable was checked again after the others were delivered.`,
+    );
+  }
   const skipped = skippedReason(db, jobId, 'pull_request');
-  if (skipped !== undefined) notes.push(`No pull request was opened: ${skipped}.`);
+  if (skipped !== undefined && pullRequests.length === 0)
+    notes.push(`No pull request was opened: ${skipped}.`);
   const perRepository = repositoryDeliveries(
     db,
     jobId,
@@ -455,7 +466,10 @@ export async function buildDeliveryReport(
           .join(
             '; ',
           )}. The pull requests are not atomic. The Job stays blocked until the Blocker is cleared or the Job is cancelled.`
-      : statement,
+      : partial !== null && outcome === 'failed' && !mergeFailed && !pullRequestFailed
+        ? // A held Repository was checked again and its Tasks failed (ADR-0068).
+          `The Job failed (${partial.line}): ${failedTasks.length > 0 ? `Task${failedTasks.length === 1 ? '' : 's'} ${failedTasks.join(', ')} failed` : 'an Integration Task failed'}, with no Rework route. What was delivered before stays delivered (each Repository is listed below); the pull requests are not atomic, and one still open stays on GitHub as it is.`
+        : statement,
     job: { id: job.id, title: job.title },
     repository: { id: repo.id, name: repo.name, clonePath: repo.clonePath, source: repo.source },
     branches,

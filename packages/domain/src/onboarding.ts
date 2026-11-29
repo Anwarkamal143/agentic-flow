@@ -2,12 +2,13 @@
  * The onboarding wizard (#114, ADR-0053, ADR-0074): its steps, the policy
  * presets, and the checks that must pass to finish. Pure. The wizard's only
  * state is the last step completed; every step's configuration is written
- * through the runtime's ordinary APIs, never held as a draft.
+ * with its completion, in one transaction, never held as a draft.
  */
 import { z } from 'zod';
 import { BillingSchema } from './billing.js';
 import { PlanApprovalPolicySchema } from './config-levels.js';
 import { MergePolicySchema } from './merge-gate.js';
+import { AbsolutePathSchema, DetectedProfileSchema } from './profile.js';
 
 export const ONBOARDING_STEPS = [
   'basics',
@@ -33,14 +34,6 @@ export const OnboardingSchema = z.object({
   updatedAt: z.string(),
 });
 export type Onboarding = z.infer<typeof OnboardingSchema>;
-
-/** `POST /v1/onboarding/complete`: Next (or Finish) on a step. */
-export const CompleteOnboardingStepInputSchema = z.object({
-  step: OnboardingStepSchema,
-  /** When given, refused unless the wizard is at this version. */
-  expectedVersion: z.number().int().min(1).optional(),
-});
-export type CompleteOnboardingStepInput = z.infer<typeof CompleteOnboardingStepInputSchema>;
 
 /** The first step not completed after `lastCompleted`, or `null` when every step is. */
 export function nextOnboardingStep(lastCompleted: OnboardingStep | null): OnboardingStep | null {
@@ -126,32 +119,63 @@ export const POLICY_PRESETS: readonly PolicyPreset[] = [
   },
 ];
 
-/** `POST /v1/factory/config/preset`. `planApproval` and `mergePolicy`: Advanced only. */
+/** The preset step's choice. `planApproval` and `mergePolicy`: Advanced only. */
 export const ApplyPresetInputSchema = z.object({
   preset: PolicyPresetIdSchema,
   planApproval: PlanApprovalPolicySchema.optional(),
   mergePolicy: MergePolicySchema.optional(),
-  expectedVersion: z.number().int().min(1).optional(),
 });
 export type ApplyPresetInput = z.infer<typeof ApplyPresetInputSchema>;
 
 /** One Factory Level key to set, dotted when nested. */
-export const FactoryConfigChangeSchema = z.object({
-  key: z.string().min(1).max(200),
-  value: z.unknown(),
-});
-export type FactoryConfigChange = z.infer<typeof FactoryConfigChangeSchema>;
-
-/** `POST /v1/factory/config/set-many`: several keys in one change, all or none. */
-export const SetFactoryConfigManyInputSchema = z.object({
-  changes: z.array(FactoryConfigChangeSchema).min(1).max(20),
-  expectedVersion: z.number().int().min(1).optional(),
-});
-export type SetFactoryConfigManyInput = z.infer<typeof SetFactoryConfigManyInputSchema>;
+export interface FactoryConfigChange {
+  key: string;
+  value: unknown;
+}
 
 export type PresetChanges =
   | { ok: true; changes: FactoryConfigChange[] }
   | { ok: false; code: 'preset_not_available' | 'invalid_request'; message: string };
+
+// ---- The steps' writes --------------------------------------------------------
+
+/** When given, refused unless the wizard is at this version. */
+const expectedVersion = z.number().int().min(1).optional();
+const limit = z.number().optional();
+
+/**
+ * `POST /v1/onboarding/steps/<step>`: Next (or Finish) on a step, with what it
+ * writes. The writes and the completion are one transaction.
+ */
+export const OnboardingStepInputSchemas = {
+  basics: z.object({ expectedVersion }),
+  harnesses: z.object({ expectedVersion }),
+  github: z.object({ expectedVersion }),
+  project: z.object({
+    expectedVersion,
+    /** Registers this Repository, creating its Project when new. Without it, one must exist. */
+    register: z
+      .object({
+        path: AbsolutePathSchema,
+        project: z.string().trim().min(1).max(100),
+        profile: DetectedProfileSchema,
+      })
+      .optional(),
+  }),
+  preset: ApplyPresetInputSchema.extend({ expectedVersion }),
+  concurrency: z.object({
+    expectedVersion,
+    /** A limit left out stays as it is; the Factory Level checks the ranges. */
+    limits: z
+      .object({ global: limit, perRepository: limit, perJob: limit, perProjectJobs: limit })
+      .default({}),
+  }),
+  verification: z.object({ expectedVersion }),
+} satisfies Record<OnboardingStep, z.ZodType>;
+
+export type OnboardingStepInput = {
+  [S in OnboardingStep]: { step: S } & z.infer<(typeof OnboardingStepInputSchemas)[S]>;
+}[OnboardingStep];
 
 /** The Factory Level keys a preset sets (ADR-0053); keys it doesn't name are left as they are. */
 export function presetChanges(
@@ -226,9 +250,8 @@ const TOOL_LABELS = { node: 'Node.js', git: 'git', claude: 'Claude Code' } as co
 
 /**
  * The checks Finish needs (ADR-0053): node, git and Claude Code present, and a
- * Repository registered. Claude Code's login fails only when it was detected
- * as logged out; when it can't be detected safely it is a warning, and with
- * API-key billing it isn't needed.
+ * Repository registered. Claude Code's login never blocks Finish: logged out,
+ * or not detectable safely, is a warning. With API-key billing it isn't needed.
  */
 export function onboardingChecks(input: OnboardingCheckInput): OnboardingCheck[] {
   const tools = (['node', 'git', 'claude'] as const).map((id): OnboardingCheck => {
@@ -265,8 +288,9 @@ export function onboardingChecks(input: OnboardingCheckInput): OnboardingCheck[]
           ? {
               id: 'claude_login',
               label: 'Claude Code login',
-              status: 'fail',
-              message: 'Claude Code reports no login: run `claude` and log in, then check again',
+              status: 'warning',
+              message:
+                'Claude Code reports no login: run `claude` and log in; Harness Runs fail until you do',
             }
           : {
               id: 'claude_login',

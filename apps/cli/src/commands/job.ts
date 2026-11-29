@@ -182,7 +182,8 @@ export async function jobShow(id: string, opts: { json: boolean }): Promise<numb
   writePlan(criteria, tasks);
   writeAttempts(tasks, attempts, worktrees, reviews);
   writePullRequests(pullRequests, github);
-  const report = artifacts.find((a) => a.kind === 'report');
+  // The newest: closure writes another once a held Repository was checked again (ADR-0068).
+  const report = artifacts.filter((a) => a.kind === 'report').at(-1);
   if (report !== undefined) {
     writeDelivery(
       await api.json<DeliveryReport>(

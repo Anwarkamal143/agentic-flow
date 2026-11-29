@@ -20,15 +20,15 @@ import {
   SetProfileFieldInputSchema,
   SetIntakeLabelInputSchema,
   CreateJobFromIssueInputSchema,
-  SetFactoryConfigManyInputSchema,
-  ApplyPresetInputSchema,
-  CompleteOnboardingStepInputSchema,
   type CreateJobFromIssueInput,
   type ApiError,
   type Billing,
   type GitHubState,
   type JobLogEntry,
   type Onboarding,
+  OnboardingStepInputSchemas,
+  OnboardingStepSchema,
+  type OnboardingStepInput,
 } from '@factory/domain';
 import { Hono, type Context } from 'hono';
 import { streamSSE } from 'hono/streaming';
@@ -129,21 +129,16 @@ export function createApp(deps: AppDeps): Hono {
     const input = await parseBody(c, SetFactoryConfigInputSchema);
     return c.json(deps.factoryLevel.setKey(input, OPERATOR));
   });
-  app.post('/v1/factory/config/set-many', async (c) => {
-    const input = await parseBody(c, SetFactoryConfigManyInputSchema);
-    return c.json(deps.factoryLevel.setMany(input, OPERATOR));
-  });
-  app.post('/v1/factory/config/preset', async (c) => {
-    const input = await parseBody(c, ApplyPresetInputSchema);
-    return c.json(deps.factoryLevel.applyPreset(input, OPERATOR));
-  });
   app.get('/v1/factory/config/audit', (c) => c.json(deps.factoryLevel.audit()));
 
   app.get('/v1/onboarding', (c) => c.json(deps.onboarding.show()));
   app.get('/v1/onboarding/checks', async (c) => c.json(await deps.onboarding.checks()));
-  app.post('/v1/onboarding/complete', async (c) => {
-    const input = await parseBody(c, CompleteOnboardingStepInputSchema);
-    return c.json(await deps.onboarding.complete(input, OPERATOR));
+  app.post('/v1/onboarding/steps/:step', async (c) => {
+    const step = OnboardingStepSchema.safeParse(c.req.param('step'));
+    if (!step.success) return c.json({ error: 'not_found' }, 404);
+    const body = await parseBody(c, OnboardingStepInputSchemas[step.data]);
+    const input = { step: step.data, ...body } as OnboardingStepInput;
+    return c.json(await deps.onboarding.completeStep(input, OPERATOR));
   });
 
   app.get('/v1/config/export', (c) => c.json(deps.configImport.export()));

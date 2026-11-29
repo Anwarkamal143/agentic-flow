@@ -115,8 +115,28 @@ export function raiseCap(
     .set({ [input.cap]: input.to })
     .where(eq(schema.tasks.id, input.taskId))
     .run();
+  recordCapRaise(tx, { ...input, entity: { kind: 'task', id: input.taskId } });
+}
+
+/**
+ * The audit of a raised cap: an `audit_log` row naming `entity` and the
+ * decision that allowed it, with its `audit.recorded` event.
+ */
+export function recordCapRaise(
+  tx: Tx,
+  input: {
+    jobId: string;
+    entity: { kind: 'task' | 'stage_run'; id: string };
+    cap: CapColumn;
+    from: number;
+    to: number;
+    actor: string;
+    approvalId: string;
+    option: string;
+  },
+): void {
   const id = newId('aud');
-  const target = `task:${input.taskId}`;
+  const target = `${input.entity.kind}:${input.entity.id}`;
   const policyRef = `inbox:${input.approvalId}/${input.option}`;
   tx.insert(schema.auditLog)
     .values({
@@ -133,8 +153,8 @@ export function raiseCap(
     })
     .run();
   appendEvent(tx, {
-    entityKind: 'task',
-    entityId: input.taskId,
+    entityKind: input.entity.kind,
+    entityId: input.entity.id,
     jobId: input.jobId,
     type: 'audit.recorded',
     actor: input.actor,

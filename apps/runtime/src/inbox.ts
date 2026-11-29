@@ -41,6 +41,7 @@ import {
   humanDecisionPoints,
   RepositorySetBySchema,
   InboxDecisionSchema,
+  IntakeItemOptionSchema,
   JobStatusSchema,
   TERMINAL_JOB_STATUSES,
   parallelWaves,
@@ -77,9 +78,10 @@ import { z } from 'zod';
 import type { ArtifactStore } from './artifacts.js';
 import { inspectSpool } from '@factory/harness';
 import { openBlockerItem, raiseCap, replaceBlocker } from './blocker-approvals.js';
-import { continueAfterAnswers } from './clarification.js';
+import { clarificationCapHolder, continueAfterAnswers, grantRounds } from './clarification.js';
 import { applyCleanupDecision, checkCleanupAnswersOf } from './cleanup.js';
 import {
+  coordinatesOf,
   ciFailedHolder,
   label as pullRequestLabel,
   requireFailedChecks,
@@ -105,11 +107,12 @@ import { startContractJob, type CreateJobIn } from './contract-job.js';
 import { decideIssueJob, intakeOfItem } from './issue-intake.js';
 import { parseProcess } from './execution.js';
 import { openQuestionItem } from './questions.js';
+import { recheckHeldRepository, startRecheckedRepositories } from './recheck.js';
 import { stopIfAlive, worktreeStatus } from './recovery.js';
 import { requireWorktree } from './worktree.js';
 import { latestArtifact, openPlanItem, queueNextStage, startReplan } from './plan-approval.js';
 import { cancelPlanTasks, persistPlanTasks, planContextOf, repositoriesOf } from './plans.js';
-import { grantReplanIn, requestReplanIn } from './replan.js';
+import { grantReplanIn, latestStageRun, requestReplanIn } from './replan.js';
 import { applySpecChangeDecision, grantRespecificationIn } from './spec-route.js';
 import { stageIdOfTask } from './task-stage.js';
 
@@ -122,6 +125,15 @@ type Decider = (
   input: DecideInput,
   actor: string,
 ) => Approval | Promise<Approval>;
+
+/** A workflow run `rerun_checks` re-ran the failed jobs of, as its event says. */
+interface RequestedRerun {
+  pullRequest: string;
+  headSha: string;
+  workflowRunId: number;
+  workflow: string;
+  checks: string[];
+}
 
 /** Between an item's own reason and what the factory last reported on it. */
 const REPORT_SEPARATOR = ' Last attempt: ';
@@ -233,11 +245,12 @@ export class InboxService {
         refuseUnless(row, { actor, ...input });
         const jobId = decideIssueJob(tx, {
           approvalId: row.id,
-          option: input.option,
+          option: IntakeItemOptionSchema.parse(input.option),
           actor,
           createJob: this.createJob,
         });
-        markDecided(tx, row, actor, {
+        // The item is now the Job's: it links the Job to the decision that started it.
+        markDecided(tx, { ...row, jobId: jobId ?? null }, actor, {
           option: input.option,
           comment: input.comment ?? null,
           ...(jobId === undefined ? {} : { jobId }),
@@ -548,7 +561,14 @@ export class InboxService {
     if (input.option === 'grant') {
       const grant = check.grant ?? 1;
       this.decideOnly(item, input, actor, grant, (tx, state, step) => {
-        applyGrant(tx, { item, grant, actor }, state, step);
+        // A proposal Stage past its question cap holds no Task (ADR-0071).
+        const run = clarificationCapHolder(state, item);
+        if (run === undefined) {
+          applyGrant(tx, { item, grant, actor }, state, step);
+          return;
+        }
+        const readJson = (id: string) => this.artifacts.readJson(id);
+        grantRounds(tx, { item, run, job: state.job, grant, actor, readJson });
       });
       return this.get(item.id);
     }
@@ -638,7 +658,7 @@ export class InboxService {
     // Every read first: nothing is asked of GitHub until the whole plan is known.
     const plans: { pr: (typeof prs)[number]; plan: RerunPlan }[] = [];
     for (const pr of prs) {
-      const repo = { owner: pr.owner, name: pr.name };
+      const repo = coordinatesOf(pr);
       const readFailed = (what: string, failure?: GitHubFailure) =>
         new ApiFailure(
           502,
@@ -673,15 +693,9 @@ export class InboxService {
         `no failed check can be re-run with the factory's GitHub token${named === '' ? '' : `: ${named}`}. Re-run ${notRerun.length === 1 ? 'it' : 'them'} where ${notRerun.length === 1 ? 'it was' : 'they were'} made, rework, or cancel the Job`,
       );
     }
-    const requested: {
-      pullRequest: string;
-      headSha: string;
-      workflowRunId: number;
-      workflow: string;
-      checks: string[];
-    }[] = [];
+    const requested: RequestedRerun[] = [];
     for (const { pr, plan } of plans) {
-      const repo = { owner: pr.owner, name: pr.name };
+      const repo = coordinatesOf(pr);
       for (const run of plan.workflowRuns) {
         const res = await github.rerunFailedJobs(repo, run.id);
         if (!res.ok) {
@@ -707,6 +721,22 @@ export class InboxService {
     const [first] = prs;
     if (first === undefined) throw new Error(`ci_failed item ${item.id} names no pull request`);
     const recordRerun = (tx: Tx) => {
+      // A poll that read GitHub before the re-run was asked for would record the old failure
+      // after it and raise a new ci_failed item: the bump makes the poller drop it, unrecorded.
+      // A poll records only while `merge_approval` waits. Once it no longer does, the row may be
+      // the `pull_request` Stage's, which is guarded by its version, so it is left alone.
+      const holder = latestStageRun(readJobState(tx, item.jobId), 'merge_approval');
+      if (holder?.state === 'waiting_human') {
+        tx.update(schema.pullRequests)
+          .set({ version: sql`${schema.pullRequests.version} + 1` })
+          .where(
+            inArray(
+              schema.pullRequests.id,
+              prs.map((p) => p.id),
+            ),
+          )
+          .run();
+      }
       appendEvent(tx, {
         entityKind: 'pull_request',
         entityId: first.id,
@@ -721,30 +751,11 @@ export class InboxService {
         },
       });
     };
-    try {
-      this.decideOnly(item, input, actor, null, (tx) => {
-        recordRerun(tx);
-        // A poll that read GitHub before this decision would record the old failure after it
-        // and raise a new ci_failed item: the bump makes the poller drop it, unrecorded.
-        tx.update(schema.pullRequests)
-          .set({ version: sql`${schema.pullRequests.version} + 1` })
-          .where(
-            inArray(
-              schema.pullRequests.id,
-              prs.map((p) => p.id),
-            ),
-          )
-          .run();
-      });
-    } catch (err) {
-      // A poll may have seen the re-run queued and superseded the item meanwhile: the re-run
-      // was still asked for, so it is recorded, and the item is returned as it now is.
-      if (!(err instanceof ApiFailure) || requireItem(this.db, item.id).state !== 'superseded') {
-        throw err;
-      }
-      this.db.transaction((tx) => {
-        recordRerun(tx);
-      });
+    if (!this.decideUnlessSuperseded(item, input, actor, recordRerun)) {
+      // The re-run was still asked for, so it is recorded. The poll that superseded the item may
+      // have done so before GitHub was asked, and the next one may already hold an older read,
+      // so the rows are bumped here too.
+      this.db.transaction(recordRerun, { behavior: 'immediate' });
       this.onCommit();
     }
     return this.get(item.id);
@@ -771,7 +782,7 @@ export class InboxService {
     }
     const reopened: (typeof closed)[number][] = [];
     for (const pr of closed) {
-      const res = await github.reopenPullRequest({ owner: pr.owner, name: pr.name }, pr.number);
+      const res = await github.reopenPullRequest(coordinatesOf(pr), pr.number);
       if (!res.ok) {
         const answer = describeGitHubFailure(res.failure);
         this.reportOnItem(item, actor, {
@@ -792,16 +803,12 @@ export class InboxService {
       }
       reopened.push(pr);
     }
-    try {
-      this.decideOnly(item, input, actor, null, (tx, state) => {
-        recordReopened(tx, state, reopened, item.id, actor);
-      });
-    } catch (err) {
-      // A poll may have seen it reopened and superseded the item meanwhile.
-      if (!(err instanceof ApiFailure) || requireItem(this.db, item.id).state !== 'superseded') {
-        throw err;
-      }
-    }
+    // Superseded: a poll saw it reopened already.
+    this.decideUnlessSuperseded(item, input, actor, (tx, state, step) => {
+      recordReopened(tx, state, reopened, item.id, actor);
+      // A Repository checked again meanwhile goes next (ADR-0068).
+      startRecheckedRepositories(tx, item.jobId, step, actor);
+    });
     return this.get(item.id);
   }
 
@@ -881,6 +888,28 @@ export class InboxService {
       },
     );
     this.onCommit();
+  }
+
+  /**
+   * {@link decideOnly} for a decision GitHub already carried out. `false`,
+   * with nothing decided, when a poll superseded the item meanwhile: the item
+   * is then returned as it now is. Any other refusal is thrown.
+   */
+  private decideUnlessSuperseded(
+    item: ApprovalRow,
+    input: DecideInput,
+    actor: string,
+    body: (tx: Tx, state: JobState, step: StageRunStepper) => void,
+  ): boolean {
+    try {
+      this.decideOnly(item, input, actor, null, body);
+      return true;
+    } catch (err) {
+      if (!(err instanceof ApiFailure) || requireItem(this.db, item.id).state !== 'superseded') {
+        throw err;
+      }
+      return false;
+    }
   }
 
   /** Swaps "retry now" for "kill and retry" on the item; returns its new version. */
@@ -1328,9 +1357,8 @@ function requireAttemptRow(tx: Tx, id: string): typeof schema.attempts.$inferSel
  * ADR-0068). A refused push: `pull_request` is queued again (the PRs already
  * open are left as they are). A Task the preflight blocked: it is readied, so
  * the preflight runs again before its first Attempt, and its Stage queued
- * again. Refused (409 `partial_delivery_started`) once `execution` went on
- * without it: the other Repositories were delivered, and this Job can't bring
- * the held one back in; cancelling the Job remains.
+ * again. Once `execution` went on without it (a Partial Completion), its
+ * Repository's Stages run again instead, for it alone (`recheck.ts`).
  */
 function retryWritabilityCheck(
   tx: Tx,
@@ -1358,11 +1386,8 @@ function retryWritabilityCheck(
   const stageId = stageIdOfTask(tx, task.id);
   const stage = state.stageRuns.filter((r) => r.stageId === stageId).at(-1);
   if (stage === undefined || !['running', 'blocked', 'waiting_human'].includes(stage.state)) {
-    throw new ApiFailure(
-      409,
-      'partial_delivery_started',
-      `the Job's other Repositories were delivered without Task ${task.key}'s (its ${stageId} Stage is ${stage?.state ?? 'missing'}), so checking again can't bring it back into this Job; cancel the Job and create a new one for that Repository`,
-    );
+    recheckHeldRepository(tx, { jobId: item.jobId, actor, approvalId: item.id }, task, step);
+    return;
   }
   stepTask(tx, { jobId: item.jobId, actor }, task, 'ready', {
     reason: 'retry_check',
@@ -1652,8 +1677,11 @@ function refuseUnless(
   }
 }
 
-/** Updates the item, guarded by its version, and bumps it. */
-/** Marks the open item `row` decided by `actor`, with its `approval.decided` event. */
+/**
+ * Marks the open item `row` decided by `actor`, with its `approval.decided`
+ * event. `row.jobId` is stored with it: for an `issue_job` item, the Job its
+ * decision just created.
+ */
 function markDecided(
   tx: Tx,
   row: AnyApprovalRow,
@@ -1662,6 +1690,7 @@ function markDecided(
 ): void {
   const decision = InboxDecisionSchema.parse(input);
   bumpItem(tx, row, {
+    jobId: row.jobId,
     state: 'decided',
     decidedBy: actor,
     decidedAt: new Date().toISOString(),
@@ -1677,6 +1706,7 @@ function markDecided(
   });
 }
 
+/** Updates the item, guarded by its version, and bumps it. */
 function bumpItem(
   tx: Tx,
   row: AnyApprovalRow,

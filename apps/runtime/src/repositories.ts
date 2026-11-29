@@ -57,7 +57,7 @@ import { assertNarrowing, bumpConfigVersion } from './config-tree.js';
 import { ApiFailure } from './errors.js';
 import { newId } from './ids.js';
 import { cancelOpenOffers } from './issue-intake.js';
-import { previewOf, toProject } from './projects.js';
+import { createProjectIn, previewOf, toProject } from './projects.js';
 
 const ACTOR = 'user:local';
 
@@ -91,7 +91,33 @@ export class RepositoryService {
     return { source, name: basename(source), remoteUrl, github, detected };
   }
 
-  async register(input: RegisterRepositoryInput): Promise<RegisterRepositoryResult> {
+  /** Whether the checkout at `path` is already registered in the Project `project` names. */
+  async isRegisteredIn(path: string, project: string): Promise<boolean> {
+    const source = await workTreeRoot(path);
+    const choice = chooseProject(this.db.select().from(schema.projects).all(), project);
+    if (source === undefined || !choice.ok) return false;
+    const row = this.db
+      .select({ projectId: schema.repositories.projectId })
+      .from(schema.repositories)
+      .where(eq(schema.repositories.source, source))
+      .get();
+    return row?.projectId === choice.project.id;
+  }
+
+  /**
+   * Registers a Repository: the Factory Clone first (git can't run inside a
+   * transaction; it is removed if anything fails, so a retry starts clean),
+   * then its row and event in one transaction.
+   */
+  async register(
+    input: RegisterRepositoryInput,
+    opts: {
+      /** Creates the Project when none has this name (the wizard, ADR-0074). */
+      createProject?: boolean;
+      /** More writes of the same transaction; a throw registers nothing. */
+      alongside?: (tx: Tx) => void;
+    } = {},
+  ): Promise<RegisterRepositoryResult> {
     const inspection = await this.inspect(input.path);
     const { source, name, remoteUrl } = inspection;
     const github = input.github === undefined ? inspection.github : parsedCoordinates(input.github);
@@ -110,11 +136,16 @@ export class RepositoryService {
     }
 
     // Checked again inside the transaction; refused before the clone, so nothing is made.
-    const target = findProject(this.db, input.project);
+    const target =
+      opts.createProject === true && !hasProject(this.db, input.project)
+        ? undefined
+        : findProject(this.db, input.project);
     const intakeLabel = input.intakeLabel ?? null;
     if (intakeLabel !== null && github === null) throw noCoordinatesForIntake(name);
     const mergePolicy = input.mergePolicy ?? 'never_auto';
-    assertNarrowing(this.db, { repository: { projectId: target.id, name, mergePolicy } });
+    if (target !== undefined) {
+      assertNarrowing(this.db, { repository: { projectId: target.id, name, mergePolicy } });
+    }
 
     const id = newId('repo');
     const clonesDir = join(this.workspaceRoot, 'clones');
@@ -145,65 +176,72 @@ export class RepositoryService {
         confirmedBy: ACTOR,
         confirmedAt: now,
       });
-      const project = this.db.transaction((tx) => {
-        const proj = findProject(tx, input.project);
-        assertNarrowing(tx, { repository: { projectId: proj.id, name, mergePolicy } });
-        const clash = tx
-          .select({ id: schema.repositories.id })
-          .from(schema.repositories)
-          .where(
-            or(
-              eq(schema.repositories.source, source),
-              and(eq(schema.repositories.projectId, proj.id), eq(schema.repositories.name, name)),
-            ),
-          )
-          .get();
-        if (clash !== undefined) {
-          throw new ApiFailure(
-            409,
-            'already_registered',
-            `${source} is already registered, or Project '${proj.name}' already has a Repository named '${name}' (${clash.id})`,
-          );
-        }
-        tx.insert(schema.repositories)
-          .values({
-            id,
-            projectId: proj.id,
-            name,
-            source,
-            remoteUrl,
-            clonePath,
-            defaultBranch,
-            profileJson: JSON.stringify(profile),
-            githubOwner: github?.owner ?? null,
-            githubName: github?.name ?? null,
-            mergePolicy,
-            mergeMethod,
-            intakeLabel,
-            createdAt: now,
-          })
-          .run();
-        bumpConfigVersion(tx);
-        appendEvent(tx, {
-          entityKind: 'repository',
-          entityId: id,
-          type: 'repository.registered',
-          actor: ACTOR,
-          payload: {
-            projectId: proj.id,
-            name,
-            cloneMethod,
-            defaultBranch,
-            github: github === null ? null : formatCoordinates(github),
-            mergePolicy,
-            mergeMethod,
-            intakeLabel,
-            // The command itself: a human set it, and it is shown before confirming.
-            setup: profile.setup ?? null,
-          },
-        });
-        return proj;
-      });
+      const project = this.db.transaction(
+        (tx) => {
+          opts.alongside?.(tx);
+          const proj =
+            opts.createProject === true && !hasProject(tx, input.project)
+              ? createProjectIn(tx, input.project)
+              : findProject(tx, input.project);
+          assertNarrowing(tx, { repository: { projectId: proj.id, name, mergePolicy } });
+          const clash = tx
+            .select({ id: schema.repositories.id })
+            .from(schema.repositories)
+            .where(
+              or(
+                eq(schema.repositories.source, source),
+                and(eq(schema.repositories.projectId, proj.id), eq(schema.repositories.name, name)),
+              ),
+            )
+            .get();
+          if (clash !== undefined) {
+            throw new ApiFailure(
+              409,
+              'already_registered',
+              `${source} is already registered, or Project '${proj.name}' already has a Repository named '${name}' (${clash.id})`,
+            );
+          }
+          tx.insert(schema.repositories)
+            .values({
+              id,
+              projectId: proj.id,
+              name,
+              source,
+              remoteUrl,
+              clonePath,
+              defaultBranch,
+              profileJson: JSON.stringify(profile),
+              githubOwner: github?.owner ?? null,
+              githubName: github?.name ?? null,
+              mergePolicy,
+              mergeMethod,
+              intakeLabel,
+              createdAt: now,
+            })
+            .run();
+          bumpConfigVersion(tx);
+          appendEvent(tx, {
+            entityKind: 'repository',
+            entityId: id,
+            type: 'repository.registered',
+            actor: ACTOR,
+            payload: {
+              projectId: proj.id,
+              name,
+              cloneMethod,
+              defaultBranch,
+              github: github === null ? null : formatCoordinates(github),
+              mergePolicy,
+              mergeMethod,
+              intakeLabel,
+              // The command itself: a human set it, and it is shown before confirming.
+              setup: profile.setup ?? null,
+            },
+          });
+          return proj;
+        },
+        { behavior: 'immediate' },
+      );
       const repository: Repository = {
         id,
         projectId: project.id,
@@ -460,6 +498,10 @@ function noCoordinatesForIntake(name: string): ApiFailure {
     'no_github_coordinates',
     `Repository ${name} has no GitHub coordinates, so it has no issues to take in: register it with --github owner/name`,
   );
+}
+
+function hasProject(db: FactoryDb | Tx, ref: string): boolean {
+  return chooseProject(db.select().from(schema.projects).all(), ref).ok;
 }
 
 /** The named Project; an unknown one is refused, never created (ADR-0055). */

@@ -46,7 +46,7 @@ import { z } from 'zod';
 import { changeJob, stepWorktree } from './engine.js';
 import { ApiFailure } from './errors.js';
 import { newId } from './ids.js';
-import { label } from './merge-approval.js';
+import { coordinatesOf, label } from './merge-approval.js';
 import { PassLoop } from './pass-loop.js';
 import { repositoriesOf } from './plans.js';
 import { commitLeftovers, requireWorktree } from './worktree.js';
@@ -434,7 +434,7 @@ export class CleanupWorker {
     row: PullRequestRow,
     choices: CleanupChoices,
   ): Promise<{ pullRequest: string; closed: boolean; branchDeleted: boolean }> {
-    const repo = { owner: row.owner, name: row.name };
+    const repo = coordinatesOf(row);
     let pr = row;
     if (choices.closePullRequests && pr.state === 'open') {
       const res = await this.github.updatePullRequest(repo, pr.number, { state: 'closed' });
@@ -464,7 +464,7 @@ export class CleanupWorker {
 
   /** The marked comment: an existing one carrying the marker is reused. Returns its id. */
   private async comment(item: ApprovalRow, pr: PullRequestRow): Promise<number> {
-    const repo = { owner: pr.owner, name: pr.name };
+    const repo = coordinatesOf(pr);
     const marker = untrackedMarker(item.jobId);
     const existing = await this.github.listIssueComments(repo, pr.number);
     if (!existing.ok) throw new GitHubStepFailed('comment', existing.failure);

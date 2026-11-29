@@ -60,6 +60,7 @@ import { integrationSources } from './integration.js';
 import { latestArtifact } from './plan-approval.js';
 import { openMergeApproval, publishedBranchNumber, skipMergeStages } from './merge-approval.js';
 import { openBlockerItem } from './blocker-approvals.js';
+import { startRecheckedRepositories } from './recheck.js';
 import { latestStageRun } from './replan.js';
 import { describeTriggers, ensureComment, triggersAnswered } from './pr-feedback.js';
 import { defaultBranchTip, startBaseMergeIn } from './base-change.js';
@@ -156,7 +157,12 @@ function integrationTasksOf(tx: Tx | FactoryDb, jobId: string) {
  * `false` when the caller queues closure (skipped, or no such Stage: a Job
  * created at `feature` v4 or earlier).
  */
-export function startPullRequest(tx: Tx, jobId: string, step: StageRunStepper): boolean {
+export function startPullRequest(
+  tx: Tx,
+  jobId: string,
+  step: StageRunStepper,
+  why = 'the Integration Branch was approved',
+): boolean {
   const run = latestStageRun(readJobState(tx, jobId), 'pull_request');
   if (run?.state !== 'pending') return false;
   const remote = integrationTasksOf(tx, jobId).filter((r) => coordinatesOf(r.repo) !== null);
@@ -167,7 +173,7 @@ export function startPullRequest(tx: Tx, jobId: string, step: StageRunStepper): 
     skipMergeStages(readJobState(tx, jobId), step, reason);
     return false;
   }
-  step(run, 'queued', { reason: 'the Integration Branch was approved' });
+  step(run, 'queued', { reason: why });
   return true;
 }
 
@@ -690,6 +696,8 @@ export async function runPullRequest(
     step(run, 'succeeded');
     // merge_approval waits for the merge (feature v6); a v5 Job goes straight to closure.
     if (!openMergeApproval(tx, state, step)) queueClosure(state, step);
+    // A Repository checked again while this one was being delivered goes next (ADR-0068).
+    startRecheckedRepositories(tx, jobId, step, ACTOR);
   });
   deps.onCommit();
 }
@@ -1435,6 +1443,9 @@ export function pullRequestBodyInput(
     }),
     commands: runs.map((r) => ({
       key: r.commandKey,
+      name: r.commandName,
+      args:
+        r.commandArgsJson === null ? [] : z.array(z.string()).parse(JSON.parse(r.commandArgsJson)),
       command: r.command,
       exitCode: r.exitCode,
       verdict: EvidenceVerdictSchema.parse(

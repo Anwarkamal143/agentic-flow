@@ -42,7 +42,7 @@ Test-only crash point: `FACTORY_TEST_CRASH_AT=pull_request.after_create` kills t
 
 - the current Specification's problem and objective;
 - every Acceptance Criterion with its combined verdict and current Evidence on the integration `(head, base)`;
-- the factory's verification commands on the integration head, with exit codes and verdicts;
+- the factory's verification commands on the integration head, each with its profile command name and arguments beside the shell they resolved to (ADR-0062), its exit code and its verdict;
 - the risks: the overall risk (the Integration Task's), each Plan Task's risk, and the Specification's security considerations;
 - the non-blocking Findings of the approving reviews (each Plan Task's current review and the Integration Review);
 - the unanswered non-blocking questions of the approved Attempts;
@@ -55,7 +55,7 @@ Untrusted text is folded onto one line and code spans are fenced, so it can't op
 
 The body is rendered once, when the PR is opened. Re-rendering it on a head change (PATCH) belongs to the work that changes the head after the PR is open (#58 onward).
 
-The title is the Job's title.
+The title is the Job's title. Closing keywords in the body and the title are broken, except the factory's own `Closes #N` line (ADR-0072).
 
 ## `pull_requests` (migration 0017)
 

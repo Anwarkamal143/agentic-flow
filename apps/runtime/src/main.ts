@@ -371,6 +371,7 @@ const doctor = () =>
 // The onboarding wizard (ADR-0074): its finish checks read doctor's probes.
 const onboarding = new OnboardingService(
   database.db,
+  repositories,
   async () => onboardingEnvironment(await doctor()),
   notify,
 );

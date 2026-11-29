@@ -110,8 +110,12 @@ export function intakeItemText(ref: IssueRef, title: string): { question: string
   };
 }
 
+/** What a human decides on an `issue_job` item. */
+export const IntakeItemOptionSchema = z.enum(['start_job', 'decline']);
+export type IntakeItemOption = z.infer<typeof IntakeItemOptionSchema>;
+
 /** What a human may decide on an `issue_job` item. */
-export const INTAKE_ITEM_OPTIONS: readonly ApprovalOption[] = [
+export const INTAKE_ITEM_OPTIONS: readonly (ApprovalOption & { id: IntakeItemOption })[] = [
   {
     id: 'start_job',
     label: 'Start the Job',

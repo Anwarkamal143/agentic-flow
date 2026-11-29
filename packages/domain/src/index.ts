@@ -2,7 +2,6 @@
  * Entities and API contracts shared by the runtime and its clients. Zod schemas
  * only: no I/O (ARCHITECTURE §2).
  */
-import { isAbsolute } from 'node:path';
 import { z } from 'zod';
 import { TaskCancelReasonSchema, TaskStateSchema } from './execution.js';
 import { BlockerSchema } from './rework.js';
@@ -18,6 +17,7 @@ import {
   ProfileCommandsSchema,
   RepositoryProfileSchema,
   type RepositoryProfile,
+  AbsolutePathSchema,
 } from './profile.js';
 import { ProjectJobLimitSchema } from './scheduling.js';
 import {
@@ -84,6 +84,7 @@ export * from './cleanup.js';
 export * from './respecification.js';
 export * from './github.js';
 export * from './integration.js';
+export * from './closing-keywords.js';
 export * from './pull-request.js';
 export * from './merge-gate.js';
 export * from './pr-feedback.js';
@@ -191,13 +192,8 @@ export const ProjectDetailSchema = ProjectSchema.extend({
 });
 export type ProjectDetail = z.infer<typeof ProjectDetailSchema>;
 
-const absolutePath = z
-  .string()
-  .min(1)
-  .refine((p) => isAbsolute(p), 'must be an absolute path');
-
 /** `POST /v1/repositories/inspect`: read-only look at a path before registering it. */
-export const InspectRepositoryInputSchema = z.object({ path: absolutePath });
+export const InspectRepositoryInputSchema = z.object({ path: AbsolutePathSchema });
 export type InspectRepositoryInput = z.infer<typeof InspectRepositoryInputSchema>;
 
 export const RepositoryInspectionSchema = z.object({
@@ -217,7 +213,7 @@ export type RepositoryInspection = z.infer<typeof RepositoryInspectionSchema>;
 
 /** `POST /v1/repositories`. `commands` are the human-confirmed ones. */
 export const RegisterRepositoryInputSchema = z.object({
-  path: absolutePath,
+  path: AbsolutePathSchema,
   /** An existing Project's name or id; an unknown one is refused, never created (ADR-0055). */
   project: z.string().trim().min(1).max(100),
   /**

@@ -432,6 +432,79 @@ describe('a CI failure', { timeout: 180_000 }, () => {
     expect((await itemsOf(rt, job.id, 'blocker')).map((i) => i.state)).toEqual(['decided']);
   });
 
+  // The same race when a poll supersedes the item while the decision still talks to GitHub: the
+  // next poll may then read the old failure before the re-run is asked for, so the bump is
+  // needed even though there is no item left to decide.
+  it('a poll that read the failed check before rerun_checks records nothing, even when another poll superseded the item first', async () => {
+    const { gh, rt, job, pr } = await start(['build', 'lint', 'types']);
+    const fail = (name: string) => {
+      gh.setCheckRun(FULL_NAME, pr.headSha, {
+        name,
+        app: 'other-ci',
+        status: 'completed',
+        conclusion: 'failure',
+      });
+    };
+    /** Holds the next request for `path`; `reached` once it is held. */
+    const hold = (path: RegExp) => {
+      let release = () => {};
+      const from = gh.requests.length;
+      gh.simulate({ kind: 'held', release: new Promise<void>((r) => (release = r)) }, { path });
+      const isHeld = (r: RecordedRequest) =>
+        path.test(r.path.split('?')[0] ?? '') && r.status === undefined;
+      const reached = () =>
+        until(
+          () => Promise.resolve(gh.requests.slice(from).some(isHeld)),
+          (seen) => seen,
+          `a request for ${String(path)} to be held`,
+        );
+      return { reached, release };
+    };
+    const statuses = /\/commits\/[^/]+\/statuses$/;
+    failBuild(gh, pr.headSha);
+    const item = await openCiItem(rt, job.id);
+
+    // The decision reads GitHub; meanwhile `lint` fails too, and a poll replaces the item.
+    const deciding = hold(/\/actions\/runs$/);
+    const decision = decide(rt, item, 'rerun_checks');
+    await deciding.reached();
+    fail('lint');
+    await until(
+      () => itemsOf(rt, job.id, 'blocker'),
+      (all) => all.some((i) => i.id !== item.id && i.state === 'open'),
+      'a new Blocker Approval',
+    );
+    // The next poll reads `build` still failed, and `types` too, then waits before it records.
+    const between = hold(statuses);
+    await between.reached();
+    fail('types');
+    const stale = hold(statuses);
+    between.release();
+    await stale.reached();
+
+    deciding.release();
+    const res = await decision;
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect(rerunRequests(gh)).toHaveLength(1);
+    stale.release();
+
+    // `build` is queued again; what the stale poll read is never recorded.
+    await until(
+      () => readJob(rt, job.id),
+      (j) => /^(?!.*build \().*types \(/.test(mergeApprovalBlocker(j)?.detail ?? ''),
+      'the Blocker to name only the checks still failing',
+    );
+    const events = await eventsOf(rt, job.id);
+    const asked = events.findIndex((e) => e.type === 'pull_request.checks_rerun_requested');
+    expect(asked).toBeGreaterThan(-1);
+    const named = events
+      .slice(asked)
+      .filter((e) => e.type === 'stage_run.blocker_changed')
+      .map((e) => (e.payload['blocker'] as { detail: string }).detail);
+    expect(named).toHaveLength(1);
+    expect(named[0]).not.toContain('build (');
+  });
+
   it('rework sends the failed check to a Rework Attempt as labelled untrusted context and updates the PR in place', async () => {
     const { gh, rt, repo, job, pr } = await start();
     const firstHead = pr.headSha;

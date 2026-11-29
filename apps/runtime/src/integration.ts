@@ -74,9 +74,13 @@ function planTasksOf(tx: Tx | FactoryDb, jobId: string, repositoryId: string): T
 /**
  * `execution` succeeded: queues the Job's pending `integration` Stage Run and
  * creates one Integration Task (`ready`) per Repository its newest Plan has
- * Tasks in, with the definition the domain derives from them. In the
- * transaction that ends `execution`. `false` when the Workflow Snapshot has no
- * `integration` Stage (a Job created at `feature` v2): closure follows instead.
+ * Tasks in, with the definition the domain derives from them. A Repository
+ * that has one already in this Plan keeps it: it was delivered before the held
+ * one was checked again (ADR-0068). With none to create (the held one still
+ * isn't writable), integration is skipped and delivery goes on. In the
+ * transaction that ends `execution`. `false` when the caller queues closure:
+ * the Workflow Snapshot has no `integration` Stage (a Job created at `feature`
+ * v2), or nothing was left to integrate or open.
  */
 export function startIntegration(
   tx: Tx,
@@ -97,16 +101,37 @@ export function startIntegration(
     .from(schema.jobRepositories)
     .where(eq(schema.jobRepositories.jobId, jobId))
     .all();
+  const integrated = tx
+    .select({ repositoryId: schema.tasks.repositoryId })
+    .from(schema.tasks)
+    .where(
+      and(
+        eq(schema.tasks.jobId, jobId),
+        eq(schema.tasks.kind, 'integration'),
+        eq(schema.tasks.planArtifactId, plan.id),
+      ),
+    )
+    .all()
+    .map((t) => t.repositoryId);
+  const toIntegrate = repositories
+    .filter((repo) => !held.includes(repo.id) && !integrated.includes(repo.id))
+    .map((repo) => ({ id: repo.id, planTasks: planTasksOf(tx, jobId, repo.id) }))
+    .filter((repo) => repo.planTasks.length > 0);
+  if (toIntegrate.length === 0) {
+    const reason = 'the Repository checked again is still held: there is nothing new to integrate';
+    step(integration, 'skipped', { reason });
+    const review = latestStageRun(state, 'integration_review');
+    if (review?.state === 'pending') step(review, 'skipped', { reason });
+    // Nothing to push: the open pull requests go back to waiting for their merge.
+    return startPullRequest(tx, jobId, step, reason);
+  }
   step(integration, 'queued', {
     reason:
       held.length === 0
         ? 'every Plan Task is approved'
         : 'every Plan Task of the Repositories that are not held is approved',
   });
-  for (const repo of repositories) {
-    if (held.includes(repo.id)) continue;
-    const planTasks = planTasksOf(tx, jobId, repo.id);
-    if (planTasks.length === 0) continue;
+  for (const { id: repositoryId, planTasks } of toIntegrate) {
     const definition: TaskDefinition = integrationDefinition(
       planTasks.map((t) => ({
         key: t.key,
@@ -118,7 +143,7 @@ export function startIntegration(
       .values({
         id,
         jobId,
-        repositoryId: repo.id,
+        repositoryId,
         planArtifactId: plan.id,
         kind: 'integration',
         key: INTEGRATION_TASK_KEY,
@@ -142,7 +167,7 @@ export function startIntegration(
         key: INTEGRATION_TASK_KEY,
         kind: 'integration',
         state: 'ready',
-        repositoryId: repo.id,
+        repositoryId,
         planArtifactId: plan.id,
         integrates: planTasks.map((t) => t.key),
       },

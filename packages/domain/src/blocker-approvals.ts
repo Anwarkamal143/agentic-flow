@@ -19,6 +19,12 @@ const GRANT: ApprovalOption = {
   description: `Raise the Task's cap by +N (default ${String(GRANT_DEFAULT)}, at most ${String(GRANT_MAX)}); your comment goes into the next Attempt's context as guidance. Written to the audit log.`,
   agentProposed: false,
 };
+const GRANT_ROUNDS: ApprovalOption = {
+  id: 'grant',
+  label: 'Grant more rounds',
+  description: `Let this Stage ask +N more Question batches (default ${String(GRANT_DEFAULT)}, at most ${String(GRANT_MAX)}), starting with the questions it already asked: they are opened as they are, never asked again of the agent. Written to the audit log.`,
+  agentProposed: false,
+};
 const CANCEL_JOB: ApprovalOption = {
   id: 'cancel_job',
   label: 'Cancel the Job',
@@ -142,7 +148,7 @@ const RETRY_CHECK: ApprovalOption = {
   id: 'retry_check',
   label: 'Check again',
   description:
-    "Once the Factory Clone is writable and the GitHub token may push to the repository, check again: a Task that never started is readied (the check runs before its first Attempt), and a refused push is tried again. Refused once the Job's other Repositories have been delivered without it; cancelling the Job remains.",
+    "Once the Factory Clone is writable and the GitHub token may push to the repository, check again: a Task that never started is readied (the check runs before its first Attempt), and a refused push is tried again. If the Job's other Repositories were delivered without it, the Stages from execution run again for this Repository only, once their delivery comes to rest; what was delivered is not touched.",
   agentProposed: false,
 };
 
@@ -151,6 +157,8 @@ const OPTIONS: Partial<Record<BlockerReason, readonly ApprovalOption[]>> = {
   rework_cap_reached: [GRANT, REPLAN, CANCEL_JOB],
   question_cap_reached: [GRANT, REPLAN, CANCEL_JOB],
   replan_cap_reached: [GRANT_REPLAN, CANCEL_JOB],
+  // Held by a proposal Stage, not a Task (ADR-0071).
+  clarification_cap_reached: [GRANT_ROUNDS, CANCEL_JOB],
   recovery_uncertain: [RETRY_NOW, CANCEL_JOB],
   // The install failed, not the work: never an agent Rework (ADR-0047).
   setup_failed: [RETRY_SETUP, CANCEL_JOB],

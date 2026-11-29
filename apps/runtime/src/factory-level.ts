@@ -20,7 +20,6 @@ import {
   presetChanges,
   type ApplyPresetInput,
   type FactoryConfigChange,
-  type SetFactoryConfigManyInput,
 } from '@factory/domain';
 import { asc, eq, sql } from 'drizzle-orm';
 import { assertNarrowing, bumpConfigVersion } from './config-tree.js';
@@ -83,84 +82,17 @@ export class FactoryLevelService {
 
   /** `factory config set`: one key, validated, refused on a stale `expectedVersion`. */
   setKey(input: SetFactoryConfigInput, actor: string): FactoryLevel {
-    return this.setKeys(
-      { changes: [{ key: input.key, value: input.value }], expectedVersion: input.expectedVersion },
-      actor,
-      { action: 'factory_config.set', payload: { key: input.key } },
-    );
-  }
-
-  /**
-   * Several keys in one transaction, with one audit row and one event (the
-   * wizard's concurrency step, ADR-0074): all of them or none.
-   */
-  setMany(input: SetFactoryConfigManyInput, actor: string): FactoryLevel {
-    return this.setKeys(input, actor, {
-      action: 'factory_config.set',
-      payload: { keys: input.changes.map((c) => c.key) },
-    });
-  }
-
-  /** A policy preset (ADR-0053): its keys in one transaction; Controlled autonomy is refused. */
-  applyPreset(input: ApplyPresetInput, actor: string): FactoryLevel {
-    const preset = presetChanges(input);
-    if (!preset.ok) throw new ApiFailure(400, preset.code, preset.message);
-    return this.setKeys(
-      { changes: preset.changes, expectedVersion: input.expectedVersion },
-      actor,
-      {
-        action: 'factory_config.preset',
-        payload: { preset: input.preset, keys: preset.changes.map((c) => c.key) },
-      },
-    );
-  }
-
-  private setKeys(
-    input: { changes: readonly FactoryConfigChange[]; expectedVersion?: number | undefined },
-    actor: string,
-    audit: { action: string; payload: Record<string, unknown> },
-  ): FactoryLevel {
     const updated = this.db.transaction(
-      (tx) => {
-        const current = read(tx);
-        if (current === undefined) throw new Error('the Factory Level has not been created');
-        if (input.expectedVersion !== undefined && input.expectedVersion !== current.version) {
-          throw new ApiFailure(
-            409,
-            'version_conflict',
-            `the Factory Level is at version ${String(current.version)}, not ${String(input.expectedVersion)}`,
-          );
-        }
-        let config = current.config;
-        for (const { key, value } of input.changes) {
-          const change = setFactoryConfigKey(config, key, value);
-          if (!change.ok) throw new ApiFailure(400, change.code, change.message);
-          config = change.config;
-        }
-        assertNarrowing(tx, { factory: config });
-        const level: FactoryLevel = {
-          config,
-          version: current.version + 1,
-          updatedAt: new Date().toISOString(),
-        };
-        tx.update(schema.factoryLevel)
-          .set({
-            configJson: JSON.stringify(level.config),
-            version: level.version,
-            updatedAt: level.updatedAt,
-          })
-          .where(eq(schema.factoryLevel.id, ROW_ID))
-          .run();
-        bumpConfigVersion(tx);
-        record(tx, {
+      (tx) =>
+        setKeysIn(
+          tx,
+          {
+            changes: [{ key: input.key, value: input.value }],
+            expectedVersion: input.expectedVersion,
+          },
           actor,
-          action: audit.action,
-          before: current.config,
-          level,
-          payload: audit.payload,
-        });
-        return level;
-      },
+          { action: 'factory_config.set', payload: { key: input.key } },
+        ),
       { behavior: 'immediate' },
     );
     this.onCommit();
@@ -189,6 +121,77 @@ export class FactoryLevelService {
         }),
       );
   }
+}
+
+/**
+ * Several keys in the caller's transaction, with one audit row and one event
+ * (the wizard's concurrency step, ADR-0074): all of them or none.
+ */
+export function setManyIn(
+  tx: Tx,
+  changes: readonly FactoryConfigChange[],
+  actor: string,
+): FactoryLevel {
+  return setKeysIn(tx, { changes }, actor, {
+    action: 'factory_config.set',
+    payload: { keys: changes.map((c) => c.key) },
+  });
+}
+
+/** A policy preset (ADR-0053) in the caller's transaction; Controlled autonomy is refused. */
+export function applyPresetIn(tx: Tx, input: ApplyPresetInput, actor: string): FactoryLevel {
+  const preset = presetChanges(input);
+  if (!preset.ok) throw new ApiFailure(400, preset.code, preset.message);
+  return setKeysIn(tx, { changes: preset.changes }, actor, {
+    action: 'factory_config.preset',
+    payload: { preset: input.preset, keys: preset.changes.map((c) => c.key) },
+  });
+}
+
+function setKeysIn(
+  tx: Tx,
+  input: { changes: readonly FactoryConfigChange[]; expectedVersion?: number | undefined },
+  actor: string,
+  audit: { action: string; payload: Record<string, unknown> },
+): FactoryLevel {
+  const current = read(tx);
+  if (current === undefined) throw new Error('the Factory Level has not been created');
+  if (input.expectedVersion !== undefined && input.expectedVersion !== current.version) {
+    throw new ApiFailure(
+      409,
+      'version_conflict',
+      `the Factory Level is at version ${String(current.version)}, not ${String(input.expectedVersion)}`,
+    );
+  }
+  let config = current.config;
+  for (const { key, value } of input.changes) {
+    const change = setFactoryConfigKey(config, key, value);
+    if (!change.ok) throw new ApiFailure(400, change.code, change.message);
+    config = change.config;
+  }
+  assertNarrowing(tx, { factory: config });
+  const level: FactoryLevel = {
+    config,
+    version: current.version + 1,
+    updatedAt: new Date().toISOString(),
+  };
+  tx.update(schema.factoryLevel)
+    .set({
+      configJson: JSON.stringify(level.config),
+      version: level.version,
+      updatedAt: level.updatedAt,
+    })
+    .where(eq(schema.factoryLevel.id, ROW_ID))
+    .run();
+  bumpConfigVersion(tx);
+  record(tx, {
+    actor,
+    action: audit.action,
+    before: current.config,
+    level,
+    payload: audit.payload,
+  });
+  return level;
 }
 
 /** The Factory Level row, or undefined before the first start created it. */

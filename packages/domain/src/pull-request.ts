@@ -5,6 +5,7 @@
  * Pure.
  */
 import { z } from 'zod';
+import { neutraliseClosingKeywords } from './closing-keywords.js';
 import type { EvidenceVerdict, ForeignCommit } from './execution.js';
 import {
   MergeGateSchema,
@@ -52,6 +53,10 @@ export interface PullRequestBodyInput {
   /** The factory's verification commands on the integration head. */
   commands: readonly {
     key: string;
+    /** The profile command the entry names, and its arguments; `null`: none named. */
+    name: string | null;
+    args: readonly string[];
+    /** The shell it resolved to. */
     command: string;
     exitCode: number | null;
     verdict: EvidenceVerdict;
@@ -185,15 +190,18 @@ function list(items: readonly string[]): string {
  * current Evidence, the commands run on the integration head, the risks, the
  * open non-blocking Findings and Questions, the rollback notes ("None
  * supported." unless the Plan states one) and the hidden marker. `redact` is
- * applied to the whole text before it is returned, so nothing secret is sent.
+ * applied to every section before it is returned, so nothing secret is sent.
+ * Closing keywords are broken in every section but the factory's own `##
+ * Issue`, so no untrusted field can be missed (ADR-0072).
  */
 export function renderPullRequestBody(input: PullRequestBodyInput, redact: Redactor): string {
+  const issue = input.issue === null ? null : issueSection(input.issue);
   const sections = [
     `Opened by the Software Factory for Job ${code(input.jobId)}: ${line(input.title)}. Generated from the factory's records; every result below is the factory's own, on head ${code(input.headSha)} over base ${code(input.baseSha)}.`,
     ...(input.changedFiles === 0
       ? [`## No changes\n\n**${emptyDeliveryNote(input.headSha, input.baseSha)}**`]
       : []),
-    ...(input.issue === null ? [] : [issueSection(input.issue)]),
+    ...(issue === null ? [] : [issue]),
     ...(input.multiRepository === null
       ? []
       : [multiRepositorySection(input.jobId, input.multiRepository)]),
@@ -207,7 +215,7 @@ export function renderPullRequestBody(input: PullRequestBodyInput, redact: Redac
     `## Commands run on the integration head\n\nOn ${code(input.headSha)}:\n\n${list(
       input.commands.map(
         (c) =>
-          `${code(c.key)} ${code(c.command)}: exit ${c.exitCode === null ? 'none (timed out or did not run)' : String(c.exitCode)}, **${c.verdict}**`,
+          `${code(c.key)}: ${describeCommand(c)}: exit ${c.exitCode === null ? 'none (timed out or did not run)' : String(c.exitCode)}, **${c.verdict}**`,
       ),
     )}`,
     `## Risks\n\nOverall: ${input.risks.overall}.\n\n${list([
@@ -253,12 +261,22 @@ export function renderPullRequestBody(input: PullRequestBodyInput, redact: Redac
       input.merged.map((m) => `${code(m.key)}: ${code(m.branch)}`),
     )}`,
   ];
-  return `${redact(sections.join('\n\n'))}\n\n${pullRequestMarker(input.jobId)}\n`;
+  const safe = sections.map((s) =>
+    s === issue ? redact(s) : neutraliseClosingKeywords(redact(s)),
+  );
+  return `${safe.join('\n\n')}\n\n${pullRequestMarker(input.jobId)}\n`;
 }
 
-/** The PR title. */
+/** A command as the human named it in the profile, then the shell that ran. */
+function describeCommand(c: PullRequestBodyInput['commands'][number]): string {
+  if (c.name === null) return code(c.command);
+  const args = c.args.length === 0 ? '' : ` with ${c.args.map((a) => code(a)).join(' ')}`;
+  return `profile command ${code(c.name)}${args}, run as ${code(c.command)}`;
+}
+
+/** The PR title: the Job's, which may be an issue's, so its closing keywords are broken. */
 export function pullRequestTitle(jobTitle: string): string {
-  return line(jobTitle).slice(0, 250);
+  return neutraliseClosingKeywords(line(jobTitle)).slice(0, 250);
 }
 
 /**

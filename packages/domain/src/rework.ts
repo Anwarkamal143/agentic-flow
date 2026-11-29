@@ -161,7 +161,8 @@ export const BlockerReasonSchema = z.enum([
   'discoverable_unresolved',
   /**
    * A proposal Stage asked humans again after `maxQuestions` Question batches
-   * (ADR-0071): no Question is opened and the Stage Run blocks.
+   * (ADR-0071): its Approval grants more rounds (the stored questions are
+   * opened) or cancels the Job. Held by the Stage Run only.
    */
   'clarification_cap_reached',
 ]);
