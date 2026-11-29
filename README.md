@@ -596,7 +596,7 @@ flowchart TB
 ```
 
 - Scenario tests never import runtime internals or open the database. The helpers are in `tests/support/` (`factory.ts`, `dashboard.ts`, `github.ts`, `sandbox.ts`).
-- The full suite takes under 5 minutes on an 8-core laptop (ADR-0075). On a Mac that may sleep, run `caffeinate -i pnpm test`: sleep slows the suite and causes timeouts.
+- The full suite takes about 5 minutes on an 8-core laptop (ADR-0075). On a Mac that may sleep, run `caffeinate -i pnpm test`: sleep slows the suite and causes timeouts.
 - Every phase exit test uses the **Fake harness** unless it is marked `[real]`.
 
 ### How work is done on this repo
