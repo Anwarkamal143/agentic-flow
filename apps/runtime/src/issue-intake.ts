@@ -85,7 +85,14 @@ export function intakeOfItem(
     .get();
 }
 
-/** Moves the intake row on, guarded by its version. */
+/**
+ * Moves the intake row on, guarded by its version. It has no event of its own
+ * (the outbox rule, CLAUDE.md §2): every caller writes the event that says why
+ * in the same transaction. That is `approval.opened` for `offered`,
+ * `approval.cancelled` for `cancelled`, `approval.decided` (its option, and
+ * the Job's id) for `declined` and `job_created`, and, with no item
+ * (`--from-issue`), the Job's `job.created`, which holds its `sourceIssue`.
+ */
 function stepIntake(tx: Tx, row: IntakeRow, values: Partial<IntakeRow>): void {
   const updated = tx
     .update(schema.issueIntakes)
@@ -107,8 +114,9 @@ function sourceIssueOf(
 /**
  * A human's decision on an `issue_job` item, inside its transaction:
  * `start_job` creates the Job (the issue's Repository, its text as the
- * untrusted description, linked to the issue) and links the item to it;
- * `decline` creates none. Returns the new Job's id, if any.
+ * untrusted description, linked to the issue); `decline` creates none.
+ * Returns the new Job's id, if any: the caller links the item to it as it
+ * marks the item decided, in one versioned update with its event.
  */
 export function decideIssueJob(
   tx: Tx,
@@ -135,8 +143,6 @@ export function decideIssueJob(
     { actor: ctx.actor, sourceIssue: sourceIssueOf(repo, row, 'intake') },
   );
   stepIntake(tx, row, { state: 'job_created', jobId });
-  // The item is now the Job's: it links the Job to the decision that started it.
-  tx.update(schema.approvals).set({ jobId }).where(eq(schema.approvals.id, ctx.approvalId)).run();
   return jobId;
 }
 

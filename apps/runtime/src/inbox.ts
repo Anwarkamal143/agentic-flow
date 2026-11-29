@@ -238,7 +238,8 @@ export class InboxService {
           actor,
           createJob: this.createJob,
         });
-        markDecided(tx, row, actor, {
+        // The item is now the Job's: it links the Job to the decision that started it.
+        markDecided(tx, { ...row, jobId: jobId ?? null }, actor, {
           option: input.option,
           comment: input.comment ?? null,
           ...(jobId === undefined ? {} : { jobId }),
@@ -1658,8 +1659,11 @@ function refuseUnless(
   }
 }
 
-/** Updates the item, guarded by its version, and bumps it. */
-/** Marks the open item `row` decided by `actor`, with its `approval.decided` event. */
+/**
+ * Marks the open item `row` decided by `actor`, with its `approval.decided`
+ * event. `row.jobId` is stored with it: for an `issue_job` item, the Job its
+ * decision just created.
+ */
 function markDecided(
   tx: Tx,
   row: AnyApprovalRow,
@@ -1668,6 +1672,7 @@ function markDecided(
 ): void {
   const decision = InboxDecisionSchema.parse(input);
   bumpItem(tx, row, {
+    jobId: row.jobId,
     state: 'decided',
     decidedBy: actor,
     decidedAt: new Date().toISOString(),
@@ -1683,6 +1688,7 @@ function markDecided(
   });
 }
 
+/** Updates the item, guarded by its version, and bumps it. */
 function bumpItem(
   tx: Tx,
   row: AnyApprovalRow,

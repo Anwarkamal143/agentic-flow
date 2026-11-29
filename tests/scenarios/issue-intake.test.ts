@@ -195,6 +195,17 @@ describe('GitHub Issues intake (#112)', { timeout: 150_000 }, () => {
     const jobId = after.decision?.jobId ?? '';
     expect(after.jobId).toBe(jobId);
     expect(decided.stdout).toContain(`started Job: ${jobId}`);
+    // One change, one version: the decision, which links the item to its Job. Its event is the
+    // Job's too, so the Job's log starts with what created it.
+    expect(after.version).toBe((item?.version ?? 0) + 1);
+    const log = await json<
+      { type: string; entityId: string; jobId: string | null; payload: Record<string, unknown> }[]
+    >(rt.request(`/v1/jobs/${jobId}/events?limit=1000`));
+    expect(log.find((e) => e.type === 'approval.decided')).toMatchObject({
+      entityId: item?.id,
+      jobId,
+      payload: { option: 'start_job', jobId },
+    });
 
     const job = await json<IssueJobBody>(rt.request(`/v1/jobs/${jobId}`));
     expect(job).toMatchObject({
