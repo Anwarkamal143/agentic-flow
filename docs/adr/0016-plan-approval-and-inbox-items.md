@@ -1,5 +1,7 @@
 # `plan_approval`, Inbox Items and their versioned decisions
 
+> **Phase E design (2026-11-29, not built):** ADR-0085 adds `planApproval: low_risk`, between `required` and `skip`.
+
 **Status:** accepted (#35, Phase B). Routine and reversible defaults inside the design settled in the Phase B grilling (ARCHITECTURE §4.3, §5, §8.1; PRODUCT_SPEC §4, §7, §10).
 
 ## `planApproval`

@@ -80,19 +80,26 @@ Exit tests:
 
 ## Phase E — Policy hardening, budgets, evals
 
-Scope: the Tier 1 container execution (if Docker is available); the dangerous-operation policy through harness hooks; the `scope_change` Approval (a human with approver rights widens a Task's writable paths, PRODUCT_SPEC §5 and §8); the secret redaction test corpus; budgets (warn, soft, hard) and usage-window pausing; the eval harness (`pnpm eval`) with a baseline; skills registry v1; approved learnings; RBAC and separation of duties, if the human chose multi-user; backup, restore and retention jobs; analytics pages.
+Scope (design: ADR-0078 to ADR-0086): the Tier 1 container execution; the opt-in Claude token for Tier 1 (fake tokens only until the human separately approves a real one); the dangerous-operation policy through harness hooks; the `scope_change` Approval and its Scope Grants (PRODUCT_SPEC §5 and §8); the secret redaction test corpus and the secret-scan Gate; Harness Accounts and their concurrency limit; budgets (warn, soft, hard) and usage-window pausing; `planApproval: low_risk`; `review.require_distinct_model` for high-risk Tasks; the eval harness (`pnpm eval`) with a baseline; skills registry v1; approved learnings and the opt-in `retrospective` Stage; backup and restore commands, and scheduled retention once a human enables it; analytics pages. RBAC and separation of duties are not in scope: the human chose a single user.
+
+Order, one slice at a time: (1) redaction and secret scanning; (2) usage, accounts and budgets; (3) backup and retention; (4) Scope Grants and hooks; (5) low-risk plan approval and the distinct-model rule; (6) Tier 1, with a security review before its PR is ready; (7) evals; (8) skills and learnings; (9) analytics. Each slice has its migrations, tests, docs and a short report, and **the human reviews and merges its PR before the next starts**. Hooks, the distinct-model rule, account changes and analytics have scenario tests in their slices. Tests that need Docker or a real Harness Run say so, and **a skipped test is never a pass**.
 
 Exit tests:
-1. **E1** A soft budget limit is hit → new dispatch pauses, running work finishes per policy, and a human authorizes continuation.
-2. **E2** A simulated usage-window limit from the harness → that account pauses until reset and resumes on its own. The job is not marked failed.
-3. **E3** A redaction corpus (AWS keys, GitHub tokens, private keys, env values marked secret) → none appears in logs, artifacts, events or SSE.
-4. **E4** Tier 1: the agent attempts to read `~/.ssh` and reach a non-allowlisted host → both are denied. Tier 0 is labeled "guardrail" in the UI.
-5. **E5** `pnpm eval` produces a report and compares it to the baseline. A deliberately broken prompt template shows a regression.
-6. **E6** Backup while jobs are running → restore into a fresh directory → the runtime starts and the history is intact.
+1. **E1** A soft budget limit is hit → new dispatch pauses, running work finishes per policy, and a human authorizes continuation. Unknown usage never counts as zero. A hard limit doesn't cancel running work unless that was explicitly enabled.
+2. **E2** A simulated usage-window limit from the harness → that account pauses until reset and resumes on its own. The job is not marked failed. An interrupted review runs again on its own, without the implementation, and work never moves to API billing.
+3. **E3** A redaction corpus (AWS keys, GitHub tokens, private keys, env values marked secret) → none appears in logs, artifacts, events or SSE, or in a backup's database, artifacts, configuration or manifest (its git bundles are not covered, ADR-0083).
+4. **E4** Tier 1: the agent attempts to read `~/.ssh` and reach a non-allowlisted host → both are denied, while an allowed host still works. Verification can't reuse files the agent changed, and losing Docker never causes a fallback to Tier 0. Tier 0 is labeled "guardrail" in the UI. Runs the FakeHarness in real containers, so it needs Docker; the gate needs a recorded run.
+5. **E5** `[real]` (each run needs the human's approval; the FakeHarness tests only the machinery) `pnpm eval` produces a report and compares it to the baseline. A deliberately broken prompt template shows a regression.
+6. **E6** Backup while jobs are running → restore into a fresh directory → the runtime starts and the history is intact. It is in Restore Hold: nothing runs and nothing outside the factory changes, and old Approvals for external actions can't be used.
+7. **E7** A secret in any commit a Job adds, even one deleted later, blocks approval and every factory push. Commits already in the remote base don't count. For one already pushed, the human is told to rotate it.
+8. **E8** An exact Scope Grant lets its Task change that path and no other. A general grant never includes a Sensitive Path, an agent can't decide one, and a stale or overlapping one is refused. The Plan doesn't change.
+9. **E9** An unapproved or out-of-scope skill or learning never reaches a packet. A Job's versions stay frozen, and a Review Packet never includes them. A failed retrospective can't change the Job or delay Delivery.
+10. **E10** Retention deletes nothing before a human previews and enables it, keeps protected records, and can resume after a crash.
+11. **E11** A low LLM risk rating alone can't skip plan approval under `planApproval: low_risk`.
 
 ## Phase F — Later (each one needs explicit human go-ahead)
 
-Deployment and release management; additional harness adapters (Codex, OpenCode, Gemini CLI); Linear, Jira and Slack; webhooks or a tunnel; GitLab and Bitbucket; Postgres and remote runners; a visual workflow designer; scheduled autonomous mode; incident recipes; the `auto_if_low_risk_and_green` Merge Policy and the Controlled autonomy preset that needs it; re-snapshotting a Job (a human re-freezes its Effective Configuration), which needs a design for Jobs already running.
+Deployment and release management; additional harness adapters (Codex, OpenCode, Gemini CLI); Linear, Jira and Slack; webhooks or a tunnel; GitLab and Bitbucket; Postgres and remote runners; a visual workflow designer; scheduled autonomous mode; incident recipes; the `auto_if_low_risk_and_green` Merge Policy and the Controlled autonomy preset that needs it; re-snapshotting a Job (a human re-freezes its Effective Configuration), which needs a design for Jobs already running; the `bug` Recipe, which needs a design for a Task that adds a failing test on purpose; the other extra and custom Recipes, configurable Roles and the `design` Stage; readiness scores, duplicate detection and attachments; Inbox escalation and the 24-hour reminder; custom container images, other languages, private registries that need a login, services outside the container, and shared read-only caches in Tier 1; scheduled, encrypted or remote backups, and automatic deletion of backups.
 
 ---
 

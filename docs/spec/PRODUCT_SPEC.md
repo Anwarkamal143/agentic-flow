@@ -5,7 +5,7 @@
 Every requirement is tagged:
 - **[MVP]**: built in Phases A–C
 - **[v1]**: built in Phases D–E
-- **[Later]**: not built; leave an interface or extension point only
+- **[Later]**: Phase F, each with its own go-ahead; not built; leave an interface or extension point only
 
 ---
 
@@ -39,8 +39,8 @@ Non-goals for the first release: hosted multi-tenant SaaS, a visual workflow edi
 | Evidence | A verdict on a criterion or gate, tied to `(head_sha, base_sha)` | MVP |
 | Approval | A question or authorization request waiting for a human | MVP |
 | Harness (agent) | An executable coding tool (Claude Code, Fake) | MVP |
-| Role | A responsibility (developer, reviewer, …) mapped to a harness and model | MVP (fixed set) / v1 (configurable) |
-| Recipe | A versioned workflow definition | MVP (built-in YAML) / v1 (custom) |
+| Role | A responsibility (developer, reviewer, …) mapped to a harness and model | MVP (fixed set) / Later (configurable) |
+| Recipe | A versioned workflow definition | MVP (built in) / Later (custom) |
 | Skill | Reusable instructions loaded per task | v1 |
 | Pull request | A delivery unit per repo per job | MVP (Phase C) |
 | Organization, User | Ownership and identity | v1 |
@@ -56,9 +56,9 @@ Stages have **IDs**. A recipe picks a subset and their order.
 | `triage` | Validity, type, risk, repo scope; may **reject** | triage role (LLM) | triage artifact | MVP |
 | `discovery` | Bounded inspection of the relevant repos | researcher | discovery report + file map | MVP |
 | `specification` | Testable spec with `AC-xx` criteria | spec role | spec artifact + `acceptance_criteria` rows | MVP |
-| `design` | Architecture fit, contracts, trade-offs (skipped for low risk) | architect | design artifact | v1 |
+| `design` | Architecture fit, contracts, trade-offs (skipped for low risk) | architect | design artifact | Later |
 | `planning` | Task DAG with scopes, dependencies and verification commands | planner | plan artifact + tasks | MVP |
-| `plan_approval` | Human approves, edits, rejects or replans (policy may skip it for low risk) | human | approval decision | MVP |
+| `plan_approval` | Human approves, edits, rejects or replans (opt-in `low_risk` may skip it, only when code's own checks pass, ADR-0085) | human | approval decision | MVP |
 | `execution` | Schedule and run tasks: implement → verify → review per task | scheduler + roles | attempts, evidence, reviews | MVP |
 | `integration` | Merge approved task branches into the job branch, then re-verify | integration role | integration evidence | MVP (Phase C) |
 | `integration_review` | Fresh-session review of the whole integrated change against the full Specification. Catches problems between tasks. Skipped for single-task jobs where integration changed nothing. | reviewer | review artifact on the integration-branch SHA | MVP (Phase C) |
@@ -67,7 +67,7 @@ Stages have **IDs**. A recipe picks a subset and their order.
 | `merge` | Perform the authorized merge | system | merge record | MVP (Phase C) |
 | `deploy_*` | Deploy approval, deploy, production verification | release role / human | release record | Later |
 | `closure` | Delivery report and tracker update | system | report artifact | MVP |
-| `retrospective` | Proposed learnings, which need approval before reuse | observer | learnings (proposed) | v1 |
+| `retrospective` | Proposed learnings, which need approval before reuse | observer | learnings (proposed) | v1 (Phase E: off by default, a follow-up after the Job ends, ADR-0084) |
 
 Documentation updates happen **inside execution** and ship in the PR, not after merge.
 
@@ -84,14 +84,14 @@ Routing rules:
 | Recipe | Stages | Tag |
 |---|---|---|
 | `feature` | intake, triage, discovery, specification, [design if risk ≥ medium], planning, plan_approval, execution, integration, integration_review, pull_request, merge_approval, merge, closure | MVP |
-| `bug` | Same as feature. Specification must include **reproduction steps** and a failing **regression test** task that comes before the fix task. | MVP |
-| `docs` | intake, triage, planning, execution, pull_request, merge_approval, merge, closure (no design, single task allowed) | v1 |
-| `refactor`, `dependency_upgrade`, `security_fix`, `qa_existing` | variants | v1 |
+| `bug` | Same as feature. Specification must include **reproduction steps** and a failing **regression test** task that comes before the fix task. | Later (Phase F: **not available yet**; bug fixes use `feature`, which doesn't enforce these steps) |
+| `docs` | intake, triage, planning, execution, pull_request, merge_approval, merge, closure (no design, single task allowed) | Later |
+| `refactor`, `dependency_upgrade`, `security_fix`, `qa_existing` | variants | Later |
 | `incident`, `performance` | | Later |
 
 ## 5. Intake [MVP: dashboard + CLI; v1: GitHub Issues; Later: Linear, Jira, webhooks, schedules]
 
-Fields: title (required), description (required), project (required, or inferred if there is only one), repositories (optional; triage proposes them), type, priority, acceptance criteria (optional), attachments (v1), and links.
+Fields: title (required), description (required), project (required, or inferred if there is only one), repositories (optional; triage proposes them), type, priority, acceptance criteria (optional), attachments (Later), and links.
 
 **The clarification engine** sorts each open question into one of these categories:
 
@@ -105,9 +105,9 @@ Fields: title (required), description (required), project (required, or inferred
 
 Questions are asked one at a time (or as one tightly related batch), each with options and a recommended default.
 
-**The readiness score** [v1] is advisory only. The mandatory conditions for leaving `specification` are separate and checked in code: at least one mandatory AC, every task has a repo, and every mandatory AC is mapped to at least one verification approach.
+**The readiness score** [Later] is advisory only. The mandatory conditions for leaving `specification` are separate and checked in code: at least one mandatory AC, every task has a repo, and every mandatory AC is mapped to at least one verification approach.
 
-**Duplicate detection** [v1] is advisory only and shown during triage.
+**Duplicate detection** [Later] is advisory only and shown during triage.
 
 ## 6. Specification format [MVP]
 
@@ -141,7 +141,7 @@ QA verdicts per acceptance criterion: `pass | fail | blocked | not_tested | not_
 Review covers two axes: (A) engineering standards and (B) spec compliance. Findings have a severity of critical, high, medium, low or info. Critical and high findings block by default.
 
 The developer contract (it goes into the prompt template and is enforced where possible):
-- Stay within scope. Request a scope change through `scope_change_request` instead of editing outside it.
+- Stay within scope. Request a scope change through `scope_change_request` instead of editing outside it. [Phase E] It opens a `scope_change` Approval, separate from any Question; a human may record a Scope Grant, and the Plan doesn't change (ADR-0081).
 - Never remove tests, loosen types, or disable checks to get green results.
 - Never claim results it didn't produce. The factory re-runs everything anyway.
 
@@ -160,9 +160,9 @@ Deploy is a separate lifecycle and never implied by a merge [Later]. The factory
 
 ## 10. Human approval inbox [MVP]
 
-One inbox. Each item shows: job, project, repo, stage, requesting actor, the question or action, why it's needed, the options, the recommended option, the risks, the evidence links, and its expiry behavior. Actions: approve, reject, request changes, answer, defer (and undo it), and cancel the job. Escalation is v1.
+One inbox. Each item shows: job, project, repo, stage, requesting actor, the question or action, why it's needed, the options, the recommended option, the risks, the evidence links, and its expiry behavior. Actions: approve, reject, request changes, answer, defer (and undo it), and cancel the job. Escalation is Later.
 
-Items in Phase B: execution Questions (one per Attempt, batching its questions; agent-proposed options are labelled as such), plan approvals, spec-change approvals, Blocker approvals with fixed options (ARCHITECTURE §8.1), and the cleanup approval after a cancel. Items stay pending; the 24 h reminder is v1. Every decision names the item's version and subject, so a decision on stale data or a replaced Plan is refused.
+Items in Phase B: execution Questions (one per Attempt, batching its questions; agent-proposed options are labelled as such), plan approvals, spec-change approvals, Blocker approvals with fixed options (ARCHITECTURE §8.1), and the cleanup approval after a cancel. Items stay pending; the 24 h reminder is Later. Every decision names the item's version and subject, so a decision on stale data or a replaced Plan is refused.
 
 Approvals pause the work durably (no agent process stays alive). They never auto-approve.
 
@@ -183,7 +183,7 @@ Approvals pause the work durably (no agent process stays alive). They never auto
 
 UI standards: light and dark themes, keyboard navigation, accessible controls, empty/loading/error states on every page, and live updates through SSE with replay after a refresh. **Mocked or unavailable data is labeled visibly** (for example "cost: unknown (subscription)").
 
-Agent analytics never rank agents on raw counts. They show sample size and mark low-sample results as insufficient data.
+Agent analytics never rank agents on raw counts. They show sample size and mark low-sample results as insufficient data: fewer than 10 finished items. [Phase E] The two read-only pages (Analytics; Usage and budgets) can be filtered by project, repository and date, and define every metric. Cycle time is a median and a 90th percentile, with waits on a human and on capacity listed separately. Failed and cancelled work stays visible. Actual, estimated and unknown usage are never added into one exact-looking total, and eval results are never included.
 
 ## 12. Cancellation and cleanup [MVP]
 
@@ -201,19 +201,25 @@ Repository profiles **never modify** existing `CLAUDE.md` or `AGENTS.md`. The fa
 
 ## 14. Skills [v1]
 
-Skills are versioned folders containing `SKILL.md` with frontmatter: name, version, triggers, roles, compatible harnesses, and whether it is interactive. They are selected per task by job type, task role, detected tech and risk. Only the selected skills load. **Interactive skills are never loaded into unattended runs.** Every skill ships at least one eval case (see §16).
+Skills are versioned folders containing `SKILL.md` with frontmatter: name, version, triggers, roles, compatible harnesses, and whether it is interactive. They are selected per task by job type, task role, detected tech and risk. Only the selected skills load. **Interactive skills are never loaded into unattended runs.** Every skill ships at least one eval case (see §16). [Phase E] They are text only, built in or installed by a human from a local folder, and frozen per Job. They go only in the developer's packet and never grant a permission (ADR-0084).
 
 ## 15. Knowledge and learnings [v1]
 
-Context sources: the repo profile, existing instruction files, specs and ADRs from earlier jobs, and **approved** learnings. Retrospective learnings are *proposed* and only become retrievable after a human approves them. This protects against poisoning from injected issue or PR text. Every context item injected into a packet is listed, which keeps it traceable.
+Context sources: the repo profile, existing instruction files, specs and ADRs from earlier jobs, and **approved** learnings. Retrospective learnings are *proposed* and only become retrievable after a human approves them. This protects against poisoning from injected issue or PR text. Every context item injected into a packet is listed, which keeps it traceable. [Phase E] A learning covers one repository or its project, goes only to the planner and developer of Jobs created after its approval, and never grants a permission. The `retrospective` is off by default for each project (ADR-0084).
 
 ## 16. Factory quality evaluation [v1]
 
-A benchmark suite of 10–20 small tasks on the fixture repos, with known-good acceptance tests. `pnpm eval` runs it with the real harness and reports the pass rate, attempts per task, review-finding counts, duration and usage. Run it whenever prompt templates, skills or routing rules change, and compare against the stored baseline. A regression of more than 10% in pass rate blocks the change.
+A benchmark suite of 10–20 small tasks on the fixture repos, with known-good acceptance tests. `pnpm eval` runs it with the real harness and reports the pass rate, attempts per task, review-finding counts, duration and usage. Run it whenever prompt templates, skills or routing rules change, and compare against the stored baseline. A drop of **more than 10 percentage points** in the pass rate is a regression.
+
+Phase E details:
+- **Tasks:** 10 to start, all with the `feature` recipe: 3 features, 3 bug fixes, 1 refactor, and 1 each for dependent tasks, tight path limits and the built-in skill. For each, a known-good solution passes the acceptance tests, the starting point fails them, and paths are graded separately. The tests stay out of the workspace and prompts and run on the delivered commit in a fresh copy. Under Tier 0 they are **held out, not hidden**.
+- **Runs** are on demand only, never in CI, one at a time, in a temporary factory home with the normal runtime, local delivery and an explicit `planApproval: skip`. **The human approves every run** after seeing its size and limits: 12 Harness Runs for the one-task pilot (never a baseline) and 120 for each full eval; the human sets token and time limits after the pilot. Limits are checked before each Harness Run, so a run in progress can go past a token limit. A job that needs a human fails. Reaching a limit, a Usage Window, unknown usage or an infrastructure failure makes the eval **incomplete**: it can't become a baseline or prove E5, and restarting needs a new approval. Its usage is not in production budgets, and the report says so. Production work on that account should stop meanwhile, because the factory can't see usage in other homes.
+- **Comparing:** only with the same tasks, trials, model, CLI, tier and scoring. Prompt, skill and routing changes are what is tested, and are recorded. One trial proves no statistical confidence; 3 trials need approval and are compared only with a 3-trial baseline. Exit codes tell passed, regression, incomplete and incompatible apart. A human accepts a baseline with a separate command; a regression can't be accepted, and its PR shouldn't be merged. **GitHub doesn't enforce that**, so it is not a required check.
+- **E5:** the broken template leaves out the Task's objective and acceptance criteria in every implementation Attempt, Rework included. It is fixed before the first real run, and nothing is adjusted after the results. The unchanged reviewer's Findings may reveal the objective, so E5 can fail. If it does, the gate fails and the human decides what happens next. FakeHarness tests of the machinery are labelled as fake.
 
 ## 17. Budgets and usage [MVP record; v1 enforce]
 
-Budget scopes: project, job, and harness account. Policies: warn, soft limit (pause new dispatch), hard limit (pause, and cancel only when that is explicitly configured). Continuing past a limit needs human authorization. Subscription usage windows count as capacity, not budget (ARCHITECTURE §13).
+Budget scopes: project, job, and harness account. Policies: warn, soft limit (pause new dispatch), hard limit (pause, and cancel only when that is explicitly configured). Continuing past a limit needs human authorization. Subscription usage windows count as capacity, not budget (ARCHITECTURE §13). [Phase E] Off by default, with separate token and dollar limits; unknown usage is never zero, and dollar limits can't be set on a subscription account (ADR-0082).
 
 ## 18. Integrations
 

@@ -1,5 +1,7 @@
 # The question protocol: Questions during execution (Phase B, issue #42)
 
+> **Phase E design (2026-11-29, not built):** ADR-0081 replaces how a scope request is asked: a separate `scope_change` Approval.
+
 **Status:** accepted (#42, Phase B). The design is ARCHITECTURE §7 (Question rules) and §8, and the Phase B grilling's Q15/Q16 (`PROGRESS.md`). The choices below are routine and reversible. Pure rules live in `packages/domain/src/questions.ts`; the runtime side in `apps/runtime/src/questions.ts`, `execution.ts` (`askHuman`) and `inbox.ts` (`answer`).
 
 ## Who may ask

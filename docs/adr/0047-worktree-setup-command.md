@@ -1,5 +1,7 @@
 # The Worktree setup command
 
+> **Phase E design (2026-11-29, not built):** Under Tier 1 only, ADR-0078 replaces the once-per-Worktree setup and the shared caches.
+
 **Status:** accepted (spec issue 43, Phase C). The human chose option (a) on 2026-11-16 (relayed from session s-factory-e3): pull a minimal per-Repository setup command into Phase C, because C7 is a Phase C exit test. Discovering a Repository's package manager and commands stays Phase D.
 
 ## Context
