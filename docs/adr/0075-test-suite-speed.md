@@ -9,7 +9,7 @@
 ## Decision
 
 - **Workers:** `maxWorkers` is three quarters of the hardware threads (12 of 16 here). With the setup below, 12 workers were faster than 8 without failing.
-- **Runtime start:** test runtimes start with `--import tests/support/fast-resolve.mjs`. Node reads drizzle-orm's 179 KB `package.json` again for each of its modules and each import of it. The preload gives Node's own answer without the repeated reads: the median start went from 914 ms to 435 ms (interleaved measurements). The built runtime it loads is unchanged. Runtimes started by `factory start` don't use it.
+- **Runtime start** (replaced by ADR-0077: the resolver now ships in the runtime, and the preload is gone)**:** test runtimes start with `--import tests/support/fast-resolve.mjs`. Node reads drizzle-orm's 179 KB `package.json` again for each of its modules and each import of it. The preload gives Node's own answer without the repeated reads: the median start went from 914 ms to 435 ms (interleaved measurements). The built runtime it loads is unchanged. Runtimes started by `factory start` don't use it.
 - **`factory init` and the fixture generator run once per test run**, in the global setup. `initializedHome` and `tinyTsRepo` copy their output. Each home still gets its own token and workspace root, and a copied repo's git index is refreshed.
 - **Setup through the API:** `createProject` and the new `addRepository` (`tests/support/api.ts`) send the requests `factory project create` and `factory repo add --project demo --yes` send.
 - **C1's poll interval** is 250 ms, like the other GitHub scenarios. It waited up to 30 s for the default poll.

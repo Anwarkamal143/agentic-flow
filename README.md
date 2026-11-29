@@ -624,7 +624,7 @@ fixtures/       a script that generates the tiny-ts fixture repo
 scripts/        dev.mjs (pnpm dev)
 docs/
   spec/         PRODUCT_SPEC.md · ARCHITECTURE.md · ROADMAP.md
-  adr/          architecture decision records (0001–0076)
+  adr/          architecture decision records (0001–0077)
   phases/       phase reports (A.md to D.md)
   agents/       issue tracker, triage labels and domain-doc conventions for agents
 GLOSSARY.md     the domain vocabulary

@@ -19,7 +19,7 @@ import {
 import { loadavg, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { inject, onTestFinished } from 'vitest';
-import { cliEntry, fastResolve, runtimeEntry, tinyTsScript } from './paths.js';
+import { cliEntry, runtimeEntry, tinyTsScript } from './paths.js';
 
 export interface CliResult {
   code: number | null;
@@ -139,7 +139,7 @@ export async function startRuntime(
   opts?: { env?: NodeJS.ProcessEnv },
 ): Promise<RunningRuntime> {
   const h = home ?? (await initializedHome());
-  const child = spawn(process.execPath, ['--import', fastResolve, runtimeEntry], {
+  const child = spawn(process.execPath, [runtimeEntry], {
     env: { ...h.env, ...opts?.env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });

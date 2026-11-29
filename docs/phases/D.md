@@ -274,6 +274,6 @@ ADR-0049 to ADR-0053 record the design agreed with the human. ADR-0054 to ADR-00
 
 - **Fixed:** a crash-safe record of reworded commits, and of the WIP commit.
 - **Fixed:** the `human_approval` Job that stays waiting after a human merges the last unapproved PR. A scenario reproduced it first.
-- **Still open:** the intermittent "runtime did not become ready within 10s" failures. Sleep is ruled out; load fits but isn't proven. The error now says more, and the 10 s limit is unchanged.
+- **Fixed, with one thing not proven (ADR-0077):** the intermittent "runtime did not become ready within 10s" failures. The same symptom was reproduced with 48 runtimes starting at once, and the shipped runtime no longer shows it there (3.7 s). That this caused the 6 failures isn't proven. The 10 s limit is unchanged.
 - **Done:** a test of the report when re-checked Tasks fail (its wording was already right), and polling open PRs during a re-check, to record only.
 - **Done:** splitting the three large pieces of code, with no behaviour change.

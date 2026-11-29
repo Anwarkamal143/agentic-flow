@@ -1,6 +1,6 @@
 /**
- * Runtime process entry (composition root). Started in the background by
- * `factory start`, or directly by the scenario tests.
+ * The runtime's composition root. `start.ts` is the process entry that loads
+ * it, for `factory start` and for the scenario tests.
  *
  * Environment: FACTORY_HOME (default ~/.factory), FACTORY_PORT (overrides the
  * configured port; 0 picks a free one).
