@@ -81,6 +81,8 @@ export class HarnessAccountService {
           ...settings,
           maxConcurrentRuns: null,
           pauseJson: null,
+          harnessJson: null,
+          configMismatch: null,
           active: true,
           createdAt: new Date().toISOString(),
           version: 1,

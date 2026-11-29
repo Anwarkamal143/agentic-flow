@@ -12,6 +12,7 @@ import type {
   Job,
   JobUsage,
   RequestReplanInput,
+  ResumeJobInput,
   JobSummary,
   PullRequestRecord,
   Repository,
@@ -249,6 +250,18 @@ export async function jobCancel(id: string, opts: { reason: string | undefined }
       if (!conflict || attempt >= CANCEL_TRIES) throw err;
     }
   }
+}
+
+/** `factory job resume <job>`: lets a Job held by an account change use the new account (ADR-0096). */
+export async function jobResume(id: string): Promise<number> {
+  const api = client();
+  if (api === undefined) return EXIT_NOT_RUNNING;
+  const job = await getJob(api, id);
+  if (job === undefined) return 1;
+  const body: ResumeJobInput = { expectedVersion: job.version };
+  await api.json<Job>('POST', `/v1/jobs/${encodeURIComponent(id)}/resume`, { body });
+  process.stdout.write(`Job ${id} goes on, on the Harness Account active now.\n`);
+  return 0;
 }
 
 /**

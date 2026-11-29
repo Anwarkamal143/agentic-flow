@@ -167,10 +167,20 @@ export function describeUsageTotals(totals: UsageTotals): string {
  * concurrent Harness Runs are all in use. `process_unconfirmed`: an earlier
  * one's process is not proven stopped. `account_paused`: the account met a
  * limit (ADR-0094). `budget`: a Budget is at its limit, or is incomplete
- * (ADR-0095). Waiting is capacity, never a failure.
+ * (ADR-0095). `account_change_pending`, `account_mismatch` (`config.json` was
+ * edited by hand) and `job_held` (its Job waits for its resume after a change):
+ * ADR-0096. Waiting is capacity, never a failure.
  */
 export const HarnessWaitReasonSchema = z.object({
-  reason: z.enum(['account_limit', 'account_paused', 'budget', 'process_unconfirmed']),
+  reason: z.enum([
+    'account_change_pending',
+    'account_limit',
+    'account_mismatch',
+    'account_paused',
+    'budget',
+    'job_held',
+    'process_unconfirmed',
+  ]),
   detail: z.string(),
 });
 export type HarnessWaitReason = z.infer<typeof HarnessWaitReasonSchema>;

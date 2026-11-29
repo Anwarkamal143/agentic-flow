@@ -136,6 +136,8 @@ export const jobs = sqliteTable(
     workflowSnapshotJson: text('workflow_snapshot_json').notNull(),
     configSnapshotJson: text('config_snapshot_json').notNull(),
     createdBy: text('created_by').notNull(),
+    /** The account change it waits on a human's resume after (ADR-0096); no Harness Run starts meanwhile. */
+    heldByAccountChange: text('held_by_account_change'),
     createdAt: text('created_at').notNull(),
     version: integer('version').notNull(),
     /** Replans used, against `maxReplans` (ARCHITECTURE §4.7). A Plan Edit is not one (ADR-0019). */
@@ -952,6 +954,10 @@ export const harnessAccounts = sqliteTable(
     maxConcurrentRuns: integer('max_concurrent_runs'),
     /** The limit it met (`AccountPause`, ADR-0094), while it is paused. */
     pauseJson: text('pause_json'),
+    /** Its Harness settings (`HarnessConfig`), as `config.json` last had them. No credential. */
+    harnessJson: text('harness_json'),
+    /** The active account only: how `config.json` differed at the last start (ADR-0096). */
+    configMismatch: text('config_mismatch'),
     createdAt: text('created_at').notNull(),
     version: integer('version').notNull(),
   },
@@ -1057,4 +1063,37 @@ export const budgetPeriods = sqliteTable(
     warnedAt: text('warned_at'),
   },
   (t) => [primaryKey({ columns: [t.budgetId, t.period] })],
+);
+
+/**
+ * A change of the Harness Account (ADR-0096): confirmed by a human, then
+ * withdrawn, or made `active` at a start. At most one is pending.
+ */
+export const accountChanges = sqliteTable(
+  'account_changes',
+  {
+    id: text('id').primaryKey(),
+    /** `pending | withdrawn | active`. */
+    state: text('state').notNull(),
+    fromAccountId: text('from_account_id')
+      .notNull()
+      .references(() => harnessAccounts.id),
+    /** Null until it is active, for a new account. */
+    toAccountId: text('to_account_id').references(() => harnessAccounts.id),
+    toName: text('to_name').notNull(),
+    /** The Harness settings it changes to (`HarnessConfig`). No credential. */
+    harnessJson: text('harness_json').notNull(),
+    confirmedBy: text('confirmed_by').notNull(),
+    confirmedAt: text('confirmed_at').notNull(),
+    endedAt: text('ended_at'),
+    /** Why the last start didn't apply it. */
+    failedCheck: text('failed_check'),
+    /** `config.json` has its settings, or a human changed it since. Finished at the next start after a crash. */
+    configWritten: integer('config_written', { mode: 'boolean' }).notNull(),
+  },
+  (t) => [
+    uniqueIndex('account_changes_pending')
+      .on(t.state)
+      .where(sql`"state" = 'pending'`),
+  ],
 );

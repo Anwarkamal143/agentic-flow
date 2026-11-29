@@ -14,7 +14,9 @@ import {
   type Billing,
   type GitHubState,
   type Onboarding,
+  describeAccountChangeState,
   describeAccountPause,
+  type AccountChangeState,
   type AccountPause,
 } from '@factory/domain';
 import { findRuntime, RuntimeClient } from '../client.js';
@@ -32,6 +34,7 @@ interface StatusBody {
   workspaceRoot: string;
   database: { journalMode: string; migrations: number };
   harness: { id: string; version: string | null; billing: Billing | null } | null;
+  accountChange?: AccountChangeState;
   account?: { name: string; pause: AccountPause | null } | null;
   github: GitHubState;
   onboarding: Pick<Onboarding, 'steps' | 'lastCompleted' | 'next' | 'finished'>;
@@ -107,6 +110,8 @@ export async function status(opts: { json: boolean }): Promise<number> {
     process.stdout.write(JSON.stringify(body) + '\n');
     return 0;
   }
+  const change =
+    body.accountChange === undefined ? undefined : describeAccountChangeState(body.accountChange);
   process.stdout.write(
     `Runtime: ${body.state}\n` +
       `  pid:            ${String(body.pid)}\n` +
@@ -124,6 +129,7 @@ export async function status(opts: { json: boolean }): Promise<number> {
       (body.account == null
         ? ''
         : `  account:        ${body.account.name}, ${body.account.pause === null ? 'not paused' : describeAccountPause(body.account.pause)}\n`) +
+      (change === undefined ? '' : `  account change: ${change}\n`) +
       `  github:         ${describePause(body.github)}\n` +
       `  setup:          ${describeOnboarding(body.onboarding)}\n`,
   );

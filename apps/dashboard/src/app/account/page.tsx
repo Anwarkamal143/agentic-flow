@@ -1,8 +1,10 @@
 import {
   ACCOUNT_LOGIN_NOTE,
   BUDGET_OVERSHOOT_NOTE,
+  describeAccountChangeState,
   describeBudget,
   describeUsageTotals,
+  type AccountChangeState,
   type Budget,
   type HarnessAccount,
 } from '@factory/domain';
@@ -10,23 +12,30 @@ import Link from 'next/link';
 import { connection } from 'next/server';
 import { AccountPauseNotice, RuntimeUnavailableNotice } from '@/components/states';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { budgets, harnessAccounts, RuntimeUnavailable } from '@/lib/runtime';
+import { accountChange, budgets, harnessAccounts, RuntimeUnavailable } from '@/lib/runtime';
 
 export default async function AccountPage() {
   await connection();
   let accounts: HarnessAccount[];
   let limits: Budget[];
+  let change: AccountChangeState;
   try {
-    [accounts, limits] = await Promise.all([harnessAccounts(), budgets()]);
+    [accounts, limits, change] = await Promise.all([harnessAccounts(), budgets(), accountChange()]);
   } catch (err) {
     if (err instanceof RuntimeUnavailable)
       return <RuntimeUnavailableNotice message={err.message} />;
     throw err;
   }
 
+  const stopped = describeAccountChangeState(change);
   return (
     <div className="space-y-4">
       <h1 className="text-xl font-semibold">Harness Account</h1>
+      {stopped !== undefined && (
+        <p role="status" className="rounded-xl border p-5 text-sm">
+          {stopped}
+        </p>
+      )}
       <AccountPauseNotice accounts={accounts} />
       <p className="text-sm text-muted-foreground">{ACCOUNT_LOGIN_NOTE}</p>
       {accounts.length === 0 && (

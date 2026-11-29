@@ -215,6 +215,19 @@ export function writeConfig(home: FactoryHome, config: FactoryConfig): void {
   );
 }
 
+/**
+ * Replaces only `config.json`'s Harness settings (an account change, ADR-0096);
+ * everything else in it stays as it is. Renamed into place, so a crash leaves
+ * the old file or the new one.
+ */
+export function writeHarnessConfig(home: FactoryHome, harness: HarnessConfig): void {
+  const config = JSON.parse(readFileSync(home.configPath, 'utf8')) as Record<string, unknown>;
+  const next = `${home.configPath}.new`;
+  const content = { ...config, harness: HarnessConfigSchema.parse(harness) };
+  writeFileSync(next, JSON.stringify(content, null, 2) + '\n', { mode: 0o600 });
+  renameSync(next, home.configPath);
+}
+
 // ---- token ----------------------------------------------------------------
 
 /** Creates the API token. Never overwrites an existing one. */

@@ -17,6 +17,7 @@ import {
   ArtifactSchema,
   PlanViewSchema,
   PullRequestRecordSchema,
+  AccountChangeStateSchema,
   BudgetSchema,
   HarnessAccountSchema,
   JobUsageSchema,
@@ -61,6 +62,7 @@ import {
   type Job,
   type JobSummary,
   type PullRequestRecord,
+  type AccountChangeState,
   type Budget,
   type HarnessAccount,
   type JobUsage,
@@ -150,6 +152,11 @@ export function githubState(): Promise<GitHubState> {
 /** Every Harness Account and what it used (ADR-0092), the active one first. */
 export function harnessAccounts(): Promise<HarnessAccount[]> {
   return get('/v1/harness-accounts', z.array(HarnessAccountSchema));
+}
+
+/** A pending account change or a hand edit, which stops every Harness Run (ADR-0096). */
+export function accountChange(): Promise<AccountChangeState> {
+  return get('/v1/account-changes', AccountChangeStateSchema);
 }
 
 /** Every Budget and where its current period stands (ADR-0095). */

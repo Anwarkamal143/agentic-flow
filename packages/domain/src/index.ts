@@ -54,5 +54,6 @@ export * from './project-contracts.js';
 export * from './workflow.js';
 export * from './effective-config.js';
 export * from './job-api.js';
+export * from './account-change.js';
 export * from './artifacts.js';
 export * from './events.js';

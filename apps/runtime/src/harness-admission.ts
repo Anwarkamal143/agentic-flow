@@ -20,6 +20,7 @@ import {
   type HarnessWaitState,
 } from '@factory/domain';
 import { and, asc, eq, inArray, isNotNull, like } from 'drizzle-orm';
+import { changeWaitReasons } from './account-change.js';
 import { pauseOf } from './account-pause.js';
 import { nextAttemptUsesHarness } from './attempt-plan.js';
 import { budgetStops } from './budgets.js';
@@ -46,7 +47,7 @@ export function harnessWaitReasons(
   const { now, reserved } = opts;
   const account = activeAccount(tx);
   if (account === undefined) return [];
-  const reasons: HarnessWaitReason[] = [];
+  const reasons = changeWaitReasons(tx, subject.jobId);
   const open = openRuns(tx);
   const beside = open.find((r) =>
     'taskId' in subject ? r.taskId === subject.taskId : r.stageRunId === subject.stageRunId,

@@ -1,7 +1,13 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
 import { MergePolicySchema } from '@factory/domain';
-import { accountList, accountResume, accountSet } from './commands/account.js';
+import {
+  accountChange,
+  accountList,
+  accountResume,
+  accountSet,
+  accountWithdraw,
+} from './commands/account.js';
 import { activity, DEFAULT_TAIL_LINES } from './commands/activity.js';
 import { budgetList, budgetSet } from './commands/budget.js';
 import { configExport, configImport, configSet, configShow } from './commands/config.js';
@@ -21,6 +27,7 @@ import {
   jobCreateFromIssue,
   jobList,
   jobReplan,
+  jobResume,
   jobShow,
 } from './commands/job.js';
 import { logs } from './commands/logs.js';
@@ -43,6 +50,13 @@ Commands:
                                   maxConcurrentRuns (1-64, or unlimited)
   account resume <account> [--expect-version <n>]
                                   End an account's pause, once what caused it is fixed
+  account change (--to <account> | --new <name> [--billing subscription|api_key])
+                 [--from-config] [--confirm <preview>] [--json]
+                                  Preview a change of account: both accounts, the
+                                  unfinished Jobs, the Budgets and the limits; --confirm
+                                  records it, and the next restart applies it.
+                                  --from-config confirms a hand edit of config.json
+  account withdraw                Withdraw the pending change
   budget list [--json]            Show each Budget, what its period used and its limits
   budget set <job|project|account> <id|name> <tokens|usd> [--warn <n|off>]
              [--soft <n|off>] [--hard <n|off>] [--cancel-on-hard true|false]
@@ -115,6 +129,7 @@ Commands:
   job show <id> [--json]          Show a Job: status, Stages, Workflow Snapshot, config
   job cancel <id> [--reason <text>]
                                   Cancel a Job, stopping its running work
+  job resume <id>                 Let a Job go on after the Harness Account changed
   job replan <id> --feedback <text>
                                   Ask for a Replan during execution: nothing new is
                                   dispatched, planning starts once no Attempt is in
@@ -296,8 +311,18 @@ function account(args: string[]): Promise<number> {
   const { values, positionals } = parseArgs({
     args: rest,
     allowPositionals: true,
-    options: { json: { type: 'boolean' }, 'expect-version': { type: 'string' } },
+    options: {
+      json: { type: 'boolean' },
+      'expect-version': { type: 'string' },
+      to: { type: 'string' },
+      new: { type: 'string' },
+      billing: { type: 'string' },
+      'from-config': { type: 'boolean' },
+      confirm: { type: 'string' },
+    },
   });
+  if (sub === 'change' && positionals.length === 0) return accountChange(values);
+  if (sub === 'withdraw' && positionals.length === 0) return accountWithdraw();
   if (sub === 'list' && positionals.length === 0)
     return accountList({ json: values.json === true });
   const [id, key, value] = positionals;
@@ -572,6 +597,7 @@ function job(argv: string[]): Promise<number> | number {
       return jobReplan(id, { feedback: values.feedback });
     }
     case 'show':
+    case 'resume':
     case 'cancel': {
       const { values, positionals } = parseArgs({
         args,
@@ -583,6 +609,7 @@ function job(argv: string[]): Promise<number> | number {
         process.stderr.write(`factory: job ${sub} takes exactly one Job id\n\n${USAGE}`);
         return 2;
       }
+      if (sub === 'resume') return jobResume(id);
       return sub === 'show'
         ? jobShow(id, { json: values.json === true })
         : jobCancel(id, { reason: values.reason });
