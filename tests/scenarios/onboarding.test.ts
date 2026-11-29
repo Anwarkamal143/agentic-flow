@@ -276,7 +276,7 @@ describe('the onboarding wizard', () => {
 
     const page = await dash.html('/setup/verification');
     expect(text(page)).toContain('Claude Code fail');
-    expect(page).toMatch(/<button[^>]*disabled[^>]*>Finish/);
+    expect(page).toMatch(/<button[^>]* disabled=""[^>]*>Finish/);
     const finish = await next(dash, rt, 'verification');
     expect(finish.status).toBe(409);
     expect(text(finish.body)).toContain("setup can't finish while a mandatory check fails");
@@ -307,7 +307,8 @@ describe('the onboarding wizard', () => {
     const page = await dash.html('/setup/verification');
     expect(text(page)).toContain('Claude Code login warning');
     expect(text(page)).toContain('run `claude` and log in');
-    expect(page).not.toMatch(/<button[^>]*disabled[^>]*>Finish/);
+    expect(page).toMatch(/<button[^>]*>Finish/);
+    expect(page).not.toMatch(/<button[^>]* disabled=""[^>]*>Finish/);
     expect((await next(dash, rt, 'verification')).location).toBe('/setup');
     expect(await onboarding(rt)).toMatchObject({ finished: true });
   });
