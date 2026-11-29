@@ -302,6 +302,13 @@
       "when": 1795982955977,
       "tag": "0042_perfect_makkari",
       "breakpoints": true
+    },
+    {
+      "idx": 43,
+      "version": "6",
+      "when": 1795984266203,
+      "tag": "0043_polite_thena",
+      "breakpoints": true
     }
   ]
 }

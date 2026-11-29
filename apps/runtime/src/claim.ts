@@ -92,6 +92,8 @@ export interface ClaimOptions {
   globalLimit: number;
   /** Recorded as the actor of `task.claimed`. */
   actor: string;
+  /** The long-wait clock (ADR-0091); the real time when absent. */
+  now?: number;
 }
 
 /**
@@ -215,7 +217,10 @@ function claimTask(
         throw new ClaimRefused('not_ready');
       }
       const usesHarness = waiting !== undefined || nextAttemptUsesHarness(tx, task);
-      if (usesHarness && harnessWaitReasons(tx, { jobId, taskId }).length > 0) {
+      if (
+        usesHarness &&
+        harnessWaitReasons(tx, { jobId, taskId }, { now: opts.now ?? Date.now() }).length > 0
+      ) {
         throw new ClaimRefused('harness_waits');
       }
       const config = EffectiveConfigSchema.parse(JSON.parse(state.job.configSnapshotJson));
@@ -302,6 +307,8 @@ export interface ProposalClaimOptions {
   holder: string;
   /** Recorded as the actor of `stage_run.running`. */
   actor: string;
+  /** The long-wait clock (ADR-0091); the real time when absent. */
+  now?: number;
 }
 
 /** A queued proposal Stage Run moved to `running`, with its Job's Project slot. */
@@ -357,7 +364,8 @@ export function claimNextProposalStage(
           const run = state.stageRuns.find((r) => r.id === candidate.stageRunId);
           if (run?.state !== 'queued') throw new ClaimRefused('not_ready');
           const subject = { jobId: candidate.jobId, stageRunId: run.id };
-          if (harnessWaitReasons(tx, subject).length > 0) throw new ClaimRefused('harness_waits');
+          if (harnessWaitReasons(tx, subject, { now: opts.now ?? Date.now() }).length > 0)
+            throw new ClaimRefused('harness_waits');
           const projectSlot = projectSlotOf(
             takeProjectSlot(tx, {
               jobId: candidate.jobId,

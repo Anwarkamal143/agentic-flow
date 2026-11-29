@@ -31,6 +31,7 @@ import {
   type HarnessExit,
   type HarnessWaitReason,
   type HarnessWaitState,
+  limitedExitReason,
   routeFailedAttempt,
   foreignPushAdoption,
   type AttemptCause,
@@ -165,6 +166,7 @@ import {
   mergeBaseIn,
   passedAttemptOf,
 } from './base-change.js';
+import { limitOf } from './account-pause.js';
 import { FACTORY_MADE, latestAttempt, repeats } from './attempt-plan.js';
 import { parseProcess, type AttemptProcess } from './attempt-process.js';
 import { withCloneLock } from './clone-lock.js';
@@ -595,6 +597,7 @@ export class TaskScheduler {
         holder: this.holder,
         globalLimit: this.opts.globalConcurrency(),
         actor: ACTOR,
+        now: this.opts.harnessRuns.clockNow(),
       });
       if (claimed === undefined) break;
       this.opts.onCommit();
@@ -776,17 +779,19 @@ export class TaskScheduler {
           ? AttemptCauseSchema.parse(previous.cause)
           : rescan !== undefined
             ? 'rescan'
-            : previous.state === 'interrupted' || setupFailed
-              ? 'retry'
-              : previous.state === 'needs_decision'
-                ? 'answer'
-                : 'rework';
+            : repeat.continued
+              ? 'continue'
+              : previous.state === 'interrupted' || setupFailed
+                ? 'retry'
+                : previous.state === 'needs_decision'
+                  ? 'answer'
+                  : 'rework';
     const priorFindings =
       previous === undefined
         ? replaced === undefined
           ? []
           : [secretFinding(replaced, rebuildFinding(db, replaced.approvalId))]
-        : cause === 'retry' || cause === 'answer' || cause === 'rescan'
+        : cause === 'retry' || cause === 'answer' || cause === 'rescan' || cause === 'continue'
           ? TaskPacketSchema.parse(JSON.parse(previous.packetJson)).context.priorFindings
           : attemptFindings(db, previous);
     // Every question asked so far on this Task, with the human's answers (ADR-0023).
@@ -1805,7 +1810,10 @@ export class TaskScheduler {
     const wait = attempt.waitJson === null ? undefined : parseWait(attempt.waitJson);
     const from: GoOnFrom | undefined =
       wait === undefined ? undefined : { kind: 'waited', run: wait.run, rejected: wait.rejected };
-    if (attempt.state === 'running') {
+    if (attempt.state === 'running' && attempt.developerExitJson !== null) {
+      this.toVerifying(ctx, attempt.developerExitJson);
+      await this.verifyStep(ctx);
+    } else if (attempt.state === 'running') {
       await this.develop(ctx, from);
     } else if (attempt.state === 'verifying') {
       await this.verifyStep(ctx);
@@ -1982,6 +1990,7 @@ export class TaskScheduler {
     const usage =
       attempt.usageJson === null ? null : UsageSchema.parse(JSON.parse(attempt.usageJson));
     const cleanExit = developerExit?.kind === 'exited' && developerExit.code === 0;
+    const limit = limitOf(developerExit);
 
     // Trust nothing the Harness said: read the Worktree and git.
     const inspection = await inspect(path, baseSha, attemptId);
@@ -2011,6 +2020,12 @@ export class TaskScheduler {
     const stopped = await this.secretGate(ctx, inspection.headSha);
     if (stopped !== undefined) {
       outcome = stopped;
+    } else if (limit !== undefined) {
+      outcome = {
+        state: 'interrupted',
+        exitReason: limitedExitReason(limit.kind),
+        detail: `the ${harness.id} Harness Run met a limit on its account; its work is kept, and the next Attempt continues it`,
+      };
     } else if (!cleanExit) {
       outcome = {
         state: 'failed',
@@ -2487,6 +2502,7 @@ export class TaskScheduler {
       spool,
       startedAt: Date.now(),
       wallClockMs: input.wallClockMs,
+      ...(input.reprompt === undefined ? {} : { rejected: [...input.reprompt] }),
     };
     const started = await this.opts.harnessRuns.start(harness, {
       owner: { taskId: ctx.task.id, attemptId: ctx.attemptId },
@@ -2610,6 +2626,12 @@ export class TaskScheduler {
     if (process?.harnessRunId === undefined) {
       throw new Error(`Attempt ${ctx.attemptId} has no record of its Harness Run`);
     }
+    /** The same Harness Run again, if it is a review that meets a limit. */
+    const wait: HarnessWaitState = {
+      role: input.role,
+      run: input.run,
+      rejected: process.rejected,
+    };
     const { result } = await this.opts.harnessRuns.finish(harness, {
       id: process.harnessRunId,
       jobId: ctx.job.id,
@@ -2654,6 +2676,13 @@ export class TaskScheduler {
         tx.update(schema.attempts)
           .set({
             processJson: null,
+            // Saved with its end, so after a crash now a review repeats only this Harness Run,
+            // and the developer's work is kept (ADR-0094).
+            ...(limitOf(result.exit) === undefined
+              ? {}
+              : input.role === 'reviewer'
+                ? { waitJson: JSON.stringify(wait) }
+                : { developerExitJson: JSON.stringify(result.exit) }),
             ...(input.role === 'developer'
               ? {
                   usageJson: JSON.stringify(
@@ -2666,9 +2695,16 @@ export class TaskScheduler {
           })
           .where(eq(schema.attempts.id, ctx.attemptId))
           .run();
-        return { outputArtifactId: log.id, ...(outcome ?? {}) };
+        return {
+          outputArtifactId: log.id,
+          ...(limitOf(result.exit) === undefined ? outcome : { outcome: 'limited' }),
+        };
       },
     });
+    if (input.role === 'reviewer' && limitOf(result.exit) !== undefined) {
+      const subject = { jobId: ctx.job.id, taskId: ctx.task.id };
+      this.waitForHarness(ctx, wait, this.opts.harnessRuns.waitReasons(subject));
+    }
     return { result, sessionRef: started.sessionRef };
   }
 
@@ -3590,6 +3626,9 @@ function endAttempt(
   if (outcome.state === 'passed') {
     stepTask(tx, op, task, 'approved', { reason, payload });
     readyDependents(tx, op, taskId);
+  } else if (outcome.state === 'interrupted') {
+    // Neither a Retry nor Rework: the next Attempt continues the work, once the account can.
+    stepTask(tx, op, task, 'ready', { reason, payload });
   } else {
     const attempt = requireAttempt(tx, attemptId);
     const route: ReworkRoute =

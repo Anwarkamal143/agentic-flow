@@ -40,6 +40,7 @@ import {
   type Billing,
 } from '@factory/domain';
 import { GitHubPort, TokenSource } from '@factory/github';
+import { AccountPauseTimer } from './account-pause.js';
 import { HarnessAccountService } from './harness-accounts.js';
 import { HarnessRuns } from './harness-runs.js';
 import { clockFromEnv } from './clock.js';
@@ -214,7 +215,7 @@ function configuredHarness(): AgentHarness | undefined {
   }
 }
 const harness = configuredHarness();
-const accounts = new HarnessAccountService(database.db, () => {
+const accounts = new HarnessAccountService(database.db, clock, () => {
   notify();
 });
 // The account Harness Runs use (ADR-0092), created before recovery reads what was left running.
@@ -248,6 +249,13 @@ const harnessRuns = new HarnessRuns({
     notify();
   },
   log,
+});
+const accountPause = new AccountPauseTimer({
+  db: database.db,
+  clock,
+  onChange: () => {
+    notify();
+  },
 });
 /** Set once every part the runtime wakes exists. */
 let notify = (): void => undefined;
@@ -394,6 +402,7 @@ const merger = new Merger({
   log,
 });
 notify = () => {
+  accountPause.schedule();
   outbox.notify();
   scheduler.wake();
   tasks.wake();
@@ -452,6 +461,7 @@ const app = createApp({
             credentials: detection.credentials,
             billing: config.harness?.id === 'claude-code' ? config.harness.billing : null,
           },
+    account: accounts.activePause(),
     github: { pause: githubPause.state() },
     onboarding: onboarding.show(),
   }),
@@ -516,6 +526,7 @@ const server = serve({ fetch: app.fetch, hostname: RUNTIME_HOST, port: requested
   tasks.start();
   cleanup.start();
   githubPause.start();
+  accountPause.schedule();
   poller.start();
   intake.start();
   merger.start();
@@ -547,6 +558,7 @@ function shutdown(reason: string): void {
   // Ends every SSE stream; events written from here on are released at the next start.
   outbox.close();
   githubPause.close();
+  accountPause.close();
   // A Harness Run in flight is cancelled; its Stage Run is resumed at the next start.
   // So is a developer Harness Run or verification command; its Attempt is recovered at the next start.
   const stopped = Promise.all([

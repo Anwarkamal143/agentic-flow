@@ -38,6 +38,7 @@ import {
 import { and, eq, inArray } from 'drizzle-orm';
 import { z } from 'zod';
 import { claimNextProposalStage, resumeProposalSlot } from './claim.js';
+import { limitOf } from './account-pause.js';
 import type { ArtifactStore } from './artifacts.js';
 import { changeJob, readJobState, stepTask, type JobState } from './engine.js';
 import { parseWait, releasePlace, stagePlace } from './harness-admission.js';
@@ -242,6 +243,7 @@ export class StageScheduler {
     const claimed = claimNextProposalStage(this.opts.db, {
       holder: this.opts.holder,
       actor: ACTOR,
+      now: this.opts.harnessRuns.clockNow(),
     });
     if (claimed === undefined) return undefined;
     this.opts.onCommit();
@@ -417,7 +419,7 @@ export class StageScheduler {
         message: `the ${harness.id} Harness did not start: ${started.message}`,
       };
     }
-    const { judged: outcome } = await this.opts.harnessRuns.finish(harness, {
+    const { result, judged: outcome } = await this.opts.harnessRuns.finish(harness, {
       id: started.id,
       jobId: run.jobId,
       run: started.run,
@@ -434,12 +436,25 @@ export class StageScheduler {
           }),
           respec,
         ),
-      record: (_tx, _result, judged) => ({
-        outcome: judged.kind,
-        ...(judged.kind === 'invalid' ? { issues: judged.issues } : {}),
-      }),
+      record: (tx, result, judged) => {
+        if (limitOf(result.exit) !== undefined) {
+          // Saved with its end, so a crash now still repeats only this Harness Run.
+          const wait: HarnessWaitState = { role: stage.role, run: input.n, rejected };
+          tx.update(schema.stageRuns)
+            .set({ waitJson: JSON.stringify(wait) })
+            .where(eq(schema.stageRuns.id, run.id))
+            .run();
+          return { outcome: 'limited' };
+        }
+        return {
+          outcome: judged.kind,
+          ...(judged.kind === 'invalid' ? { issues: judged.issues } : {}),
+        };
+      },
     });
-    return outcome;
+    if (limitOf(result.exit) === undefined) return outcome;
+    const reasons = this.opts.harnessRuns.waitReasons({ jobId: run.jobId, stageRunId: run.id });
+    return { kind: 'waiting', reasons };
   }
 
   /** The Stage's next Harness Run can't start yet: it is queued again, at that Harness Run (ADR-0093). */

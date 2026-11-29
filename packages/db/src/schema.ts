@@ -950,6 +950,8 @@ export const harnessAccounts = sqliteTable(
     active: integer('active', { mode: 'boolean' }).notNull(),
     /** Harness Runs at once; null: unlimited. */
     maxConcurrentRuns: integer('max_concurrent_runs'),
+    /** The limit it met (`AccountPause`, ADR-0094), while it is paused. */
+    pauseJson: text('pause_json'),
     createdAt: text('created_at').notNull(),
     version: integer('version').notNull(),
   },

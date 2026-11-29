@@ -266,7 +266,8 @@ export interface RecordedRun extends ReviewedRun {
 
 /** How an Attempt ends, and what the factory's Gates found (a review's Findings are recorded with it). */
 export interface AttemptOutcome {
-  state: Extract<AttemptState, 'passed' | 'failed'>;
+  /** `interrupted`: a limit on the account ended it, and the next Attempt continues it (ADR-0094). */
+  state: Extract<AttemptState, 'passed' | 'failed' | 'interrupted'>;
   exitReason: AttemptExitReason;
   detail: string;
   findings?: AttemptFinding[];

@@ -397,6 +397,56 @@ describe('two dispatchers racing for ready Tasks', () => {
     expect(proposalRounds).toBeGreaterThan(0);
     expect(taskRounds).toBeGreaterThan(0);
   });
+
+  it(`tries exactly one Harness Run after an estimated wait, both claim paths racing, ${String(ROUNDS)} rounds`, async () => {
+    const past = new Date(Date.now() - 60_000).toISOString();
+    const pause = {
+      ...{ kind: 'usage_window', since: past, until: past },
+      ...{ estimated: true, failedTries: 0, triedRunId: null },
+    };
+    handle.db
+      .update(schema.harnessAccounts)
+      .set({ maxConcurrentRuns: null, pauseJson: JSON.stringify(pause) })
+      .run();
+    let proposalRounds = 0;
+    let taskRounds = 0;
+    for (let round = 5 * ROUNDS; round < 6 * ROUNDS; round++) {
+      const { taskIds } = seedReadyJob(handle, round, 2, { perRepository: 16, perJob: 16 });
+      const proposals = [0, 1].map((tag) =>
+        seedProposalJob(handle, round, tag, { projectId, repositoryId }),
+      );
+      const { claims, proposalClaims } = await raceAll(round, 16);
+      expect(claims.length + proposalClaims.length).toBe(1);
+      if (proposalClaims.length > 0) proposalRounds++;
+      if (claims.length > 0) taskRounds++;
+
+      releaseAll(claims);
+      finishProposals(proposalClaims);
+      handle.db
+        .delete(schema.leases)
+        .where(eq(schema.leases.resourceKind, CAPACITY_RESOURCE.account))
+        .run();
+      handle.db
+        .update(schema.tasks)
+        .set({ state: 'cancelled' })
+        .where(and(inArray(schema.tasks.id, taskIds), eq(schema.tasks.state, 'ready')))
+        .run();
+      handle.db
+        .update(schema.stageRuns)
+        .set({ state: 'cancelled' })
+        .where(
+          and(
+            inArray(
+              schema.stageRuns.id,
+              proposals.map((j) => j.stageRunId),
+            ),
+            eq(schema.stageRuns.state, 'queued'),
+          ),
+        )
+        .run();
+    }
+    expect(proposalRounds + taskRounds).toBe(ROUNDS);
+  });
 });
 
 /** A Harness Run of the account that is already running, seeded for each round. */

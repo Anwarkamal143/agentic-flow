@@ -1,9 +1,13 @@
-import type { GitHubState, JobSummary } from '@factory/domain';
+import type { GitHubState, HarnessAccount, JobSummary } from '@factory/domain';
 import Link from 'next/link';
 import { connection } from 'next/server';
 import { Repositories } from '@/components/job-sections';
 import { LiveRefresh } from '@/components/live';
-import { GitHubPauseNotice, RuntimeUnavailableNotice } from '@/components/states';
+import {
+  AccountPauseNotice,
+  GitHubPauseNotice,
+  RuntimeUnavailableNotice,
+} from '@/components/states';
 import { Badge } from '@/components/ui/badge';
 import {
   Table,
@@ -14,14 +18,15 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { formatTime, humanize, stateVariant } from '@/lib/format';
-import { githubState, listJobs, RuntimeUnavailable } from '@/lib/runtime';
+import { githubState, harnessAccounts, listJobs, RuntimeUnavailable } from '@/lib/runtime';
 
 export default async function JobsPage() {
   await connection();
   let jobs: JobSummary[];
   let github: GitHubState;
+  let accounts: HarnessAccount[];
   try {
-    [jobs, github] = await Promise.all([listJobs(), githubState()]);
+    [jobs, github, accounts] = await Promise.all([listJobs(), githubState(), harnessAccounts()]);
   } catch (err) {
     if (err instanceof RuntimeUnavailable)
       return <RuntimeUnavailableNotice message={err.message} />;
@@ -36,6 +41,7 @@ export default async function JobsPage() {
         <h1 className="text-xl font-semibold">Jobs</h1>
         <LiveRefresh />
       </div>
+      <AccountPauseNotice accounts={accounts} />
       <GitHubPauseNotice github={github} />
       {sorted.length === 0 ? (
         <p className="rounded-xl border p-5 text-sm text-muted-foreground">

@@ -206,7 +206,9 @@ describe('the limit on concurrent Harness Runs', { timeout: 120_000 }, () => {
   });
 
   /** Job one waits for its review while Job two's triage has the account's only Harness Run. */
-  async function reviewWaiting(): Promise<{ rt: RunningRuntime; one: string; two: string }> {
+  async function reviewWaiting(
+    triageMs: number,
+  ): Promise<{ rt: RunningRuntime; one: string; two: string }> {
     const triage = (delayMs: number) => ({ output: validOutput('triage'), delayMs });
     const planning = validOutput('planning') as { tasks: { verification: object[] }[] };
     planning.tasks[0]?.verification.push({ key: 'slow', command: 'slow', required: true });
@@ -214,7 +216,7 @@ describe('the limit on concurrent Harness Runs', { timeout: 120_000 }, () => {
       scriptWith({
         planning: [{ output: planning }],
         // The second response is for Job two's triage, run again after a crash.
-        triage: [triage(5_000), triage(0)],
+        triage: [triage(triageMs), triage(0)],
       }),
     );
     const repo = await registeredRepo(rt);
@@ -229,7 +231,7 @@ describe('the limit on concurrent Harness Runs', { timeout: 120_000 }, () => {
   }
 
   it('lets a review wait without a Lease, across a restart, then runs it without the implementation', async () => {
-    const { rt: before, one, two } = await reviewWaiting();
+    const { rt: before, one, two } = await reviewWaiting(5_000);
     expect(await attempts(before, one)).toMatchObject([{ cause: 'initial', state: 'in_review' }]);
     expect((await usage(before, one)).waits).toMatchObject([
       { taskKey: 'add-sum', stageId: 'execution', reasons: [{ reason: 'account_limit' }] },
@@ -256,7 +258,7 @@ describe('the limit on concurrent Harness Runs', { timeout: 120_000 }, () => {
   });
 
   it('cancels a Job whose review waits, and keeps its work', async () => {
-    const { rt, one } = await reviewWaiting();
+    const { rt, one } = await reviewWaiting(12_000);
     const cancelled = await rt.home.cli(['job', 'cancel', one]);
     expect(cancelled.code, cancelled.stderr).toBe(0);
     expect(await attempts(rt, one)).toMatchObject([{ state: 'cancelled' }]);

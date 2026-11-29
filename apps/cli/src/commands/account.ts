@@ -1,8 +1,10 @@
 import {
   ACCOUNT_LOGIN_NOTE,
+  describeAccountPause,
   describeUsageTotals,
   SetAccountInputSchema,
   type HarnessAccount,
+  type ResumeAccountInput,
 } from '@factory/domain';
 import { client } from './job.js';
 import { EXIT_NOT_RUNNING } from './lifecycle.js';
@@ -25,6 +27,7 @@ export async function accountList(opts: { json: boolean }): Promise<number> {
     `  id:       ${a.id} (version ${String(a.version)})`,
     `  harness:  ${a.harnessId}${a.billing === null ? '' : `, billing ${a.billing}`}`,
     `  runs:     ${describePlaces(a)}`,
+    ...(a.pause === null ? [] : [`  ${describeAccountPause(a.pause)}`]),
     `  usage:    ${describeUsageTotals(a.usage)}`,
   ]);
   process.stdout.write([...out, ACCOUNT_LOGIN_NOTE].join('\n') + '\n');
@@ -54,6 +57,20 @@ export async function accountSet(
   const account = await api.json<HarnessAccount>('POST', path, { body: body.data });
   process.stdout.write(
     `Harness Account ${account.id}: ${input.key} = ${input.value} (version ${String(account.version)})\n`,
+  );
+  return 0;
+}
+
+/** `factory account resume <account id>`: ends its pause, once the human fixed what caused it. */
+export async function accountResume(id: string, expectVersion?: number): Promise<number> {
+  const api = client();
+  if (api === undefined) return EXIT_NOT_RUNNING;
+  const body: ResumeAccountInput =
+    expectVersion === undefined ? {} : { expectedVersion: expectVersion };
+  const path = `/v1/harness-accounts/${encodeURIComponent(id)}/resume`;
+  const account = await api.json<HarnessAccount>('POST', path, { body });
+  process.stdout.write(
+    `Harness Account ${account.id} is resumed (version ${String(account.version)}). If its limit still holds, it is paused again.\n`,
   );
   return 0;
 }

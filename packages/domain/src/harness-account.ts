@@ -5,6 +5,7 @@
  * by the credentials. Pure rules and the API's shapes.
  */
 import { z } from 'zod';
+import { AccountPauseSchema } from './account-pause.js';
 import { BillingSchema, CostTagSchema, type Billing } from './billing.js';
 import { UsageTagSchema } from './execution.js';
 import { HarnessExitSchema } from './logs.js';
@@ -164,10 +165,11 @@ export function describeUsageTotals(totals: UsageTotals): string {
 /**
  * Why a Harness Run can't start now (ADR-0093). `account_limit`: the account's
  * concurrent Harness Runs are all in use. `process_unconfirmed`: an earlier
- * one's process is not proven stopped. Waiting is capacity, never a failure.
+ * one's process is not proven stopped. `account_paused`: the account met a
+ * limit (ADR-0094). Waiting is capacity, never a failure.
  */
 export const HarnessWaitReasonSchema = z.object({
-  reason: z.enum(['account_limit', 'process_unconfirmed']),
+  reason: z.enum(['account_limit', 'account_paused', 'process_unconfirmed']),
   detail: z.string(),
 });
 export type HarnessWaitReason = z.infer<typeof HarnessWaitReasonSchema>;
@@ -221,6 +223,8 @@ export const HarnessAccountSchema = z.object({
   maxConcurrentRuns: z.number().int().nullable(),
   /** Harness Runs in use now: running, not proven stopped, or about to start. */
   runsInUse: z.number().int(),
+  /** The limit the account met, while it is paused. */
+  pause: AccountPauseSchema.nullable(),
   version: z.number().int(),
   createdAt: z.string(),
   usage: UsageTotalsSchema,
@@ -246,3 +250,9 @@ export const SetAccountInputSchema = z.discriminatedUnion('key', [
     .strict(),
 ]);
 export type SetAccountInput = z.infer<typeof SetAccountInputSchema>;
+
+/** `POST /v1/harness-accounts/:id/resume`: a human ends the account's pause. */
+export const ResumeAccountInputSchema = z
+  .object({ expectedVersion: z.number().int().min(1).optional() })
+  .strict();
+export type ResumeAccountInput = z.infer<typeof ResumeAccountInputSchema>;

@@ -16,6 +16,10 @@
  *     { output }                 the final result text is the JSON of `output`
  *     { steps, result }          developer: write/commit steps, then the Task Result file
  *     { error: { subtype, errors, exitCode } }   a failed Harness Run
+ *     { say }                    prints this text as the agent's, besides anything else
+ *     { limit: rate_limit_info } after its steps, a `rate_limit_event` with this, then the run fails with the
+ *                                structured error `rate_limit`
+ *     { apiError: { error, status } }   the run fails with this structured error and API status
  *     { hang: true }             starts a child `sleep` (its pid recorded) and never ends
  *     { printEnv: [names] }      puts those environment variables' values in the final text (a leak, for redaction checks)
  *   apiKeySource   what the `init` event reports as the credential (as Claude Code 2.1.x does):
@@ -121,6 +125,13 @@ if (response.hang === true) {
   setInterval(() => undefined, 1_000);
 } else {
   record({});
+  if (response.say !== undefined) {
+    emit({
+      type: 'assistant',
+      parent_tool_use_id: null,
+      message: { content: [{ type: 'text', text: response.say }] },
+    });
+  }
   if (response.error !== undefined) {
     emit({
       type: 'result',
@@ -148,6 +159,30 @@ if (response.hang === true) {
       git(['add', '--all']);
       git(['commit', '--quiet', '--no-verify', '--no-gpg-sign', '--message', step.commit]);
     }
+  }
+  const apiError =
+    response.apiError ??
+    (response.limit === undefined ? undefined : { error: 'rate_limit', status: 429 });
+  if (apiError !== undefined) {
+    if (response.limit !== undefined) {
+      emit({ type: 'rate_limit_event', rate_limit_info: response.limit, session_id: sessionId });
+    }
+    emit({
+      type: 'assistant',
+      error: apiError.error,
+      parent_tool_use_id: null,
+      message: { content: [{ type: 'text', text: 'API Error' }] },
+      session_id: sessionId,
+    });
+    emit({
+      type: 'result',
+      subtype: 'success',
+      is_error: true,
+      api_error_status: apiError.status,
+      result: 'API Error',
+      session_id: sessionId,
+    });
+    process.exit(1);
   }
   if (response.result !== undefined) {
     const path = join(process.cwd(), '.factory/result.json');

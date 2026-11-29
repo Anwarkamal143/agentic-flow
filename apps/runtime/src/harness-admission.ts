@@ -11,12 +11,16 @@ import { schema, type FactoryDb, type Tx } from '@factory/db';
 import {
   accountRoom,
   CAPACITY_RESOURCE,
+  describeAccountPause,
   HarnessWaitStateSchema,
+  pauseAdmission,
+  type AccountPause,
   type HarnessWait,
   type HarnessWaitReason,
   type HarnessWaitState,
 } from '@factory/domain';
 import { and, asc, eq, inArray, isNotNull, like } from 'drizzle-orm';
+import { pauseOf } from './account-pause.js';
 import { nextAttemptUsesHarness } from './attempt-plan.js';
 import { activeAccount, openRuns } from './harness-accounts.js';
 import { newId } from './ids.js';
@@ -31,13 +35,14 @@ const KIND = CAPACITY_RESOURCE.account;
 /**
  * Why a Harness Run for `subject` can't start now; empty when it may. Call in
  * the transaction that then starts it or reserves its place. `reserved`: the
- * lease id its claim reserved a place under.
+ * lease id its claim reserved a place under. `now`: the long-wait clock (ADR-0091).
  */
 export function harnessWaitReasons(
   tx: Tx | FactoryDb,
   subject: HarnessSubject,
-  reserved?: string,
+  opts: { now: number; reserved?: string | undefined },
 ): HarnessWaitReason[] {
+  const { now, reserved } = opts;
   const account = activeAccount(tx);
   if (account === undefined) return [];
   const reasons: HarnessWaitReason[] = [];
@@ -53,6 +58,13 @@ export function harnessWaitReasons(
   }
   const tokens = reservedPlaces(tx, account.id);
   const held = reserved !== undefined && tokens.includes(reserved);
+  const pause = pauseOf(account);
+  if (pause !== null && admission(pause, { now, held, tokens: tokens.length, open }) === 'paused') {
+    reasons.push({
+      reason: 'account_paused',
+      detail: `${account.name} is ${describeAccountPause(pause)}`,
+    });
+  }
   const room = accountRoom({
     limit: account.maxConcurrentRuns,
     inUse: open.filter((r) => r.accountId === account.id).length + tokens.length,
@@ -64,6 +76,17 @@ export function harnessWaitReasons(
     });
   }
   return reasons;
+}
+
+function admission(
+  pause: AccountPause,
+  at: { now: number; held: boolean; tokens: number; open: readonly { id: string }[] },
+): ReturnType<typeof pauseAdmission> {
+  return pauseAdmission(pause, at.now, {
+    reserved: at.held,
+    otherPlaces: at.tokens - (at.held ? 1 : 0),
+    trying: at.open.some((r) => r.id === pause.triedRunId),
+  });
 }
 
 /** Reserves a place in the account under `leaseId`, in the claim's transaction. */
@@ -128,13 +151,13 @@ export function parseWait(json: string): HarnessWaitState {
 }
 
 /** What in a Job waits for a Harness Run, and why, worked out now. */
-export function jobHarnessWaits(db: FactoryDb, jobId: string): HarnessWait[] {
+export function jobHarnessWaits(db: FactoryDb, jobId: string, now: number): HarnessWait[] {
   const waits: HarnessWait[] = [];
   const add = (
     subject: HarnessSubject,
     what: { stageId: string; taskId: string | null; taskKey: string | null },
   ) => {
-    const reasons = harnessWaitReasons(db, subject);
+    const reasons = harnessWaitReasons(db, subject, { now });
     if (reasons.length > 0) waits.push({ ...what, reasons });
   };
   const stages = db

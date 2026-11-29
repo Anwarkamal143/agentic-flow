@@ -88,6 +88,20 @@ export async function recoverTasks(opts: RecoveryOptions): Promise<Resumption[]>
       continue;
     }
 
+    if (
+      attempt.state === 'running' &&
+      attempt.processJson === null &&
+      attempt.developerExitJson !== null &&
+      !cancelled
+    ) {
+      // Its developer ended on a limit, which was recorded: it goes on to keep that work
+      // (ADR-0094). Not a Retry.
+      const { portBase } = requireWorktree(db, attempt.worktreeId);
+      takeOverLeases(db, opts.holder, task.id, attempt.id, portBase);
+      resumptions.push({ kind: 'resume', from: 'verification', attemptId: attempt.id });
+      continue;
+    }
+
     const recorded = attempt.processJson === null ? undefined : parseProcess(attempt.processJson);
     const spool = recorded === undefined ? undefined : inspectSpool(recorded.spool);
     let process: RecoveredProcess = spool?.state ?? 'none';

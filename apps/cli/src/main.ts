@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
 import { MergePolicySchema } from '@factory/domain';
-import { accountList, accountSet } from './commands/account.js';
+import { accountList, accountResume, accountSet } from './commands/account.js';
 import { activity, DEFAULT_TAIL_LINES } from './commands/activity.js';
 import { configExport, configImport, configSet, configShow } from './commands/config.js';
 import { doctor } from './commands/doctor.js';
@@ -40,6 +40,8 @@ Commands:
   account set <account> <key> <value> [--expect-version <n>]
                                   Change one Harness Account setting: name, or
                                   maxConcurrentRuns (1-64, or unlimited)
+  account resume <account> [--expect-version <n>]
+                                  End an account's pause, once what caused it is fixed
   config show [--json]            Show the Factory Level (factory-wide configuration):
                                   its version, each key's value and source
   config set <key> <value> [--expect-version <n>]
@@ -282,8 +284,16 @@ function account(args: string[]): Promise<number> {
       ...(version === undefined ? {} : { expectVersion: Number(version) }),
     });
   }
+  if (
+    sub === 'resume' &&
+    positionals.length === 1 &&
+    id !== undefined &&
+    (version === undefined || /^[1-9]\d*$/.test(version))
+  ) {
+    return accountResume(id, version === undefined ? undefined : Number(version));
+  }
   process.stderr.write(
-    `factory: usage: account list | account set <account> <key> <value>\n\n${USAGE}`,
+    `factory: usage: account list | account set <account> <key> <value> | account resume <account>\n\n${USAGE}`,
   );
   return Promise.resolve(2);
 }

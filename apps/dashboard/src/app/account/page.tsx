@@ -1,6 +1,6 @@
 import { ACCOUNT_LOGIN_NOTE, describeUsageTotals, type HarnessAccount } from '@factory/domain';
 import { connection } from 'next/server';
-import { RuntimeUnavailableNotice } from '@/components/states';
+import { AccountPauseNotice, RuntimeUnavailableNotice } from '@/components/states';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { harnessAccounts, RuntimeUnavailable } from '@/lib/runtime';
 
@@ -18,6 +18,7 @@ export default async function AccountPage() {
   return (
     <div className="space-y-4">
       <h1 className="text-xl font-semibold">Harness Account</h1>
+      <AccountPauseNotice accounts={accounts} />
       <p className="text-sm text-muted-foreground">{ACCOUNT_LOGIN_NOTE}</p>
       {accounts.length === 0 && (
         <p className="rounded-xl border p-5 text-sm text-muted-foreground">

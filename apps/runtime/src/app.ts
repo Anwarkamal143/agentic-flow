@@ -12,6 +12,7 @@ import {
   InspectRepositoryInputSchema,
   CreateProjectInputSchema,
   ProjectConfigSchema,
+  ResumeAccountInputSchema,
   SetAccountInputSchema,
   SetFactoryConfigInputSchema,
   ImportConfigInputSchema,
@@ -22,6 +23,7 @@ import {
   SetIntakeLabelInputSchema,
   CreateJobFromIssueInputSchema,
   type CreateJobFromIssueInput,
+  type AccountPause,
   type ApiError,
   type Billing,
   type GitHubState,
@@ -73,6 +75,8 @@ export interface RuntimeStatus {
     /** Claude Code's billing (ADR-0015); `null` for a Harness without one. */
     billing: Billing | null;
   } | null;
+  /** The active Harness Account and its pause, if any (ADR-0094); `null` before a Harness is configured. */
+  account: { id: string; name: string; pause: AccountPause | null } | null;
   /** The GitHub-wide state: the rate-limit pause in force, if any (ADR-0045). */
   github: GitHubState;
   /** The onboarding wizard's progress (ADR-0074). */
@@ -151,6 +155,10 @@ export function createApp(deps: AppDeps): Hono {
   app.post('/v1/harness-accounts/:id/set', async (c) => {
     const input = await parseBody(c, SetAccountInputSchema);
     return c.json(deps.accounts.set(c.req.param('id'), input, OPERATOR));
+  });
+  app.post('/v1/harness-accounts/:id/resume', async (c) => {
+    const input = await parseBody(c, ResumeAccountInputSchema);
+    return c.json(deps.accounts.resume(c.req.param('id'), input, OPERATOR));
   });
   app.get('/v1/harness-accounts/:id/audit', (c) => c.json(deps.accounts.audit(c.req.param('id'))));
 

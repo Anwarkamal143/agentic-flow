@@ -13,15 +13,19 @@ import {
   HarnessRunStateSchema,
   OPEN_HARNESS_RUN_STATES,
   usageTotals,
+  type AccountPause,
   type AccountSettings,
   type AuditEntry,
   type HarnessAccount,
   type HarnessRunRecord,
   type JobUsage,
+  type ResumeAccountInput,
   type SetAccountInput,
 } from '@factory/domain';
 import { and, asc, eq, inArray, isNotNull, sql } from 'drizzle-orm';
+import { pauseOf } from './account-pause.js';
 import { parseProcess } from './attempt-process.js';
+import type { Clock } from './clock.js';
 import { ApiFailure } from './errors.js';
 import { jobHarnessWaits, placesInUse } from './harness-admission.js';
 import { newId } from './ids.js';
@@ -57,6 +61,7 @@ export function requireActiveAccount(db: FactoryDb | Tx): AccountRow {
 export class HarnessAccountService {
   constructor(
     private readonly db: FactoryDb,
+    private readonly clock: Clock,
     private readonly onCommit: () => void,
   ) {}
 
@@ -75,6 +80,7 @@ export class HarnessAccountService {
           name: defaultAccountName(settings),
           ...settings,
           maxConcurrentRuns: null,
+          pauseJson: null,
           active: true,
           createdAt: new Date().toISOString(),
           version: 1,
@@ -102,24 +108,52 @@ export class HarnessAccountService {
       .map((row) => this.show(row));
   }
 
+  /** The active account and its pause, for `status`. */
+  activePause(): { id: string; name: string; pause: AccountPause | null } | null {
+    const row = activeAccount(this.db);
+    return row === undefined ? null : { id: row.id, name: row.name, pause: pauseOf(row) };
+  }
+
   set(id: string, input: SetAccountInput, actor: string): HarnessAccount {
+    return this.change(id, input.expectedVersion, actor, 'harness_account.set', () => ({
+      [input.key]: input.value,
+    }));
+  }
+
+  /** A human ends the account's pause; if the limit still holds, the next Harness Run pauses it again. */
+  resume(id: string, input: ResumeAccountInput, actor: string): HarnessAccount {
+    return this.change(id, input.expectedVersion, actor, 'harness_account.resumed', (before) => {
+      if (before.pauseJson === null) {
+        throw new ApiFailure(409, 'not_paused', `Harness Account ${id} is not paused`);
+      }
+      return { pauseJson: null };
+    });
+  }
+
+  private change(
+    id: string,
+    expectedVersion: number | undefined,
+    actor: string,
+    action: string,
+    values: (before: AccountRow) => Partial<AccountRow>,
+  ): HarnessAccount {
     const updated = this.db.transaction(
       (tx) => {
         const before = requireAccount(tx, id);
-        if (input.expectedVersion !== undefined && input.expectedVersion !== before.version) {
+        if (expectedVersion !== undefined && expectedVersion !== before.version) {
           throw new ApiFailure(
             409,
             'version_conflict',
-            `Harness Account ${id} is at version ${String(before.version)}, not ${String(input.expectedVersion)}`,
+            `Harness Account ${id} is at version ${String(before.version)}, not ${String(expectedVersion)}`,
           );
         }
         const after: AccountRow = {
           ...before,
-          [input.key]: input.value,
+          ...values(before),
           version: before.version + 1,
         };
         tx.update(schema.harnessAccounts).set(after).where(eq(schema.harnessAccounts.id, id)).run();
-        record(tx, { actor, action: 'harness_account.set', before, after });
+        record(tx, { actor, action, before, after });
         return after;
       },
       { behavior: 'immediate' },
@@ -155,7 +189,11 @@ export class HarnessAccountService {
       .orderBy(asc(sql`"harness_runs"."rowid"`))
       .all()
       .map(toRecord);
-    return { runs, totals: usageTotals(runs), waits: jobHarnessWaits(this.db, jobId) };
+    return {
+      runs,
+      totals: usageTotals(runs),
+      waits: jobHarnessWaits(this.db, jobId, this.clock.now()),
+    };
   }
 
   private show(row: AccountRow): HarnessAccount {
@@ -168,6 +206,7 @@ export class HarnessAccountService {
       ...row,
       billing: row.billing === null ? null : BillingSchema.parse(row.billing),
       runsInUse: placesInUse(this.db, row.id),
+      pause: pauseOf(row),
       usage: usageTotals(
         runs.map((r) => ({ state: HarnessRunStateSchema.parse(r.state), usage: r })),
       ),

@@ -52,6 +52,7 @@ import {
   harnessRunCost,
   toolsOf,
   type Billing,
+  type HarnessLimit,
   type ModelTokens,
   type PriceTable,
   type ToolPolicy,
@@ -339,11 +340,13 @@ function rawResult(e: GuardedExit, wallClockMs: number, costing: Costing): Harne
     };
   }
   const code = e.code ?? 128;
+  const limit = limitOf(stream);
   const failed = (reason: string): HarnessRawResult => ({
     exit: {
       kind: 'exited',
       code: code === 0 ? 1 : code,
       reason: cut(reason),
+      ...(limit === undefined ? {} : { limit }),
     } satisfies HarnessExit,
     output: e.output,
     usage,
@@ -461,6 +464,26 @@ const InitEventSchema = z.looseObject({
   apiKeySource: z.string().optional(),
 });
 
+/**
+ * The account's limits, as Claude Code 2.1.332 declares them. `resetsAt` is in
+ * seconds. `rejected` doesn't by itself mean that the Harness Run failed.
+ */
+const RateLimitEventSchema = z.looseObject({
+  type: z.literal('rate_limit_event'),
+  rate_limit_info: z.looseObject({
+    status: z.enum(['allowed', 'allowed_warning', 'rejected']),
+    resetsAt: z.number().int().positive().optional().catch(undefined),
+  }),
+});
+
+/** Claude Code's own error about an API request, never the agent's text. */
+const ApiErrorEventSchema = z.looseObject({
+  type: z.literal('assistant'),
+  error: z.string(),
+  /** Set when a subagent's request failed; the Harness Run itself can go on. */
+  parent_tool_use_id: z.string().nullable().optional(),
+});
+
 const AssistantEventSchema = z.looseObject({
   type: z.literal('assistant'),
   message: z.looseObject({
@@ -502,6 +525,10 @@ export interface ClaudeStream {
     | undefined;
   /** What the Harness Run was billed to, from the `init` event; `undefined` when it didn't say. */
   billedTo: Billing | undefined;
+  /** The last `rate_limit_event`. */
+  rateLimit: { status: string; resetsAt: number | undefined } | undefined;
+  /** The last structured API error (`rate_limit`, `authentication_failed`, …). */
+  apiError: string | undefined;
   /** The last line that isn't a stream event (the CLI's own error message, usually). */
   lastText: string | undefined;
 }
@@ -510,6 +537,8 @@ export interface ClaudeStream {
 export function parseClaudeStream(output: string): ClaudeStream {
   let result: ClaudeStream['result'];
   let billedTo: Billing | undefined;
+  let rateLimit: ClaudeStream['rateLimit'];
+  let apiError: string | undefined;
   let lastText: string | undefined;
   for (const line of output.split('\n')) {
     const trimmed = line.trim();
@@ -522,6 +551,17 @@ export function parseClaudeStream(output: string): ClaudeStream {
     const init = InitEventSchema.safeParse(value);
     if (init.success) {
       billedTo = billedToOf(init.data.apiKeySource);
+      continue;
+    }
+    const limited = RateLimitEventSchema.safeParse(value);
+    if (limited.success) {
+      const { status, resetsAt } = limited.data.rate_limit_info;
+      rateLimit = { status, resetsAt };
+      continue;
+    }
+    const failed = ApiErrorEventSchema.safeParse(value);
+    if (failed.success) {
+      if (failed.data.parent_tool_use_id == null) apiError = failed.data.error;
       continue;
     }
     const r = ResultEventSchema.safeParse(value);
@@ -544,7 +584,48 @@ export function parseClaudeStream(output: string): ClaudeStream {
       })),
     };
   }
-  return { result, billedTo, lastText };
+  return { result, billedTo, rateLimit, apiError, lastText };
+}
+
+const API_ERROR_LIMITS: Readonly<Record<string, HarnessLimit['kind']>> = {
+  rate_limit: 'rate_limited',
+  overloaded: 'overloaded',
+  authentication_failed: 'login',
+  oauth_org_not_allowed: 'login',
+  account_on_hold: 'login',
+  verification_required: 'login',
+  cloud_credential_error: 'login',
+  billing_error: 'credit',
+};
+const API_STATUS_LIMITS: Readonly<Record<number, HarnessLimit['kind']>> = {
+  401: 'login',
+  402: 'credit',
+  429: 'rate_limited',
+  529: 'overloaded',
+};
+
+/**
+ * The limit a failed Harness Run met, from Claude Code's structured events
+ * only: its error name, or else the result's API status. A rate limit is the
+ * Usage Window's if the last `rate_limit_event` was `rejected`; otherwise it is
+ * temporary. Pure.
+ */
+function limitOf(stream: ClaudeStream): HarnessLimit | undefined {
+  const { result, apiError, rateLimit } = stream;
+  const status = result?.apiErrorStatus;
+  const kind =
+    (apiError === undefined ? undefined : API_ERROR_LIMITS[apiError]) ??
+    (status === undefined ? undefined : API_STATUS_LIMITS[status]);
+  if (kind !== 'rate_limited' || rateLimit?.status !== 'rejected') {
+    return kind === undefined ? undefined : { kind, resetAt: null };
+  }
+  const { resetsAt } = rateLimit;
+  // A time no date can hold is no reset time.
+  const reset = resetsAt === undefined ? undefined : new Date(resetsAt * 1000);
+  return {
+    kind: 'usage_window',
+    resetAt: reset === undefined || Number.isNaN(reset.getTime()) ? null : reset.toISOString(),
+  };
 }
 
 /**

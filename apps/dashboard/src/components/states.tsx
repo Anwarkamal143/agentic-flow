@@ -1,4 +1,4 @@
-import type { GitHubState } from '@factory/domain';
+import { describeAccountPause, type GitHubState, type HarnessAccount } from '@factory/domain';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { formatTime } from '@/lib/format';
 
@@ -13,6 +13,23 @@ export function RuntimeUnavailableNotice({ message }: { message: string }) {
       <CardContent>
         <p className="text-sm">{message}</p>
       </CardContent>
+    </Card>
+  );
+}
+
+/** The active Harness Account's pause (ADR-0094): no Harness Run starts while it lasts. */
+export function AccountPauseNotice({ accounts }: { accounts: HarnessAccount[] }) {
+  const active = accounts.find((a) => a.active);
+  if (active?.pause == null) return null;
+  return (
+    <Card role="status" data-testid="account-pause">
+      <CardHeader>
+        <CardTitle>No Harness Run starts: {active.name} is paused</CardTitle>
+        <CardDescription>
+          {describeAccountPause(active.pause)}. This is capacity, not failure: work that needs no
+          Harness goes on, and work never moves to other billing.
+        </CardDescription>
+      </CardHeader>
     </Card>
   );
 }

@@ -31,10 +31,11 @@ import {
   type HarnessUsage,
 } from '@factory/harness';
 import { and, eq, inArray } from 'drizzle-orm';
+import { pauseAfterRun, startTry } from './account-pause.js';
 import { parseProcess } from './attempt-process.js';
 import type { Clock } from './clock.js';
 import { openRuns, requireActiveAccount } from './harness-accounts.js';
-import { harnessWaitReasons, releasePlace } from './harness-admission.js';
+import { harnessWaitReasons, releasePlace, type HarnessSubject } from './harness-admission.js';
 import { newId } from './ids.js';
 
 const ACTOR = 'system:scheduler';
@@ -92,14 +93,22 @@ export class HarnessRuns {
     this.watched.add(id);
     const reasons = db.transaction(
       (tx) => {
-        const waiting = harnessWaitReasons(tx, { jobId, ...input.owner }, input.place);
+        const now = this.deps.clock.now();
+        const waiting = harnessWaitReasons(
+          tx,
+          { jobId, ...input.owner },
+          { now, reserved: input.place },
+        );
         // Its place becomes its row, or goes back: waiting holds nothing.
         if (input.place !== undefined) releasePlace(tx, input.place);
         if (waiting.length > 0) return waiting;
+        const account = requireActiveAccount(tx);
+        // Admitted while paused: it is the one tried after the estimated wait, or the reset has come.
+        startTry(tx, account, id);
         tx.insert(schema.harnessRuns)
           .values({
             id,
-            accountId: requireActiveAccount(tx).id,
+            accountId: account.id,
             jobId,
             ...input.owner,
             stageId,
@@ -197,6 +206,15 @@ export class HarnessRuns {
         exitJson: JSON.stringify(result.exit),
         usage: recordedUsage(result.usage),
       });
+      const row = tx
+        .select({ accountId: schema.harnessRuns.accountId })
+        .from(schema.harnessRuns)
+        .where(eq(schema.harnessRuns.id, id))
+        .get();
+      if (row !== undefined) {
+        const now = this.deps.clock.now();
+        pauseAfterRun(tx, { id, accountId: row.accountId, exit: result.exit, now });
+      }
       const recorded = input.record(tx, result, judged);
       appendEvent(tx, {
         entityKind: 'harness_run',
@@ -280,6 +298,16 @@ export class HarnessRuns {
       changed = true;
     }
     if (changed) this.deps.onCommit();
+  }
+
+  /** Why a Harness Run for this can't start now. */
+  waitReasons(subject: HarnessSubject): HarnessWaitReason[] {
+    return harnessWaitReasons(this.deps.db, subject, { now: this.deps.clock.now() });
+  }
+
+  /** The long-wait clock's time, for the claims. */
+  clockNow(): number {
+    return this.deps.clock.now();
   }
 
   /** Ends an open row. One that ended already is never changed, so its usage counts once. */

@@ -7,6 +7,7 @@ export * from './execution.js';
 export * from './event-log.js';
 export * from './billing.js';
 export * from './findings.js';
+export * from './account-pause.js';
 export * from './harness-account.js';
 export * from './review.js';
 export * from './rework.js';

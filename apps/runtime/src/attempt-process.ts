@@ -3,6 +3,7 @@
  * (`process_json`) before it starts and cleared once its end is recorded.
  * Recovery and the sweeper read it.
  */
+import { RuleIssueSchema } from '@factory/domain';
 import { z } from 'zod';
 
 const AttemptProcessSchema = z.object({
@@ -12,6 +13,8 @@ const AttemptProcessSchema = z.object({
   run: z.number().int().optional(),
   /** Its `harness_runs` row. Absent for one started before ADR-0092. */
   harnessRunId: z.string().optional(),
+  /** A re-prompt: what was wrong with the output before it. */
+  rejected: z.array(RuleIssueSchema).optional(),
   spool: z.string(),
   /** ms since the epoch, in real time. */
   startedAt: z.number(),

@@ -5,6 +5,7 @@
  */
 import { z } from 'zod';
 import { DeliveredSetupSchema, SetupRunSchema } from './setup.js';
+import type { HarnessLimitKind } from './account-pause.js';
 import { BillingSchema, CostTagSchema, type CostTag } from './billing.js';
 import { AttemptFindingSchema } from './findings.js';
 import { RiskSchema, RuleIssueSchema, TaskRoleSchema } from './proposals.js';
@@ -123,6 +124,9 @@ export type AttemptState = z.infer<typeof AttemptStateSchema>;
  * left it changed (ADR-0047); a human decides, never Rework. `secret_found`:
  * a commit holds a secret, which Rework can't take out of history;
  * `secret_scan_failed`: the scan couldn't finish, so it never passes (ADR-0088).
+ * `usage_limited` (a Usage Window), `rate_limited` (a temporary limit) and
+ * `account_unavailable` (its login or credit): the developer Harness Run met
+ * that limit, and its work is kept (state `interrupted`, ADR-0094).
  */
 export const AttemptExitReasonSchema = z.enum([
   'completed',
@@ -139,8 +143,27 @@ export const AttemptExitReasonSchema = z.enum([
   'setup_failed',
   'secret_found',
   'secret_scan_failed',
+  'usage_limited',
+  'rate_limited',
+  'account_unavailable',
 ]);
 export type AttemptExitReason = z.infer<typeof AttemptExitReasonSchema>;
+
+/**
+ * How an Attempt whose developer Harness Run met a limit ends (state
+ * `interrupted`). The next Attempt continues its work (cause `continue`).
+ */
+export function limitedExitReason(kind: HarnessLimitKind): AttemptExitReason {
+  if (kind === 'usage_window') return 'usage_limited';
+  return kind === 'login' || kind === 'credit' ? 'account_unavailable' : 'rate_limited';
+}
+
+/** Ended by something outside the work: the next Attempt continues it, counted as neither Retry nor Rework. */
+export const CONTINUED_EXIT_REASONS: readonly string[] = [
+  'usage_limited',
+  'rate_limited',
+  'account_unavailable',
+] satisfies AttemptExitReason[];
 
 /**
  * Why an Attempt exists. `initial`: the Task's first. `rework`: the one before
@@ -158,7 +181,9 @@ export type AttemptExitReason = z.infer<typeof AttemptExitReasonSchema>;
  * factory's own checks run again on the same work, with no developer Run (ADR-0088).
  * `rebuild`: a human approved rebuilding work that holds a secret, from a clean
  * base in a new Worktree; `rebuild_merge`: the same for the Integration Branch,
- * merged again by the factory with no Harness (ADR-0089).
+ * merged again by the factory with no Harness (ADR-0089). `continue`: a
+ * limit on the account ended the one before, and this one goes on from its
+ * work (ADR-0094).
  */
 export const AttemptCauseSchema = z.enum([
   'initial',
@@ -171,6 +196,7 @@ export const AttemptCauseSchema = z.enum([
   'rescan',
   'rebuild',
   'rebuild_merge',
+  'continue',
 ]);
 export type AttemptCause = z.infer<typeof AttemptCauseSchema>;
 
@@ -181,7 +207,8 @@ export type AttemptCause = z.infer<typeof AttemptCauseSchema>;
  * the default branch moving caused, not a verdict on the work (ADR-0041), and
  * a foreign push, which someone else's commits caused (ADR-0042), and a
  * rescan, which repeats only the factory's checks (ADR-0088), and a rebuild a
- * human approved (ADR-0089). Pure.
+ * human approved (ADR-0089), and a
+ * continuation after a limit on the account (ADR-0094). Pure.
  */
 export function attemptsCountedForRework(attempts: readonly { cause: AttemptCause }[]): number {
   return attempts.filter((a) => !UNCOUNTED.has(a.cause)).length;
@@ -195,6 +222,7 @@ const UNCOUNTED = new Set<AttemptCause>([
   'rescan',
   'rebuild',
   'rebuild_merge',
+  'continue',
 ]);
 
 /** How far a usage value can be trusted (ARCHITECTURE §13). */
