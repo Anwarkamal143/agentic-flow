@@ -293,7 +293,7 @@ describe('the limit on concurrent Harness Runs', { timeout: 120_000 }, () => {
     ).toHaveLength(1);
 
     // It ends by itself, which proves it stopped: the capacity is free again.
-    await eventOf(rt, one.id, 'harness_run.lost');
+    await eventOf(rt, one.id, 'harness_run_record.lost');
     await eventOf(rt, two.id, 'harness_run.started', 'triager');
   });
 

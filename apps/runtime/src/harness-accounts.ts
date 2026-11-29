@@ -282,8 +282,8 @@ function adoptRunning(tx: Tx, accountId: string): Set<string> {
       .where(eq(schema.attempts.id, attempt.id))
       .run();
     appendEvent(tx, {
-      ...{ entityKind: 'harness_run', entityId: id, jobId: task.jobId },
-      ...{ type: 'harness_run.adopted', actor: 'system:migration' },
+      ...{ entityKind: 'harness_run_record', entityId: id, jobId: task.jobId },
+      ...{ type: 'harness_run_record.adopted', actor: 'system:migration' },
       payload: {
         ...{ harnessRunId: id, executionId: process.executionId ?? null, to: 'running' },
         ...{ accountId, attemptId: attempt.id, role: process.role, n: process.run ?? 1 },

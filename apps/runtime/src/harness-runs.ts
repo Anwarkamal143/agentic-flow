@@ -17,7 +17,6 @@ import {
   costTagOf,
   OPEN_HARNESS_RUN_STATES,
   UNKNOWN_USAGE,
-  type HarnessRunState,
   type HarnessRunUsage,
   type HarnessWaitReason,
 } from '@factory/domain';
@@ -126,7 +125,7 @@ export class HarnessRuns {
           })
           .run();
         input.starting?.(tx, id);
-        this.event(tx, { id, jobId }, 'harness_run.starting', {
+        this.event(tx, { id, jobId }, 'created', {
           ...{ to: 'running', role: start.role, stageId, n: input.n, accountId: account.id },
           ...input.owner,
         });
@@ -147,7 +146,7 @@ export class HarnessRuns {
       const message = err instanceof Error ? err.message : String(err);
       db.transaction((tx) => {
         tx.delete(schema.harnessRuns).where(eq(schema.harnessRuns.id, id)).run();
-        this.event(tx, { id, jobId }, 'harness_run.not_started', { message });
+        this.event(tx, { id, jobId }, 'removed', { message });
       });
       this.watched.delete(id);
       return { kind: 'not_started', message };
@@ -300,7 +299,7 @@ export class HarnessRuns {
   private settle(rows: readonly HarnessRunRow[]): void {
     let changed = false;
     for (const row of rows) {
-      const state: HarnessRunState = processStopped(row) ? 'lost' : 'uncertain';
+      const state = processStopped(row) ? 'lost' : 'uncertain';
       if (state === row.state) continue;
       this.deps.db.transaction((tx) => {
         if (state === 'lost') {
@@ -313,20 +312,9 @@ export class HarnessRuns {
         }
         // Either way, its usage is now known to be unknown.
         reconcileBudgets(tx, this.deps.clock.now());
-        appendEvent(tx, {
-          entityKind: 'harness_run',
-          entityId: row.id,
-          jobId: row.jobId,
-          type: `harness_run.${state}`,
-          actor: ACTOR,
-          payload: {
-            harnessRunId: row.id,
-            from: row.state,
-            to: state,
-            role: row.role,
-            stageRunId: row.stageRunId,
-            attemptId: row.attemptId,
-          },
+        this.event(tx, row, state, {
+          ...{ from: row.state, to: state, role: row.role },
+          ...{ stageRunId: row.stageRunId, attemptId: row.attemptId },
         });
       });
       this.deps.log(`Harness Run ${row.id}: its process is ${state}`);
@@ -419,15 +407,20 @@ export class HarnessRuns {
       .run();
   }
 
-  /** An event about the row itself: its process has no id of its own yet, or no longer. */
+  /**
+   * An event about the factory's record of a Harness Run, under the row's id.
+   * `harness_run.*` events are about the Harness Run itself, under its
+   * execution id.
+   */
   private event(
     tx: Tx,
     row: { id: string; jobId: string },
-    type: string,
+    change: 'created' | 'removed' | 'uncertain' | 'lost',
     payload: Record<string, unknown>,
   ): void {
     appendEvent(tx, {
-      ...{ entityKind: 'harness_run', entityId: row.id, jobId: row.jobId, type, actor: ACTOR },
+      ...{ entityKind: 'harness_run_record', entityId: row.id, jobId: row.jobId },
+      ...{ type: `harness_run_record.${change}`, actor: ACTOR },
       payload: { harnessRunId: row.id, ...payload },
     });
   }
