@@ -52,6 +52,7 @@ import {
   type FactoryLevel,
   type Onboarding,
   type OnboardingChecks,
+  type OnboardingStep,
   type RepositoryInspection,
   type Job,
   type JobSummary,
@@ -407,19 +408,11 @@ export type SetupWriteResult =
   { ok: true } | { ok: false; status: number; error: string; message: string };
 
 /**
- * One of the wizard's writes, through the runtime API as `user:local`:
- * creating a Project, registering a Repository, a preset, concurrency, or Next.
+ * A wizard step's Next, through the runtime API as `user:local`: the one call
+ * that writes the step's configuration and records the step, all or nothing.
  */
-export async function setupWrite(
-  path:
-    | '/v1/projects'
-    | '/v1/repositories'
-    | '/v1/factory/config/preset'
-    | '/v1/factory/config/set-many'
-    | '/v1/onboarding/complete',
-  body: unknown,
-): Promise<SetupWriteResult> {
-  const res = await call(path, { method: 'POST', body });
+export async function setupWrite(step: OnboardingStep, body: unknown): Promise<SetupWriteResult> {
+  const res = await call(`/v1/onboarding/steps/${step}`, { method: 'POST', body });
   const json: unknown = await res.json();
   if (res.ok) return { ok: true };
   const err = ApiErrorSchema.safeParse(json);

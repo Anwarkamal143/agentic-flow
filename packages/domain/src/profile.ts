@@ -6,6 +6,7 @@
  * untrusted, so a malformed file means "nothing detected", never an error.
  * Pure: the runtime gathers the snapshot, without writing anything.
  */
+import { isAbsolute } from 'node:path';
 import { z } from 'zod';
 import { SetupCommandSchema } from './setup.js';
 
@@ -140,6 +141,12 @@ export const RepositoryProfileSchema = z.preprocess((value) => {
   };
 }, ProfileV2Schema);
 export type RepositoryProfile = z.infer<typeof RepositoryProfileSchema>;
+
+/** A path on this machine, as the operator names it. */
+export const AbsolutePathSchema = z
+  .string()
+  .min(1)
+  .refine((p) => isAbsolute(p), 'must be an absolute path');
 
 /** What Profile Detection proposes: the detectable fields of a profile. */
 export const DetectedProfileSchema = ProfileV2Schema.pick({

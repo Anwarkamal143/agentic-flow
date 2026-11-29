@@ -360,6 +360,7 @@ async function ProjectStep({
               <code>factory repo profile set &lt;repo&gt; setup &lt;cmd&gt;</code>. Your checkout is
               never modified: the factory makes its own clone.
             </p>
+            <input type="hidden" name="expectedVersion" value={String(state.version)} />
             <input type="hidden" name="action" value="register" />
             <input type="hidden" name="project" value={name} />
             <input type="hidden" name="path" value={path} />

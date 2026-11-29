@@ -27,6 +27,28 @@ import { toRepository } from './repositories.js';
 
 const ACTOR = 'user:local';
 
+/** Inserts a Project with an empty config, with its event, in the caller's transaction. */
+export function createProjectIn(tx: Tx, name: string): Project {
+  const created: Project = {
+    id: newId('prj'),
+    name,
+    config: {},
+    createdAt: new Date().toISOString(),
+  };
+  tx.insert(schema.projects)
+    .values({ id: created.id, name, configJson: '{}', createdAt: created.createdAt })
+    .run();
+  bumpConfigVersion(tx);
+  appendEvent(tx, {
+    entityKind: 'project',
+    entityId: created.id,
+    type: 'project.created',
+    actor: ACTOR,
+    payload: { name },
+  });
+  return created;
+}
+
 export class ProjectService {
   constructor(
     private readonly db: FactoryDb,
@@ -49,29 +71,7 @@ export class ProjectService {
             `Project '${input.name}' already exists (${existing.id})`,
           );
         }
-        const created: Project = {
-          id: newId('prj'),
-          name: input.name,
-          config: {},
-          createdAt: new Date().toISOString(),
-        };
-        tx.insert(schema.projects)
-          .values({
-            id: created.id,
-            name: created.name,
-            configJson: '{}',
-            createdAt: created.createdAt,
-          })
-          .run();
-        bumpConfigVersion(tx);
-        appendEvent(tx, {
-          entityKind: 'project',
-          entityId: created.id,
-          type: 'project.created',
-          actor: ACTOR,
-          payload: { name: created.name },
-        });
-        return created;
+        return createProjectIn(tx, input.name);
       },
       { behavior: 'immediate' },
     );
