@@ -47,11 +47,13 @@ import {
   SpecificationProposalSchema,
   DiscoveryProposalSchema,
   TaskDefinitionSchema,
+  resolveVerification,
   TaskPacketSchema,
   TaskResultSchema,
   type RuleIssue,
   type TaskDefinition,
   type TaskPacket,
+  type UpstreamContextItem,
   type TaskResult,
   type Usage,
   toolPolicyOf,
@@ -59,9 +61,9 @@ import {
   integrationReviewSkip,
   type IntegrationReviewSkip,
   type Redactor,
-  EffectiveConfigSchema,
   setupEnvironment,
   setupNeeded,
+  neutraliseClosingKeywords,
   type SetupLogContent,
 } from '@factory/domain';
 import type { GitHubPort } from '@factory/github';
@@ -75,6 +77,7 @@ import {
   fetchRemote,
   isAncestor,
   releaseBranch,
+  rewordCommits,
   resetWorktreeTo,
   resolveCommit,
   treeOf,
@@ -99,6 +102,7 @@ import { claimNextTask, heartbeatIntervalMs, leaseExpiry } from './claim.js';
 import { heartbeatTick, sweptAttempt } from './sweeper.js';
 import { criteriaCoveredBy, currentSpec } from './criteria.js';
 import { blockOnBaseConflict, makeDependencyBase } from './dependency-base.js';
+import { blockNotWritable, checkWritable, recordUnchecked } from './writability.js';
 import { settleExecution } from './keep-going.js';
 import {
   blockOnIntegrationConflict,
@@ -154,8 +158,10 @@ import {
   passedAttemptOf,
 } from './base-change.js';
 import { blockOnForeignRewrite } from './foreign-push.js';
+import { frozenRepositoryConfig } from './repositories.js';
 import { dependencyHashOf, diskUsageBytes, recordSetupRun, setupRunsOf } from './setup.js';
 import { renderTaskPrompt, TASK_TEMPLATE_HASH, TASK_TEMPLATE_ID } from './task-packet.js';
+import { upstreamContext } from './upstream-context.js';
 import {
   allocatePortBlock,
   commitLeftovers,
@@ -193,8 +199,8 @@ export interface TaskSchedulerOptions {
   db: FactoryDb;
   /** `undefined`: no Harness is configured, so ready Tasks wait. */
   harness: AgentHarness | undefined;
-  /** `config.json` `concurrency.global`: Tasks in flight at once, over every Job. */
-  globalConcurrency: number;
+  /** The Factory Level's `concurrency.global`, read at each claim: Tasks in flight at once, over every Job. */
+  globalConcurrency: () => number;
   harnessVersion: string | null;
   artifacts: ArtifactStore;
   workspaceRoot: string;
@@ -292,11 +298,16 @@ interface Inspection extends GitFacts {
     | { kind: 'missing' }
     | { kind: 'invalid'; issues: RuleIssue[]; content: unknown }
     | { kind: 'valid'; value: TaskResult };
+  /** The commits whose closing keywords were broken by this inspection, if any. */
+  reworded?: Awaited<ReturnType<typeof rewordCommits>>;
 }
 
 interface VerificationRunRecord {
   key: string;
+  /** The shell command that ran. */
   command: string;
+  /** The profile command and arguments the entry named; `null`: free shell. */
+  profileCommand: { name: string; args: string[] } | null;
   required: boolean;
   criteria: string[];
   exitCode: number | null;
@@ -346,7 +357,13 @@ type Outcome = AttemptOutcome;
 
 /** Where a pinned ref keeps each Attempt's head, so later Attempts can't lose its commits. */
 export function attemptRef(attemptId: string): string {
-  return `refs/factory/attempts/${attemptId}`;
+  return `${ATTEMPT_REFS}${attemptId}`;
+}
+const ATTEMPT_REFS = 'refs/factory/attempts/';
+
+/** Where the head an Attempt's developer left is kept, once its closing keywords were broken. */
+function rewordedRef(attemptId: string): string {
+  return `refs/factory/reworded/${attemptId}`;
 }
 
 export class TaskScheduler {
@@ -529,7 +546,7 @@ export class TaskScheduler {
     for (;;) {
       const claimed = claimNextTask(this.opts.db, {
         holder: this.holder,
-        globalLimit: this.opts.globalConcurrency,
+        globalLimit: this.opts.globalConcurrency(),
         actor: ACTOR,
       });
       if (claimed === undefined) break;
@@ -667,6 +684,19 @@ export class TaskScheduler {
       .where(eq(schema.attempts.taskId, taskId))
       .orderBy(desc(schema.attempts.n))
       .get();
+    // Before the first Attempt, the factory checks it can deliver to the Repository (#108).
+    if (previous === undefined) {
+      const writable = await checkWritable(repo, this.opts.github);
+      if (writable.kind === 'not_writable') {
+        // The exact reason, never an Attempt (ADR-0068): a human fixes it and checks again.
+        blockNotWritable(db, { jobId: job.id, actor: ACTOR }, taskId, writable.detail);
+        this.opts.onCommit();
+        return;
+      }
+      if (writable.kind === 'unchecked') {
+        recordUnchecked(db, { jobId: job.id, actor: ACTOR }, taskId, writable.detail);
+      }
+    }
     // The Integration Task's first Attempt merges and verifies; no Harness runs (ADR-0034).
     if (task.kind === 'integration' && previous === undefined) {
       await this.runMerge(harness, { task, definition, job, repo, n: 1 }, slot);
@@ -780,6 +810,8 @@ export class TaskScheduler {
     }
     const { path, branch, baseSha } = worktree;
     const worktreeId = worktree.id;
+    // The approved Tasks of other Repositories it depends on, as read-only context (ADR-0065).
+    const upstream = await upstreamContext(db, this.opts.artifacts, task);
     // Built before the Worktree is touched, so nothing between that and its row can fail.
     const packet = this.packet({
       job,
@@ -794,6 +826,7 @@ export class TaskScheduler {
       answers,
       guidance,
       prFeedback: feedback.entries,
+      upstream,
     });
     await this.withClone(clone, async () => {
       await excludeResultFile(clone);
@@ -1041,6 +1074,7 @@ export class TaskScheduler {
       answers: [],
       guidance: [],
       prFeedback: [],
+      upstream: [],
     });
     const portBase = changeJob(
       db,
@@ -1381,6 +1415,7 @@ export class TaskScheduler {
       answers: [],
       guidance: [],
       prFeedback: [],
+      upstream: [],
     });
     const portBase = changeJob(
       db,
@@ -1800,7 +1835,13 @@ export class TaskScheduler {
     const cleanExit = developerExit?.kind === 'exited' && developerExit.code === 0;
 
     // Trust nothing the Harness said: read the Worktree and git.
-    const inspection = await inspect(path, baseSha);
+    const inspection = await inspect(path, baseSha, attemptId);
+    if (inspection.reworded !== undefined) {
+      this.event(ctx.job.id, 'attempt', attemptId, 'attempt.commits_reworded', {
+        reason: 'closing_keywords',
+        ...inspection.reworded,
+      });
+    }
     // Every Attempt's head stays reachable, whatever a later Attempt does to the branch.
     await updateRef(ctx.repo.clonePath, attemptRef(attemptId), inspection.headSha);
     const scopeViolations = checkPathScope(
@@ -2058,6 +2099,7 @@ export class TaskScheduler {
     answers: AnsweredQuestion[];
     guidance: GrantGuidance[];
     prFeedback: PrFeedbackEntry[];
+    upstream: UpstreamContextItem[];
   }): TaskPacket {
     const { job, task, definition, repo } = input;
     const artifacts = this.opts.artifacts.listForJob(job.id).filter((a) => a.stageRunId !== null);
@@ -2074,8 +2116,9 @@ export class TaskScheduler {
             (f) => f.path,
           );
     const criteria = criteriaCoveredBy(this.opts.db, job.id, definition.acceptance);
+    const section = frozenRepositoryConfig(job.configSnapshotJson, repo);
     return TaskPacketSchema.parse({
-      packetVersion: 1,
+      packetVersion: 4,
       job: { id: job.id, title: job.title, objective },
       task: {
         id: task.id,
@@ -2102,15 +2145,19 @@ export class TaskScheduler {
       verification: definition.verification.map((v) => ({
         key: v.key,
         command: v.command,
+        ...(v.args === undefined ? {} : { args: v.args }),
+        run: resolveVerification(v, section.commands.value).run,
         required: v.required,
       })),
       context: {
         artifacts: artifacts.map((a) => ({ id: a.id, kind: a.kind, contentHash: a.contentHash })),
         files,
+        instructionFiles: section.instructionFiles.value,
         priorFindings: input.priorFindings,
         answers: input.answers,
         guidance: input.guidance,
         prFeedback: input.prFeedback,
+        upstream: input.upstream,
       },
       limits: { maxTurns: MAX_TURNS, wallClockS: input.wallClockMs / 1000 },
       // The developer may ask (ARCHITECTURE §7 Question rules); the reviewer never can.
@@ -2371,7 +2418,7 @@ export class TaskScheduler {
    * It fails when the command does not exit 0 or leaves the Worktree changed.
    */
   private async setup(ctx: AttemptContext): Promise<SetupStep> {
-    const command = EffectiveConfigSchema.parse(JSON.parse(ctx.job.configSnapshotJson)).setup.value;
+    const command = frozenRepositoryConfig(ctx.job.configSnapshotJson, ctx.repo).setup.value;
     if (command === null) return { kind: 'ready' };
     const dependencyHash = dependencyHashOf(ctx.path);
     const runs = setupRunsOf(this.opts.db, ctx.worktreeId);
@@ -2494,8 +2541,11 @@ export class TaskScheduler {
    */
   private async verify(ctx: AttemptContext): Promise<VerificationRunRecord[] | undefined> {
     const records: VerificationRunRecord[] = [];
+    // Named commands resolve from the Job's frozen section, never the profile as it is now.
+    const { commands } = frozenRepositoryConfig(ctx.job.configSnapshotJson, ctx.repo);
     for (const v of ctx.definition.verification) {
       if (await this.stopped(ctx)) return undefined;
+      const { run: command, profileCommand } = resolveVerification(v, commands.value);
       const startedAt = new Date().toISOString();
       const spool = this.spoolOf(ctx.attemptId, `verify-${v.key}`);
       rmSync(spool, { recursive: true, force: true });
@@ -2507,7 +2557,7 @@ export class TaskScheduler {
       });
       const proc = spawnGuarded({
         command: 'sh',
-        args: ['-c', v.command],
+        args: ['-c', command],
         cwd: ctx.path,
         env: ctx.env,
         timeoutMs: this.verifyTimeoutMs,
@@ -2522,7 +2572,8 @@ export class TaskScheduler {
       const exitCode = exit.timedOut ? null : exit.code;
       records.push({
         key: v.key,
-        command: v.command,
+        command,
+        profileCommand,
         required: v.required,
         criteria: v.criteria,
         exitCode,
@@ -2533,7 +2584,8 @@ export class TaskScheduler {
         content: this.opts.artifacts.writeContent({
           source: 'verification',
           key: v.key,
-          command: v.command,
+          command,
+          ...(profileCommand === null ? {} : { profileCommand }),
           exitCode,
           timedOut: exit.timedOut,
           truncated: exit.truncated,
@@ -2874,6 +2926,9 @@ export class TaskScheduler {
           attemptId,
           commandKey: run.key,
           command: run.command,
+          commandName: run.profileCommand?.name ?? null,
+          commandArgsJson:
+            run.profileCommand === null ? null : JSON.stringify(run.profileCommand.args),
           required: run.required,
           headSha: head,
           baseSha: base,
@@ -2995,14 +3050,32 @@ export class TaskScheduler {
 
 /**
  * What is really in the Worktree: leftovers committed as a flagged WIP commit
- * (never discarded), the head and commits read from git, and the Task Result
- * parsed and checked against git.
+ * (never discarded), closing keywords broken in the messages of its new
+ * commits, the head and commits read from git, and the Task Result parsed and
+ * checked against git.
  */
-async function inspect(worktree: string, baseSha: string): Promise<Inspection> {
-  const wipCommit = (await commitLeftovers(worktree))?.sha ?? null;
+async function inspect(worktree: string, baseSha: string, attemptId: string): Promise<Inspection> {
+  const left = await commitLeftovers(worktree);
+  // The commits are pushed, so "fixes #12" in one would close an unrelated issue when merged
+  // (ADR-0072). Broken before anything is tied to a SHA; a commit of an earlier Attempt, or one
+  // someone else pushed, is never made again.
+  const pin = rewordedRef(attemptId);
+  const reworded = await rewordCommits(
+    worktree,
+    { base: baseSha, keep: `${ATTEMPT_REFS}*`, pin },
+    neutraliseClosingKeywords,
+  );
+  // The WIP commit is the head.
+  const wipCommit = left === undefined ? null : (reworded?.toSha ?? left.sha);
   const headSha = await resolveCommit(worktree, 'HEAD');
   if (headSha === undefined) throw new Error(`the Worktree ${worktree} has no HEAD`);
   const commits = (await commitsBetween(worktree, baseSha, headSha)).map((c) => c.sha);
+  // The Task Result names the commits as the developer made them.
+  const before = await resolveCommit(worktree, pin);
+  const named =
+    before === undefined
+      ? commits
+      : [...commits, ...(await commitsBetween(worktree, baseSha, before)).map((c) => c.sha)];
 
   const result = readTaskResult(worktree);
   const violations: RuleIssue[] = [];
@@ -3018,7 +3091,7 @@ async function inspect(worktree: string, baseSha: string): Promise<Inspection> {
   if (result.kind === 'valid') {
     for (const claimed of result.value.commits) {
       const lower = claimed.toLowerCase();
-      if (lower.length < 7 || !commits.some((c) => c.startsWith(lower))) {
+      if (lower.length < 7 || !named.some((c) => c.startsWith(lower))) {
         violations.push({
           rule: 'result.commits_exist',
           message: `the Task Result lists commit ${claimed}, which is not on the Task Branch (base..head)`,
@@ -3026,7 +3099,7 @@ async function inspect(worktree: string, baseSha: string): Promise<Inspection> {
       }
     }
   }
-  return { headSha, commits, wipCommit, result, violations };
+  return { headSha, commits, wipCommit, result, violations, reworded };
 }
 
 /** The Task Result the Harness left in the Worktree, parsed and schema-checked. */

@@ -19,6 +19,12 @@ const GRANT: ApprovalOption = {
   description: `Raise the Task's cap by +N (default ${String(GRANT_DEFAULT)}, at most ${String(GRANT_MAX)}); your comment goes into the next Attempt's context as guidance. Written to the audit log.`,
   agentProposed: false,
 };
+const GRANT_ROUNDS: ApprovalOption = {
+  id: 'grant',
+  label: 'Grant more rounds',
+  description: `Let this Stage ask +N more Question batches (default ${String(GRANT_DEFAULT)}, at most ${String(GRANT_MAX)}), starting with the questions it already asked: they are opened as they are, never asked again of the agent. Written to the audit log.`,
+  agentProposed: false,
+};
 const CANCEL_JOB: ApprovalOption = {
   id: 'cancel_job',
   label: 'Cancel the Job',
@@ -138,11 +144,21 @@ const RETRY_SETUP: ApprovalOption = {
   agentProposed: false,
 };
 
+const RETRY_CHECK: ApprovalOption = {
+  id: 'retry_check',
+  label: 'Check again',
+  description:
+    "Once the Factory Clone is writable and the GitHub token may push to the repository, check again: a Task that never started is readied (the check runs before its first Attempt), and a refused push is tried again. If the Job's other Repositories were delivered without it, the Stages from execution run again for this Repository only, once their delivery comes to rest; what was delivered is not touched.",
+  agentProposed: false,
+};
+
 /** The Blocker reasons that open a Blocker Approval, with their options (§8.1). */
 const OPTIONS: Partial<Record<BlockerReason, readonly ApprovalOption[]>> = {
   rework_cap_reached: [GRANT, REPLAN, CANCEL_JOB],
   question_cap_reached: [GRANT, REPLAN, CANCEL_JOB],
   replan_cap_reached: [GRANT_REPLAN, CANCEL_JOB],
+  // Held by a proposal Stage, not a Task (ADR-0071).
+  clarification_cap_reached: [GRANT_ROUNDS, CANCEL_JOB],
   recovery_uncertain: [RETRY_NOW, CANCEL_JOB],
   // The install failed, not the work: never an agent Rework (ADR-0047).
   setup_failed: [RETRY_SETUP, CANCEL_JOB],
@@ -158,6 +174,8 @@ const OPTIONS: Partial<Record<BlockerReason, readonly ApprovalOption[]>> = {
   pr_closed: [REOPEN_PR, CANCEL_JOB],
   // Never forced on the factory's own judgment (#65, Q25): a human chooses.
   integration_rewrite: [FORCE_PUSH_WITH_LEASE, NEW_PR, CANCEL_JOB],
+  // A permission, not the work (#108): a human fixes it and checks again.
+  repository_not_writable: [RETRY_CHECK, CANCEL_JOB],
 };
 
 /** The option a Blocker Approval recommends, if any (§8.1). */
@@ -191,6 +209,7 @@ const TITLES: Partial<Record<BlockerReason, string>> = {
   replan_cap_reached: 'reached its Replan cap',
   base_merge_conflict: "can't start: its Dependency Base conflicts",
   spec_finding_unresolved: 'has a Specification Finding to decide',
+  repository_not_writable: "can't start: its Repository is not writable",
 };
 
 /** The option that starts a Replan from an Inbox Item (a Blocker Approval or a scope change Question). */
@@ -205,6 +224,7 @@ const INTEGRATION_TITLES: Partial<Record<BlockerReason, string>> = {
   foreign_push_rewrite: 'was rewritten by a foreign push that drops approved commits',
   pr_closed: "can't be merged: its pull request was closed without merging",
   integration_rewrite: 'was rebuilt: publishing it rewrites the open pull request',
+  repository_not_writable: "can't be delivered: its Repository is not writable",
 };
 
 /** The line a Blocker Approval shows in a list. */

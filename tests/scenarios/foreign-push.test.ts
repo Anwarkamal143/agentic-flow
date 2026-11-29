@@ -24,6 +24,8 @@ import {
 } from '../support/factory.js';
 import { fakeGitHub, type FakeGitHub } from '../support/github.js';
 import {
+  createProject,
+  declareCommands,
   json,
   post,
   skipPlanApproval,
@@ -122,7 +124,7 @@ function script(integration: Record<string, unknown>[], reviews: Record<string, 
     scope: { writable: ['src/a.ts'], forbidden: [] },
     dependsOn: [],
     acceptance: ['AC-01'],
-    verification: [{ key: 'test', command: 'test -f src/a.ts', criteria: ['AC-01'] }],
+    verification: [{ key: 'test', command: 'exists', args: ['src/a.ts'], criteria: ['AC-01'] }],
   };
   return scriptWith(
     { planning: [{ output: { tasks: [task] } }] },
@@ -154,10 +156,12 @@ async function start(integration: Record<string, unknown>[], reviews: Record<str
     github: { token: 'env:GH_ACCESS', apiBaseUrl: gh.url, pollIntervalMs: 250, checksGraceMs: 0 },
   });
   const rt = await startRuntime(home, { env: { ...gh.gitEnv(), GH_ACCESS } });
+  await createProject(rt, 'demo');
   const added = await rt.home.cli(['repo', 'add', src, '--project', 'demo', '--yes']);
   expect(added.code, added.stderr).toBe(0);
   const [repo] = await json<RepoBody[]>(rt.request('/v1/repositories'));
   if (repo === undefined) throw new Error('no Repository');
+  await declareCommands(rt, repo.id);
   await skipPlanApproval(rt, repo.projectId);
   const res = await post(rt, '/v1/jobs', { repositoryId: repo.id, title: 'Add a' });
   expect(res.status, 'create Job').toBe(201);
@@ -169,7 +173,8 @@ async function start(integration: Record<string, unknown>[], reviews: Record<str
     (p) => p.lastPolledAt !== null,
     'the first poll',
   );
-  return { gh, rt, repo, jobId: job.id, pr, branch: `factory/${job.id}/integration` };
+  const branch = `factory/${job.id}/integration`;
+  return { gh, rt, repo, src, remote, jobId: job.id, pr, branch };
 }
 
 const stagesOf = (job: JobBody, stageId: string) =>
@@ -226,13 +231,17 @@ async function reportOf(rt: RunningRuntime, jobId: string): Promise<ReportBody> 
   return json<ReportBody>(rt.request(`/v1/artifacts/${id}/content`));
 }
 
-/** `true` when `ancestor` is reachable from `descendant` in `repo`. */
+/**
+ * `true` when `ancestor` is reachable from `descendant` in `repo`, which must
+ * hold both. Only git's exit code 1 means "no"; any other failure is thrown.
+ */
 function descends(repo: string, ancestor: string, descendant: string): boolean {
   try {
     git(repo, ['merge-base', '--is-ancestor', ancestor, descendant]);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    if ((err as { status?: unknown }).status === 1) return false;
+    throw err;
   }
 }
 
@@ -409,13 +418,16 @@ describe('foreign pushes to the Integration Branch (#63)', { timeout: 240_000 },
   });
 
   it('blocks a foreign rewrite of the Integration Branch on a human, and on adopt_rewrite verifies and reviews it and lists the dropped approved commits', async () => {
-    const { gh, rt, repo, jobId, pr, branch } = await start([], [APPROVE]);
+    const { gh, rt, repo, src, remote, jobId, pr, branch } = await start([], [APPROVE]);
     const approvedHead = pr.headSha;
     // Someone force-pushes a rewrite: one commit on the default branch, inside the scope.
     const rewrite = gh.forcePushForeignCommit(FULL_NAME, branch, {
       'src/a.ts': 'export const a = 5;\n',
     });
-    expect(descends(repo.clonePath, approvedHead, rewrite)).toBe(false);
+    // Both heads in the operator's checkout: the factory fetches the rewrite only when it polls.
+    git(src, ['fetch', '--quiet', repo.clonePath, approvedHead]);
+    git(src, ['fetch', '--quiet', remote.bareDir, branch]);
+    expect(descends(src, approvedHead, rewrite)).toBe(false);
     await until(
       () => readJob(rt, jobId),
       (j) => stagesOf(j, 'integration_review').at(-1) === 'waiting_human',

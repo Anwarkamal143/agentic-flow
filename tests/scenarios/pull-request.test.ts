@@ -31,6 +31,8 @@ import {
 import { fakeGitHub, type FakeGitHub } from '../support/github.js';
 import { emptyDeliveryNote } from '@factory/domain';
 import {
+  createProject,
+  declareCommands,
   json,
   post,
   skipPlanApproval,
@@ -102,7 +104,9 @@ function fileTask(key: string) {
     scope: { writable: [`src/${key}.ts`], forbidden: [] },
     dependsOn: [],
     acceptance: ['AC-01'],
-    verification: [{ key: 'test', command: `test -f src/${key}.ts`, criteria: ['AC-01'] }],
+    verification: [
+      { key: 'test', command: 'exists', args: [`src/${key}.ts`], criteria: ['AC-01'] },
+    ],
   };
 }
 
@@ -169,7 +173,7 @@ function emptyScript() {
     scope: { writable: ['src/math.ts'], forbidden: [] },
     dependsOn: [],
     acceptance: ['AC-01'],
-    verification: [{ key: 'test', command: 'test -f src/math.ts', criteria: ['AC-01'] }],
+    verification: [{ key: 'test', command: 'exists', args: ['src/math.ts'], criteria: ['AC-01'] }],
   };
   return scriptWith(
     { planning: [{ output: { tasks: [task] } }] },
@@ -211,10 +215,12 @@ const runtimeEnv = (gh: FakeGitHub, extra: Record<string, string> = {}) => ({
 });
 
 async function register(rt: RunningRuntime, src: string): Promise<RepoBody> {
+  await createProject(rt, 'demo');
   const added = await rt.home.cli(['repo', 'add', src, '--project', 'demo', '--yes']);
   expect(added.code, added.stderr).toBe(0);
   const [repo] = await json<RepoBody[]>(rt.request('/v1/repositories'));
   if (repo === undefined) throw new Error('no Repository');
+  await declareCommands(rt, repo.id);
   await skipPlanApproval(rt, repo.projectId);
   return repo;
 }
@@ -242,7 +248,73 @@ function text(html: string): string {
   return html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
 }
 
+/** GitHub's closing keyword syntax: a keyword, an optional colon, then a reference. */
+const CLOSES = /(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:[\w.-]+\/[\w.-]+)?#\d+/i;
+
 describe('the pull request', { timeout: 120_000 }, () => {
+  it("breaks closing keywords in the PR's title and in the commits an agent made, before anything is verified", async () => {
+    const work = writes('src/a.ts');
+    const script = scriptWith(
+      { planning: [{ output: { tasks: [fileTask('a')] } }] },
+      {
+        a: [
+          {
+            steps: [
+              { write: { path: 'src/a.ts', content: 'export const x = 0;\n' } },
+              { commit: 'Start on a' },
+              { write: { path: 'src/a.ts', content: 'export const x = 1;\n' } },
+              { commit: 'Finish a\n\nFixes #7 and closes: acme/other#8.' },
+              // The result names the commit as the developer made it.
+              {
+                run: `mkdir -p .factory && printf '%s' '${JSON.stringify({ ...work.result, commits: ['SHA'] })}' | sed "s/SHA/$(git rev-parse HEAD)/" > .factory/result.json`,
+              },
+              { write: { path: 'src/a.ts', content: 'export const x = 2;\n' } },
+            ],
+          },
+        ],
+      },
+      { a: [APPROVE] },
+    );
+    const { home, gh, src } = await githubHome(script);
+    const rt = await startRuntime(home, { env: runtimeEnv(gh) });
+    const repo = await register(rt, src);
+    const created = await post(rt, '/v1/jobs', { repositoryId: repo.id, title: 'Crash, fixes #9' });
+    const { id } = (await created.json()) as JobBody;
+    const job = await waitForJob(rt, id, settled, 90_000);
+    expect(job.status, rt.output()).toBe('waiting_human');
+
+    const [pr] = gh.pullRequests(FULL_NAME);
+    expect(pr?.title).not.toMatch(CLOSES);
+    expect(pr?.title.replaceAll('\u200b', '')).toBe('Crash, fixes #9');
+    const branch = `factory/${id}/integration`;
+    const log = git(repo.clonePath, ['log', '--format=%an|%B%x00', `main..${branch}`]);
+    expect(log).not.toMatch(CLOSES);
+    expect(log.replaceAll('\u200b', '')).toContain(
+      'Finish a\n\nFixes #7 and closes: acme/other#8.',
+    );
+    expect(log).toContain('Start on a');
+    expect(log).toContain('wip: uncommitted changes left by the Harness');
+    expect(git(repo.clonePath, ['show', `${branch}:src/a.ts`])).toContain('x = 2');
+
+    // Only the message changed: the commit the developer named still counts, and is kept.
+    const [attempt] = await json<
+      { id: string; headSha: string; protocolViolations: unknown[]; commits: string[] }[]
+    >(rt.request(`/v1/jobs/${id}/attempts`));
+    expect(attempt?.protocolViolations).toEqual([]);
+    expect(attempt?.commits).toHaveLength(3);
+    const events = await json<EventBody[]>(rt.request(`/v1/jobs/${id}/events?limit=1000`));
+    const reworded = events.find((e) => e.type === 'attempt.commits_reworded');
+    expect(reworded?.payload).toMatchObject({ toSha: attempt?.headSha });
+    expect(
+      git(repo.clonePath, [
+        'log',
+        '-1',
+        '--format=%B',
+        `refs/factory/reworded/${attempt?.id ?? ''}~1`,
+      ]),
+    ).toContain('Fixes #7');
+  });
+
   it('C1: opens a PR from the Integration Branch to the default branch, its head the SHA the Integration Review approved', async () => {
     const { home, gh, src } = await githubHome(
       twoTaskScript('Revert the merge commit; nothing to migrate.'),
@@ -265,7 +337,7 @@ describe('the pull request', { timeout: 120_000 }, () => {
     const approval = reviews.find(
       (r) => r.taskId === integrationTask?.id && r.outcome === 'approved',
     );
-    expect(approval?.promptTemplate.id).toBe('integration-review-packet@1');
+    expect(approval?.promptTemplate.id).toBe('integration-review-packet@2');
     const branch = `factory/${job.id}/integration`;
 
     // On the fake GitHub: one PR, correct base, head and body; its head SHA is the approved one.
@@ -285,7 +357,7 @@ describe('the pull request', { timeout: 120_000 }, () => {
     expect(body).toMatch(/\*\*AC-01\*\* \(mandatory\): \*\*pass\*\*/);
     expect(body).toContain('## Commands run on the integration head');
     expect(body).toContain(String(approval?.headSha));
-    expect(body).toContain('test -f src/a.ts');
+    expect(body).toContain("test -f 'src/a.ts'");
     expect(body).toContain('## Risks');
     expect(body).toContain('The constant could use a clearer name.');
     expect(body).toContain('## Rollback');
@@ -329,7 +401,7 @@ describe('the pull request', { timeout: 120_000 }, () => {
     const completed = await waitForJob(rt, job.id, (j) => j.status === 'completed', 30_000);
     expect(stagesOf(completed, 'merge')).toEqual(['succeeded']);
     const report = await reportOf(rt, job.id);
-    expect(report.reportVersion).toBe(6);
+    expect(report.reportVersion).toBe(7);
     expect(report.outcome).toBe('completed');
     expect(report.pullRequests).toEqual([
       {
@@ -343,6 +415,7 @@ describe('the pull request', { timeout: 120_000 }, () => {
         mergeSha,
         adopted: false,
         ci: report.pullRequests[0]?.ci ?? null,
+        mergedBefore: [],
       },
     ]);
     expect(report.pullRequests[0]?.ci).not.toBeNull();

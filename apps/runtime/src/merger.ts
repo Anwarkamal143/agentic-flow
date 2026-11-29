@@ -23,6 +23,7 @@ import type { Tx } from '@factory/db';
 
 type ChangeBody = (tx: Tx, state: JobState, step: StageRunStepper) => unknown;
 import {
+  coordinatesOf,
   failMerge,
   label,
   MERGER,
@@ -89,7 +90,7 @@ export class Merger {
     if (!started) return false;
     const { github, db } = this.deps;
     for (const { pr, method, approved } of pendingMerges(db, jobId)) {
-      const repo = { owner: pr.owner, name: pr.name };
+      const repo = coordinatesOf(pr);
       const what = label(pr);
       if (approved === null) {
         this.change(jobId, (tx, state, step) => {

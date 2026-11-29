@@ -143,6 +143,44 @@ export async function currentBranch(repo: string): Promise<string> {
   return (await git(['-C', repo, 'symbolic-ref', '--short', 'HEAD'])).trim();
 }
 
+/**
+ * Every path tracked at `rev` (plumbing only: reads objects, never the index
+ * or the working tree, so it is safe in a source checkout). A `rev` that names
+ * no commit (an empty repository) has none.
+ */
+export async function committedPaths(repo: string, rev: string): Promise<string[]> {
+  try {
+    const out = await git(['-C', repo, 'ls-tree', '-r', '-z', '--name-only', rev]);
+    return out.split('\0').filter((p) => p !== '');
+  } catch (err) {
+    if (err instanceof GitError) return [];
+    throw err;
+  }
+}
+
+/**
+ * The content of `path` at `rev`, or undefined when it is absent, not a file,
+ * or larger than `maxBytes`. Plumbing only (`cat-file`, no filters applied).
+ */
+export async function committedFile(
+  repo: string,
+  rev: string,
+  path: string,
+  maxBytes: number,
+): Promise<string | undefined> {
+  const object = `${rev}:${path}`;
+  try {
+    if ((await git(['-C', repo, 'cat-file', '-t', object])).trim() !== 'blob') return undefined;
+    if (Number((await git(['-C', repo, 'cat-file', '-s', object])).trim()) > maxBytes) {
+      return undefined;
+    }
+    return await git(['-C', repo, 'cat-file', 'blob', object]);
+  } catch (err) {
+    if (err instanceof GitError) return undefined;
+    throw err;
+  }
+}
+
 // ---- Factory Clone and Worktree operations ----------------------------------
 // These run only in the factory's own clone and its Worktrees, never in a source checkout.
 // A Harness can change a Worktree's shared `.git` config, so every factory git call in
@@ -408,6 +446,81 @@ export async function commitTree(
     },
   );
   return out.trim();
+}
+
+/**
+ * Rewrites the messages of the unpublished commits at the Worktree's HEAD:
+ * those not reachable from `base`, a remote-tracking branch, or a ref matching
+ * the glob `keep` (the commits something is already tied to). Trees, authors
+ * and dates stay; a commit is made again only when its message or a parent
+ * changed. The old head is first pinned at `pin`, so nothing is lost, then the
+ * checked-out branch moves (`reset --soft`: the same tree). `undefined`, and
+ * nothing changes, when `reword` changes no message. No hook runs.
+ */
+export async function rewordCommits(
+  worktree: string,
+  opts: { base: string; keep: string; pin: string },
+  reword: (message: string) => string,
+): Promise<{ fromSha: string; toSha: string; reworded: string[] } | undefined> {
+  const FIELDS = ['%H', '%T', '%P', '%an', '%ae', '%ad', '%cn', '%ce', '%cd', '%B'];
+  const out = await worktreeGit(worktree, [
+    'log',
+    '-z',
+    '--topo-order',
+    '--reverse',
+    '--date=raw',
+    `--format=${FIELDS.join('%x00')}`,
+    'HEAD',
+    '--not',
+    opts.base,
+    `--glob=${opts.keep}`,
+    '--remotes',
+  ]);
+  const values = out.split('\0');
+  const commits = Array.from({ length: Math.floor(values.length / FIELDS.length) }, (_, i) => {
+    const [sha = '', tree = '', parents = '', ...rest] = values.slice(
+      i * FIELDS.length,
+      (i + 1) * FIELDS.length,
+    );
+    const [authorName = '', authorEmail = '', authorDate = '', ...committed] = rest;
+    const [committerName = '', committerEmail = '', committerDate = '', message = ''] = committed;
+    return {
+      sha,
+      tree,
+      parents: parents === '' ? [] : parents.split(' '),
+      message,
+      identity: {
+        GIT_AUTHOR_NAME: authorName || FACTORY_COMMITTER.name,
+        GIT_AUTHOR_EMAIL: authorEmail || FACTORY_COMMITTER.email,
+        GIT_AUTHOR_DATE: authorDate,
+        GIT_COMMITTER_NAME: committerName || FACTORY_COMMITTER.name,
+        GIT_COMMITTER_EMAIL: committerEmail || FACTORY_COMMITTER.email,
+        GIT_COMMITTER_DATE: committerDate,
+      },
+    };
+  });
+  const reworded = commits.filter((c) => reword(c.message) !== c.message).map((c) => c.sha);
+  const fromSha = await resolveCommit(worktree, 'HEAD');
+  if (reworded.length === 0 || fromSha === undefined) return undefined;
+  const replaced = new Map<string, string>();
+  for (const c of commits) {
+    const parents = c.parents.map((p) => replaced.get(p) ?? p);
+    if (!reworded.includes(c.sha) && parents.every((p, i) => p === c.parents[i])) continue;
+    const made = await git(
+      [
+        ...['-C', worktree, ...NO_HOOKS, 'commit-tree', c.tree],
+        ...parents.flatMap((p) => ['-p', p]),
+        ...['-m', reword(c.message)],
+      ],
+      { env: { ...worktreeGitEnv(), ...c.identity } },
+    );
+    replaced.set(c.sha, made.trim());
+  }
+  const toSha = replaced.get(fromSha);
+  if (toSha === undefined) throw new Error(`the head ${fromSha} was not made again`);
+  await updateRef(worktree, opts.pin, fromSha);
+  await worktreeGit(worktree, ['reset', '--quiet', '--soft', toSha]);
+  return { fromSha, toSha, reworded };
 }
 
 /** Points `ref` (a full ref name, such as `refs/factory/attempts/<id>`) at `sha`. */
