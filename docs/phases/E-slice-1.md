@@ -42,7 +42,7 @@ Two agents reviewed `73f91a4...56eaff4` by reading the code, one against the sta
 
 - **No ignore option:** a fake key in a test fixture or a documentation example blocks the Job. Generate such values when the tests run.
 - **What is missed:** encoded or otherwise transformed secrets, UTF-16 files, archives, kinds of secret without a rule, and known values under 16 characters (redaction starts at 8).
-- **An open pull request rules out a rebuild,** even for a secret only in unpushed Rework: the only option is to cancel the Job. This is a gap in the spec, not only a limitation: spec #123 and ADR-0080 promise a rebuild for unpushed work (**spec issue 54**, open). Cancel-only is accepted for slice 1. That answer was relayed from session s-factory-9a, which chose it under the user's delegation. **The user hasn't reviewed it and can change it in this review.** E7 is unaffected, because it doesn't cover rebuilding.
+- **An open pull request rules out a rebuild,** even for a secret only in unpushed Rework: the only option is to cancel the Job. This is a gap in the spec, not only a limitation: spec #123 and ADR-0080 promise a rebuild for unpushed work (**spec issue 54**, open). The user confirmed cancel-only for slice 1 directly on 2026-11-30. E7 is unaffected, because it doesn't cover rebuilding.
 - **A Plan Task can stay blocked** after GitHub is cleaned up, if its own commits hold the secret. The only way out is to cancel the Job.
 - **After a Replan,** a Task that shared another Task's item can be left blocked with no item (ADR-0089).
 - **GitHub can keep removed commits reachable,** and a human can still merge there. Only rotating the secret protects it.
