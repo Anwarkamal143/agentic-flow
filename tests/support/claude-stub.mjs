@@ -16,6 +16,7 @@
  *     { output }                 the final result text is the JSON of `output`
  *     { steps, result }          developer: write/commit steps, then the Task Result file
  *     { error: { subtype, errors, exitCode } }   a failed Harness Run
+ *     { recoveredError }         first, a structured API error that the run then recovers from
  *     { say }                    prints this text as the agent's, besides anything else
  *     { limit: rate_limit_info } after its steps, a `rate_limit_event` with this, then the run fails with the
  *                                structured error `rate_limit`
@@ -125,6 +126,14 @@ if (response.hang === true) {
   setInterval(() => undefined, 1_000);
 } else {
   record({});
+  if (response.recoveredError !== undefined) {
+    emit({
+      type: 'assistant',
+      error: response.recoveredError,
+      parent_tool_use_id: null,
+      message: { content: [{ type: 'text', text: 'API Error' }] },
+    });
+  }
   if (response.say !== undefined) {
     emit({
       type: 'assistant',

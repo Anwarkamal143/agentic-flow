@@ -96,6 +96,13 @@ describe('evaluateBudget', () => {
     const authorized = { added: 1, unknownRuns: 0, unenforceable: true };
     expect(evaluate({ soft: 5 }, 0, { enforceable: false, authorized }).stops).toBe(false);
   });
+
+  it('asks once per period about a dollar limit that cannot work, whatever its unknown costs', () => {
+    const authorized = { added: 1, unknownRuns: 1, unenforceable: true };
+    const more = { enforceable: false, unknownRuns: 5, authorized };
+    expect(evaluate({ soft: 5 }, 0, more).stops).toBe(false);
+    expect(evaluate({ soft: 5 }, 0, { ...more, enforceable: true }).stops).toBe(true);
+  });
 });
 
 describe('editBypassesApproval', () => {
@@ -134,6 +141,21 @@ describe('editBypassesApproval', () => {
 
   it('allows removing a dollar limit that cannot work', () => {
     expect(edit({ soft: 5 }, {}, 0, { enforceable: false })).toBe(false);
+  });
+
+  it('still refuses raising a limit that was reached, once more was authorized', () => {
+    const input = {
+      before: limits({ soft: 100 }),
+      after: limits({ soft: 1e9 }),
+      used: { known: 100, unknownRuns: 0 },
+      authorized: { ...nothing, added: 1 },
+      enforceable: true,
+    };
+    expect(editBypassesApproval(input)).toBe(true);
+  });
+
+  it('refuses removing a dollar limit that was reached before it stopped working', () => {
+    expect(edit({ soft: 5 }, {}, 5, { enforceable: false })).toBe(true);
   });
 });
 

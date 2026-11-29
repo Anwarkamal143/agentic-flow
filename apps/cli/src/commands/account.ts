@@ -32,7 +32,7 @@ export async function accountList(opts: { json: boolean }): Promise<number> {
     `${a.name}${a.active ? ' (active)' : ''}`,
     `  id:       ${a.id} (version ${String(a.version)})`,
     `  harness:  ${a.harnessId}${a.billing === null ? '' : `, billing ${a.billing}`}`,
-    `  runs:     ${describePlaces(a)}`,
+    `  in use:   ${describePlaces(a)}`,
     ...(a.pause === null ? [] : [`  ${describeAccountPause(a.pause)}`]),
     `  usage:    ${describeUsageTotals(a.usage)}`,
   ]);
@@ -181,6 +181,6 @@ function describeChange(p: AccountChangePreview, flags: ChangeFlags): string {
 /** How many of the account's concurrent Harness Runs are in use. */
 function describePlaces(a: HarnessAccount): string {
   return a.maxConcurrentRuns === null
-    ? `${String(a.runsInUse)} in use, no limit`
-    : `${String(a.runsInUse)} of ${String(a.maxConcurrentRuns)} in use`;
+    ? `${String(a.runsInUse)} Harness Runs, no limit`
+    : `${String(a.runsInUse)} of ${String(a.maxConcurrentRuns)} Harness Runs`;
 }

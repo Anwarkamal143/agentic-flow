@@ -29,7 +29,7 @@ import {
   type ExpiresPolicy,
   type SetBudgetInput,
 } from '@factory/domain';
-import { and, asc, eq, gte, ne, sql } from 'drizzle-orm';
+import { and, asc, eq, gte, inArray, ne, sql } from 'drizzle-orm';
 import { auditOf, recordAudit } from './audit.js';
 import type { Clock } from './clock.js';
 import { ApiFailure } from './errors.js';
@@ -131,9 +131,32 @@ function usedBy(
     .filter((r) => !monthly || monthOf(Date.parse(r.endedAt), at.zone) === at.period)
     .map(({ run }) => ({ state: HarnessRunStateSchema.parse(run.state), usage: run }));
   const totals = usageTotals(runs);
+  const older = unrecordedIn(db, row, at);
   return row.unit === 'usd'
-    ? { known: totals.costUsd, unknownRuns: totals.unknownCostRuns }
-    : { known: totals.tokens, unknownRuns: totals.unknownTokenRuns };
+    ? { known: totals.costUsd, unknownRuns: totals.unknownCostRuns + older }
+    : { known: totals.tokens, unknownRuns: totals.unknownTokenRuns + older };
+}
+
+/** The Budget's Harness Runs from before accounts, in its period: unknown, never zero. */
+function unrecordedIn(
+  db: FactoryDb | Tx,
+  row: BudgetRow,
+  at: { period: string; zone: string },
+): number {
+  const older = schema.unrecordedHarnessRuns;
+  const subject = {
+    job: eq(older.jobId, row.subjectId),
+    project: eq(schema.jobs.projectId, row.subjectId),
+    account: eq(older.accountId, row.subjectId),
+  }[BudgetScopeSchema.parse(row.scope)];
+  return db
+    .select({ startedAt: older.startedAt })
+    .from(older)
+    .innerJoin(schema.jobs, eq(schema.jobs.id, older.jobId))
+    .where(subject)
+    .all()
+    .filter((r) => row.scope === 'job' || monthOf(Date.parse(r.startedAt), at.zone) === at.period)
+    .length;
 }
 
 /** A dollar limit can't work on a subscription: no Harness Run's cost is known. */
@@ -148,6 +171,16 @@ function enforceable(db: FactoryDb | Tx, row: Pick<BudgetRow, 'scope' | 'subject
           .get()
       : activeAccount(db);
   return account?.billing !== 'subscription';
+}
+
+/** A `budget` item's `subject_ref`: one Budget's one period. */
+function subjectRefOf(budgetId: string, period: string): string {
+  return `${budgetId}:${period}`;
+}
+
+/** The Budget a `budget` item is about. */
+function budgetIdOf(item: Pick<AnyApprovalRow, 'subjectRef'>): string {
+  return item.subjectRef.slice(0, item.subjectRef.lastIndexOf(':'));
 }
 
 /** Every Budget a Harness Run of the Job on the account must fit. */
@@ -203,7 +236,7 @@ export function reconcileBudgets(tx: Tx, now: number): void {
   const active = activeAccount(tx)?.id;
   for (const row of tx.select().from(schema.budgets).all()) {
     const standing = standingOf(tx, row, now);
-    const subjectRef = `${row.id}:${standing.period}`;
+    const subjectRef = subjectRefOf(row.id, standing.period);
     const finished = row.scope === 'job' && jobFinished(tx, row.subjectId);
     const applies = !finished && (row.scope !== 'account' || row.subjectId === active);
     const stops = applies && standing.verdict.stops;
@@ -246,7 +279,7 @@ function openItems(db: FactoryDb | Tx, budgetId: string): AnyApprovalRow[] {
     .from(schema.approvals)
     .where(and(eq(schema.approvals.kind, KIND), eq(schema.approvals.state, 'open')))
     .all()
-    .filter((item) => item.subjectRef.startsWith(`${budgetId}:`));
+    .filter((item) => budgetIdOf(item) === budgetId);
 }
 
 function openItem(tx: Tx, standing: Standing, subjectRef: string): void {
@@ -345,11 +378,11 @@ export function decideBudget(
   const budget = tx
     .select()
     .from(schema.budgets)
-    .where(eq(schema.budgets.id, row.subjectRef.slice(0, row.subjectRef.lastIndexOf(':'))))
+    .where(eq(schema.budgets.id, budgetIdOf(row)))
     .get();
   if (budget === undefined) throw new Error(`Inbox Item ${row.id} names no Budget`);
   const before = standingOf(tx, budget, now);
-  if (row.subjectRef !== `${budget.id}:${before.period}`) {
+  if (row.subjectRef !== subjectRefOf(budget.id, before.period)) {
     throw new ApiFailure(409, 'period_ended', 'this period has ended, so its limits apply no more');
   }
   const { amount } = input;
@@ -399,8 +432,11 @@ export function budgetProject(
   item: Pick<AnyApprovalRow, 'kind' | 'subjectRef'>,
 ): string | undefined {
   if (item.kind !== KIND) return undefined;
-  const id = item.subjectRef.slice(0, item.subjectRef.lastIndexOf(':'));
-  const budget = db.select().from(schema.budgets).where(eq(schema.budgets.id, id)).get();
+  const budget = db
+    .select()
+    .from(schema.budgets)
+    .where(eq(schema.budgets.id, budgetIdOf(item)))
+    .get();
   return budget?.scope === 'project' ? budget.subjectId : undefined;
 }
 
@@ -423,7 +459,7 @@ function show(db: FactoryDb | Tx, standing: Standing): Budget {
     unenforceable: verdict.unenforceable,
     warnedAt,
     approvalId:
-      openItems(db, row.id).find((i) => i.subjectRef === `${row.id}:${period}`)?.id ?? null,
+      openItems(db, row.id).find((i) => i.subjectRef === subjectRefOf(row.id, period))?.id ?? null,
   };
 }
 
@@ -556,6 +592,30 @@ export class BudgetService {
       this.onCommit();
     });
     this.alarm = { at, cancel };
+  }
+
+  /** Closes the Approval of a Job that has finished. Call after every change. */
+  closeFinished(): void {
+    const finished = this.db
+      .select({ jobId: schema.approvals.jobId })
+      .from(schema.approvals)
+      .innerJoin(schema.jobs, eq(schema.jobs.id, schema.approvals.jobId))
+      .where(
+        and(
+          eq(schema.approvals.kind, KIND),
+          eq(schema.approvals.state, 'open'),
+          inArray(schema.jobs.status, [...TERMINAL_JOB_STATUSES]),
+        ),
+      )
+      .get();
+    if (this.closed || finished === undefined) return;
+    this.db.transaction(
+      (tx) => {
+        reconcileBudgets(tx, this.clock.now());
+      },
+      { behavior: 'immediate' },
+    );
+    this.onCommit();
   }
 
   close(): void {

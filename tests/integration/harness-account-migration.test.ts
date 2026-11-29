@@ -45,6 +45,17 @@ describe('the upgrade to Harness Accounts', { timeout: 90_000 }, () => {
       .from(schema.attempts)
       .where(isNotNull(schema.attempts.processJson))
       .all();
+    // Events from before accounts name no record either.
+    for (const event of handle.db.select().from(schema.events).all()) {
+      const payload = JSON.parse(event.payloadJson) as Record<string, unknown>;
+      if (!event.type.startsWith('harness_run.')) continue;
+      delete payload['harnessRunId'];
+      handle.db
+        .update(schema.events)
+        .set({ payloadJson: JSON.stringify(payload) })
+        .where(eq(schema.events.seq, event.seq))
+        .run();
+    }
     const recorded = JSON.parse(left?.processJson ?? '{}') as Record<string, unknown>;
     expect(recorded['harnessRunId']).toBeDefined();
     delete recorded['harnessRunId'];
@@ -69,6 +80,21 @@ describe('the upgrade to Harness Accounts', { timeout: 90_000 }, () => {
       { role: 'developer', accountId: account?.id, state: 'finished', usage },
       { role: 'reviewer', accountId: account?.id, state: 'finished' },
     ]);
+    // The four proposal Stages ran before accounts: their usage is unknown, never zero.
+    for (const scope of [
+      ['job', job.id],
+      ['project', 'demo'],
+      ['account', account?.id ?? ''],
+    ] as const) {
+      const set = await home.cli(['budget', 'set', ...scope, 'tokens', '--soft', '1000000']);
+      expect(set.code, set.stderr).toBe(0);
+    }
+    const budgets = await json<{ used: unknown; incomplete: boolean }[]>(
+      after.request('/v1/budgets'),
+    );
+    // The developer's 10 are known; the reviewer's usage isn't scripted.
+    const expected = { used: { known: 10, unknownRuns: 5 }, incomplete: true };
+    expect(budgets).toMatchObject([expected, expected, expected]);
     const attempts = await json<{ usage: unknown }[]>(after.request(`/v1/jobs/${job.id}/attempts`));
     expect(attempts[0]).toMatchObject({ usage });
   });

@@ -9,6 +9,9 @@
  * capacity token per limit (global, per Repository, per Job), then moves the
  * Task `ready → claimed` (and its Stage, `execution`, `integration` or
  * `integration_review`, `queued → running`). Any failure rolls all of it back.
+ * A claim that will start a Harness Run also reserves its place in the account
+ * (ADR-0093), and one for an Attempt that waited goes on with that Attempt: its
+ * Task's state doesn't change.
  * The tokens share the Task lease's `lease_id`, so they are released with it
  * when the Attempt ends; the Project slot is the Job's, released once the Job
  * has nothing in flight.

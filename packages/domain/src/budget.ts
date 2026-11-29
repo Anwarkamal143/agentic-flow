@@ -86,8 +86,9 @@ export function evaluateBudget(input: BudgetInput): BudgetVerdict {
   return {
     stops:
       reached.length > 0 ||
-      (stopping && used.unknownRuns > authorized.unknownRuns) ||
-      (stopping && !enforceable && !authorized.unenforceable),
+      // A dollar limit that can't work asks once per period: every cost is unknown.
+      (stopping &&
+        (enforceable ? used.unknownRuns > authorized.unknownRuns : !authorized.unenforceable)),
     // Only what is known can cancel work.
     cancels: limits.cancelOnHard && reached.includes('hard'),
     warns: enforceable && limits.warn !== null && used.known >= limits.warn,
@@ -99,20 +100,21 @@ export function evaluateBudget(input: BudgetInput): BudgetVerdict {
 
 /**
  * Whether an edit would continue past a limit without its Approval: it raises
- * or removes a limit already reached, or lets stopped work go on. A dollar
- * limit that can't work was never reached, so it may be removed. Pure.
+ * or removes a limit this period already reached (whatever was authorized
+ * since), or lets stopped work go on. A dollar limit that can't work may be
+ * removed, unless it was reached while it still could. Pure.
  */
 export function editBypassesApproval(
   input: Omit<BudgetInput, 'limits'> & { before: BudgetLimits; after: BudgetLimits },
 ): boolean {
   const { before, after, ...rest } = input;
-  if (!rest.enforceable) return false;
-  const was = evaluateBudget({ ...rest, limits: before });
-  const raised = was.reached.some((name) => {
+  const raised = (['soft', 'hard'] as const).some((name) => {
     const [from, to] = [before[name], after[name]];
-    return from !== null && (to === null || to > from);
+    return from !== null && rest.used.known >= from && (to === null || to > from);
   });
-  return raised || (was.stops && !evaluateBudget({ ...rest, limits: after }).stops);
+  if (raised || !rest.enforceable) return raised;
+  const stops = (limits: BudgetLimits) => evaluateBudget({ ...rest, limits }).stops;
+  return stops(before) && !stops(after);
 }
 
 // ---- periods ------------------------------------------------------------------------

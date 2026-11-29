@@ -292,6 +292,7 @@ Everything that needs a human is an **Inbox item**, with fixed options, a recomm
 | `spec_change` | a `spec` finding produced a new spec | approve, request changes, reject |
 | `blocker` | a cap was reached, `recovery_uncertain`, `base_merge_conflict`, `setup_failed`, `ci_failed`, `pr_closed`, `foreign_push_*`, `integration_rewrite`, … | grant, retry, rework, replan, re-run checks, reopen the PR, cancel the job, … |
 | `merge` | the Merge Gate passed under `human_approval` | approve the merge, request changes, cancel |
+| `budget` | a Budget reached its soft or hard limit, has unknown usage, or can't be enforced | authorize a specific amount, keep paused |
 | `cleanup` | a job was cancelled | `worktrees`, `pull_request`, `remote_branch`: each one keeps by default |
 
 While a question waits, **no agent process is alive**. The lease and its capacity tokens are released and the worktree is kept, so the job survives a restart while it waits.
@@ -503,6 +504,9 @@ Run commands with `pnpm factory <cmd>` (or `node apps/cli/dist/main.js <cmd>`). 
 | `plan show <job> [--raw]` | Show the plan for approval (`--raw`: the plan as JSON, ready for `plan edit`) |
 | `plan edit <job> --file <plan.json>` | Replace the waiting plan with yours (validated; this is not a replan) |
 | `plan request-changes <job> --feedback <t>` | Send the plan back to the planner (a replan, capped) |
+| `account list` / `account set <account> <key> <value>` / `account resume <account>` | Show the Harness Accounts, set one's name or its limit on concurrent Harness Runs, or end its pause |
+| `account change` / `account withdraw` / `job resume <job>` | Preview and confirm a change of account (applied at the next restart), withdraw it, and then let each unfinished job go on |
+| `budget list` / `budget set <scope> <subject> <tokens\|usd> …` | Show or set the Budgets of a job, a project or an account (none by default) |
 | `inbox [--all]` | List open Inbox items (`--all` includes deferred ones) |
 | `inbox show <id>` | Show an item, its version and its options |
 | `inbox decide <id> <option> --expect-version <n> [--comment <t>] [--grant <n>] [--subject <ref>]` | Decide an item |
@@ -524,6 +528,7 @@ Run commands with `pnpm factory <cmd>` (or `node apps/cli/dist/main.js <cmd>`). 
 | `/activity` | running attempts, with the live redacted output tail and the security tier |
 | `/projects`, `/projects/[id]`, `/repositories/[id]` | projects and repositories, with a read-only preview of the configuration a new job would get |
 | `/setup`, `/setup/[step]` | the onboarding wizard. It writes through the runtime only, with the same request checks as the Inbox |
+| `/account` | the Harness Accounts, their pauses and limits, a pending account change or hand edit, and the Budgets |
 | `/inbox`, `/inbox/[id]` | open decisions. **The Inbox and the setup wizard are the dashboard's only write controls.** Each Inbox action names the item and its version, and is checked for a loopback `Host` and the dashboard's own `Origin` |
 | `/artifacts/[id]` | the content of an artifact (spec, plan, review, report, log) |
 
@@ -543,6 +548,8 @@ The API is served at `http://127.0.0.1:7420/v1`, and every request needs `Author
 | Projects and repositories | `GET\|POST /projects`, `GET /projects/:ref`, `GET …/effective-config`, `POST …/config`, `POST …/config/set`, `GET\|POST /repositories`, `POST /repositories/inspect`, `GET /repositories/:id/effective-config`, `POST /repositories/:ref/profile/detect \| apply \| set`, `POST /repositories/:ref/intake` |
 | Jobs | `GET\|POST /jobs`, `POST /jobs/from-issue`, `GET /jobs/:id`, `…/artifacts`, `…/acceptance-criteria`, `…/tasks`, `…/attempts`, `…/reviews`, `…/logs`, `…/pull-requests`, `…/worktrees`, `…/audit`, `…/events`, `POST /jobs/:id/cancel`, `POST /jobs/:id/replan` |
 | Plan | `GET /jobs/:id/plan`, `POST …/plan/approve \| reject \| request-changes \| edit` |
+| Accounts | `GET /harness-accounts`, `POST /harness-accounts/:id/set \| resume`, `GET /harness-accounts/:id/audit`, `GET /account-changes`, `GET /account-changes/audit`, `POST /account-changes/preview \| confirm \| withdraw`, `POST /jobs/:id/resume` |
+| Usage and Budgets | `GET /jobs/:id/usage`, `GET /budgets`, `POST /budgets/set`, `GET /budgets/:id/audit` |
 | Inbox | `GET /inbox`, `GET /inbox/:id`, `POST /inbox/:id/decide \| answer \| defer \| undefer` |
 | Live | `GET /events`, `GET /events/stream` (SSE; reconnect with `Last-Event-ID` to resume with no gaps or duplicates), `GET /activity`, `GET /attempts/:id/tail` |
 | Artifacts | `GET /artifacts/:id`, `GET /artifacts/:id/content` |
@@ -643,7 +650,7 @@ PROGRESS.md     the durable implementation status
 | **B** Human in the loop + parallel DAG | plan approval, the Inbox, questions, a concurrent DAG, leases, rework routing, caps, live activity, cancel cleanup | ✅ Accepted 2026-11-14 | 8 / 8 |
 | **C** GitHub delivery | the integration branch, the integration review, PRs, CI polling, staleness, the Merge Gate, the PR feedback loop | ✅ Accepted 2026-11-17 | 8 / 8 (C7 `[real]` on the sandbox repo) |
 | **D** Multi-project, multi-repo, onboarding | the config hierarchy, fair scheduling, profile detection, multi-repo jobs, the clarification engine, GitHub Issues intake, config export/import, the onboarding wizard | ✅ Accepted 2026-11-29 | 5 / 5 (Fake harness and fake GitHub only) |
-| **E** Policy hardening, budgets, evals | Tier 1 containers, the dangerous-operation policy, budgets, the redaction corpus, `pnpm eval`, backup/restore | Slice 1 of 9 (redaction and secret scanning) built, waiting for review | — |
+| **E** Policy hardening, budgets, evals | Tier 1 containers, the dangerous-operation policy, budgets, the redaction corpus, `pnpm eval`, backup/restore | Slice 1 of 9 (redaction and secret scanning) merged; slice 2 (accounts, usage and Budgets) built, waiting for review | — |
 | **F** Later | deploys, more harnesses, Linear/Jira/Slack, webhooks, GitLab, Postgres, … | Each item needs an explicit go-ahead | — |
 
 ```mermaid
@@ -664,13 +671,14 @@ The details are in [`PROGRESS.md`](PROGRESS.md) and the phase reports in [`docs/
 These are highlights. The full, current list is in [`PROGRESS.md`](PROGRESS.md#known-limitations).
 
 - Single local user only (no RBAC). The actors are `user:local`, `agent:<harness>/<attempt>` and `system:<component>`.
-- The harness is chosen by editing `config.json` by hand. Without one, jobs wait at `triage`.
+- The first harness is chosen by editing `config.json` by hand. Without one, jobs wait at `triage`. After that, change the Harness Account with `factory account change`: a hand edit to another harness or billing starts no Harness Run until you confirm it or restore the file. A login changed outside the factory can't be reliably detected.
 - `repo add` takes a local path only (registering by URL isn't built). Profile Detection covers `package.json` projects and GitHub Actions workflows only. There is no `repo list` CLI command (the API has one).
 - Multi-repo PRs are not atomic: each is merged on its own, and a human can merge them out of order on GitHub. The factory flags this but cannot prevent it.
 - Before a head is verified, unpublished agent commits whose messages would close a GitHub issue, and the new commits after them, are made again. Their signatures are lost (ADR-0072).
 - The GitHub behavior of Phases C and D is tested against a fake GitHub. Only C7 (and the check re-run test) ran against the real GitHub. A real `git push` uses git's own credentials (for example `gh auth setup-git`).
 - Tier 0 is a guardrail: the network isn't restricted, and the setup command runs on the host as your user.
-- Budgets, the 24 h approval reminder, and the backup/retention jobs are v1 (Phase E).
+- Budgets are checked against recorded usage, so Harness Runs that run at the same time can go over a limit. No real usage limit has been seen yet.
+- Backup and retention come later in Phase E. The 24 h approval reminder comes in Phase F.
 
 ## Documentation map
 

@@ -249,8 +249,19 @@ describe('changing the Harness Account', { timeout: 150_000 }, () => {
       [false, 'credit'],
     ]);
     await waitsFor(rt, job.id, 'job_held');
-    await resume(rt, job.id);
-    await completed(rt, job.id);
+
+    // Another change finds the Job already held: it is held once, by the first.
+    await confirm(rt, '--new', 'Third');
+    await rt.stop();
+    const last = await start(home);
+    await waitsFor(last, job.id, 'job_held');
+    await resume(last, job.id);
+    await completed(last, job.id);
+    const holds = (await json<EventBody[]>(last.request(`/v1/jobs/${job.id}/events`)))
+      .filter((e) => e.type === 'job.held' || e.type === 'job.resumed')
+      .map((e) => [e.type, e.payload['accountChangeId']]);
+    expect(holds).toHaveLength(2);
+    expect(holds[0]?.[1]).toBe(holds[1]?.[1]);
   });
 
   it('finishes an activation a crash cut short, once', async () => {
@@ -393,5 +404,21 @@ describe('a hand edit of config.json', { timeout: 120_000 }, () => {
     const last = await createJob(rt, repo.id, 'After');
     await completed(rt, last.id);
     expect(stub.invocations().at(-1)?.env).toContain('ANTHROPIC_API_KEY');
+  });
+
+  it("still starts when the active account's own Harness can't be used", async () => {
+    const home = await initializedHome();
+    useClaudeCode(home, claudeStub().command, { billing: 'api_key' });
+    const first = await start(home, { ANTHROPIC_API_KEY: API_KEY });
+    await first.stop();
+    patchFactoryConfig(home, { harness: { ...harnessOf(home), billing: 'subscription' } });
+
+    // The key is gone too, so the saved settings can't be used.
+    const edited = await start(home);
+    expect((await home.cli(['status'])).stdout).toContain('config.json was changed by hand');
+    await confirm(edited, '--from-config', '--new', 'Subscription');
+    await edited.stop();
+    const rt = await start(home);
+    expect(await active(rt)).toMatchObject({ name: 'Subscription', billing: 'subscription' });
   });
 });

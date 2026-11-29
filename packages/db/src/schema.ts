@@ -197,7 +197,10 @@ export const stageRuns = sqliteTable(
     blockerJson: text('blocker_json'),
     /** Why the Stage Run failed (`StageFailure`), when it did. */
     failureJson: text('failure_json'),
-    /** A `queued` proposal Stage Run: the Harness Run it starts next (`HarnessWaitState`, ADR-0093). */
+    /**
+     * A proposal Stage Run that waits, or is about to: the Harness Run it starts next
+     * (`HarnessWaitState`, ADR-0093). Saved when one is interrupted, before it is queued again.
+     */
     waitJson: text('wait_json'),
     startedAt: text('started_at'),
     finishedAt: text('finished_at'),
@@ -416,11 +419,11 @@ export const attempts = sqliteTable(
     processJson: text('process_json'),
     /**
      * The Harness Run an Attempt in progress starts next (`HarnessWaitState`,
-     * ADR-0093), while it waits to start it with no Lease, capacity token or
-     * process. Cleared when that Harness Run starts.
+     * ADR-0093), when it can't start yet or was interrupted. It then gives back its
+     * Lease and capacity tokens. Cleared when that Harness Run starts.
      */
     waitJson: text('wait_json'),
-    /** How the last developer Harness Run ended (`HarnessExit`), set on `verifying`, for a resumed verification. */
+    /** How the last developer Harness Run ended (`HarnessExit`), for a resumed verification. Set on `verifying`, or while still `running` when something outside its work ended it. */
     developerExitJson: text('developer_exit_json'),
     version: integer('version').notNull(),
   },
@@ -1016,6 +1019,27 @@ export const harnessRuns = sqliteTable(
     index('harness_runs_account').on(t.accountId),
     index('harness_runs_state').on(t.state),
   ],
+);
+
+/**
+ * A Harness Run from before Harness Accounts (ADR-0092), listed once, by the
+ * upgrade, from its event. It has no `harness_runs` row, so its usage counts as
+ * unknown in Budgets. Nothing else is known or invented about it.
+ */
+export const unrecordedHarnessRuns = sqliteTable(
+  'unrecorded_harness_runs',
+  {
+    executionId: text('execution_id').primaryKey(),
+    /** The account made from the settings it ran under. */
+    accountId: text('account_id')
+      .notNull()
+      .references(() => harnessAccounts.id),
+    jobId: text('job_id')
+      .notNull()
+      .references(() => jobs.id),
+    startedAt: text('started_at').notNull(),
+  },
+  (t) => [index('unrecorded_harness_runs_job').on(t.jobId)],
 );
 
 /**

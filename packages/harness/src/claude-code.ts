@@ -476,10 +476,13 @@ const RateLimitEventSchema = z.looseObject({
   }),
 });
 
-/** Claude Code's own error about an API request, never the agent's text. */
+/**
+ * Claude Code's own error about an API request, never the agent's text. An
+ * assistant event without one means that the Harness Run went on.
+ */
 const ApiErrorEventSchema = z.looseObject({
   type: z.literal('assistant'),
-  error: z.string(),
+  error: z.string().optional(),
   /** Set when a subagent's request failed; the Harness Run itself can go on. */
   parent_tool_use_id: z.string().nullable().optional(),
 });
@@ -527,7 +530,7 @@ export interface ClaudeStream {
   billedTo: Billing | undefined;
   /** The last `rate_limit_event`. */
   rateLimit: { status: string; resetsAt: number | undefined } | undefined;
-  /** The last structured API error (`rate_limit`, `authentication_failed`, …). */
+  /** The last top-level assistant event's API error (`rate_limit`, …), if it has one. */
   apiError: string | undefined;
   /** The last line that isn't a stream event (the CLI's own error message, usually). */
   lastText: string | undefined;

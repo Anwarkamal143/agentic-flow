@@ -274,6 +274,29 @@ describe('a Usage Window with a reset time', { timeout: 150_000 }, () => {
     expect((await attempts(rt, second.id))[0]?.exitReason).toBe('harness_failed');
     expect((await account(rt)).pause).toBeNull();
   });
+
+  it('ignores an API error the Harness Run recovered from before it failed for another reason', async () => {
+    const home = await initializedHome();
+    const stub = claudeStub({
+      responses: {
+        developer: [
+          {
+            recoveredError: 'rate_limit',
+            say: 'Working again.',
+            error: { subtype: 'error_max_turns', errors: ['too many turns'] },
+          },
+        ],
+      },
+    });
+    useClaudeCode(home, stub.command);
+    const rt = await start(home, testClock(home));
+    const repo = await registeredRepo(rt);
+    const job = await createJob(rt, repo.id);
+    const failed = await waitForJob(rt, job.id, (j) => j.status !== 'active', 60_000);
+    expect(failed.status, rt.output()).toBe('failed');
+    expect((await attempts(rt, job.id))[0]?.exitReason).toBe('harness_failed');
+    expect((await account(rt)).pause).toBeNull();
+  });
 });
 
 describe('what goes on after a limit', { timeout: 150_000 }, () => {
@@ -522,6 +545,9 @@ describe(
         expect(await startedRuns(rt, [job.id])).toBe(1);
 
         const { id } = await account(rt);
+        // The pause is a newer version than the one before it.
+        const stale = await home.cli(['account', 'resume', id, '--expect-version', '1']);
+        expect(stale.code, 'a stale version').not.toBe(0);
         const resumed = await home.cli(['account', 'resume', id]);
         expect(resumed.code, resumed.stderr).toBe(0);
         await completed(rt, job.id);

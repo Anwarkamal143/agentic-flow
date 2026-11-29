@@ -1,4 +1,4 @@
-/** The audit log's rows (ARCHITECTURE §5) for what isn't a Job's own: accounts and Budgets. */
+/** Writing and reading the audit log's rows (ARCHITECTURE §5), for accounts, Budgets and account changes. */
 import { schema, type FactoryDb, type Tx } from '@factory/db';
 import { AuditEntrySchema, type AuditEntry } from '@factory/domain';
 import { asc, eq, sql } from 'drizzle-orm';

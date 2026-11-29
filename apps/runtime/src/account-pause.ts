@@ -12,7 +12,7 @@ import {
   type HarnessExit,
   type HarnessLimit,
 } from '@factory/domain';
-import { eq, isNotNull } from 'drizzle-orm';
+import { eq, isNotNull, sql } from 'drizzle-orm';
 import type { Clock } from './clock.js';
 
 const ACTOR = 'system:scheduler';
@@ -31,7 +31,11 @@ export function limitOf(exit: HarnessExit | null): HarnessLimit | undefined {
 
 function writePause(tx: Tx, accountId: string, pause: AccountPause | null): void {
   tx.update(schema.harnessAccounts)
-    .set({ pauseJson: pause === null ? null : JSON.stringify(pause) })
+    .set({
+      pauseJson: pause === null ? null : JSON.stringify(pause),
+      // So a human's `account resume` can't end a pause they haven't seen.
+      version: sql`${schema.harnessAccounts.version} + 1`,
+    })
     .where(eq(schema.harnessAccounts.id, accountId))
     .run();
 }
@@ -118,6 +122,12 @@ export class AccountPauseTimer {
     if (passed.length > 0) {
       db.transaction((tx) => {
         for (const { account, at } of passed) {
+          const current = tx
+            .select()
+            .from(schema.harnessAccounts)
+            .where(eq(schema.harnessAccounts.id, account.id))
+            .get();
+          if (current?.pauseJson !== account.pauseJson) continue;
           endPause(tx, account, { resetAt: new Date(at).toISOString() });
         }
       });

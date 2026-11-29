@@ -350,7 +350,7 @@ function account(args: string[]): Promise<number> {
     return accountResume(id, version === undefined ? undefined : Number(version));
   }
   process.stderr.write(
-    `factory: usage: account list | account set <account> <key> <value> | account resume <account>\n\n${USAGE}`,
+    `factory: usage: account list | account set <account> <key> <value> | account resume <account> | account change … | account withdraw\n\n${USAGE}`,
   );
   return Promise.resolve(2);
 }

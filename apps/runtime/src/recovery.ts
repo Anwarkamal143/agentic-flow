@@ -14,7 +14,7 @@
  */
 import { existsSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { schema, type FactoryDb } from '@factory/db';
+import { appendEvent, schema, type FactoryDb } from '@factory/db';
 import {
   AttemptStateSchema,
   decideRecovery,
@@ -26,11 +26,11 @@ import {
 import { resolveCommit, uncommittedPaths } from '@factory/git';
 import { attachGuarded, inspectSpool } from '@factory/harness';
 import { and, eq, inArray } from 'drizzle-orm';
-import { takeOverClaim } from './claim.js';
+import { takeOverClaim, taskLeaseId } from './claim.js';
 import { changeJob, stepAttempt, stepTask, stepWorktree } from './engine.js';
 import { leaseExpiry, parseProcess, settleExecution, type Resumption } from './execution.js';
 import { openRuns } from './harness-accounts.js';
-import { releaseAllPlaces } from './harness-admission.js';
+import { parseWait, releaseAllPlaces } from './harness-admission.js';
 import { processStopped, type HarnessRuns } from './harness-runs.js';
 import { latestStageRunOfTask } from './task-stage.js';
 import { releaseAttemptTokens, requireWorktree } from './worktree.js';
@@ -96,8 +96,16 @@ export async function recoverTasks(opts: RecoveryOptions): Promise<Resumption[]>
     if (attempt.waitJson !== null && attempt.processJson === null && !cancelled) {
       // It waits for its next Harness Run, with nothing running: it is claimed again for it.
       const { portBase } = requireWorktree(db, attempt.worktreeId);
+      const wait = parseWait(attempt.waitJson);
       db.transaction((tx) => {
+        // A crash came before it gave back its claim.
+        if (taskLeaseId(tx, task.id) === undefined) return;
         releaseAttemptTokens(tx, task.id, portBase);
+        appendEvent(tx, {
+          ...{ entityKind: 'attempt', entityId: attempt.id, jobId: task.jobId },
+          ...{ type: 'attempt.waiting', actor: ACTOR },
+          payload: { taskId: task.id, n: attempt.n, role: wait.role, run: wait.run },
+        });
       });
       continue;
     }
@@ -155,10 +163,17 @@ export async function recoverTasks(opts: RecoveryOptions): Promise<Resumption[]>
       // A Budget's hard limit stopped it, and the crash hid that: its work is kept, and it is
       // not a Retry (ADR-0095).
       const exit: HarnessExit = { kind: 'cancelled', stoppedBy: 'budget' };
-      db.update(schema.attempts)
-        .set({ processJson: null, developerExitJson: JSON.stringify(exit) })
-        .where(eq(schema.attempts.id, attempt.id))
-        .run();
+      db.transaction((tx) => {
+        tx.update(schema.attempts)
+          .set({ processJson: null, developerExitJson: JSON.stringify(exit) })
+          .where(eq(schema.attempts.id, attempt.id))
+          .run();
+        appendEvent(tx, {
+          ...{ entityKind: 'attempt', entityId: attempt.id, jobId: task.jobId },
+          ...{ type: 'attempt.stop_confirmed', actor: ACTOR },
+          payload: { taskId: task.id, harnessRunId: run.id, budgetId: run.stopRequestedBy, exit },
+        });
+      });
       takeOverLeases(db, opts.holder, task.id, attempt.id, worktreeRow.portBase);
       resumptions.push({ kind: 'resume', from: 'verification', attemptId: attempt.id });
       continue;

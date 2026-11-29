@@ -80,8 +80,13 @@ export function pauseAfterLimit(
     return { ...pause, until: new Date(reset).toISOString() };
   }
   if (known && currentUntil > ctx.now) return current;
-  if (current?.estimated === true && !ctx.tried) return current;
-  const failedTries = current?.estimated === true ? current.failedTries + 1 : 0;
+  const estimated = current?.estimated === true ? current : undefined;
+  // Usage Windows and temporary limits each have their own wait. A Usage Window takes over
+  // from a temporary limit at once; the other way round, only the tried run says so.
+  const isWindow = limit.kind === 'usage_window';
+  const sameWait = estimated !== undefined && (estimated.kind === 'usage_window') === isWindow;
+  if (estimated !== undefined && !ctx.tried && (sameWait || !isWindow)) return estimated;
+  const failedTries = sameWait ? estimated.failedTries + 1 : 0;
   const { first, longest } = estimate(limit.kind);
   const wait = Math.min(first * 2 ** failedTries, longest);
   return {
@@ -89,6 +94,8 @@ export function pauseAfterLimit(
     until: new Date(ctx.now + wait).toISOString(),
     estimated: true,
     failedTries,
+    // One that is still being tried stays the only one.
+    triedRunId: ctx.tried ? null : (estimated?.triedRunId ?? null),
   };
 }
 

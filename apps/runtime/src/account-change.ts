@@ -32,9 +32,10 @@ import {
   type FactoryHome,
   type HarnessConfig,
 } from '@factory/home';
-import { and, asc, eq, isNull, notInArray } from 'drizzle-orm';
+import { and, asc, eq, notInArray, sql } from 'drizzle-orm';
 import { auditOf, recordAudit } from './audit.js';
 import type { BudgetService } from './budgets.js';
+import { changeJobIn } from './engine.js';
 import { ApiFailure } from './errors.js';
 import {
   activeAccount,
@@ -59,7 +60,8 @@ function pendingChange(db: FactoryDb | Tx): ChangeRow | undefined {
     .get();
 }
 
-function stateOf(db: FactoryDb | Tx): AccountChangeState {
+/** A pending change, or a hand edit found at startup. */
+export function accountChangeState(db: FactoryDb | Tx): AccountChangeState {
   const pending = pendingChange(db);
   return {
     pending:
@@ -78,7 +80,7 @@ function stateOf(db: FactoryDb | Tx): AccountChangeState {
 /** Why an account change, a hand edit or a Job's hold lets no Harness Run of the Job start. */
 export function changeWaitReasons(db: FactoryDb | Tx, jobId: string): HarnessWaitReason[] {
   const reasons: HarnessWaitReason[] = [];
-  const state = stateOf(db);
+  const state = accountChangeState(db);
   const detail = describeAccountChangeState(state);
   if (detail !== undefined) {
     const reason = state.mismatch === null ? 'account_change_pending' : 'account_mismatch';
@@ -132,7 +134,7 @@ export class AccountChangeService {
   ) {}
 
   state(): AccountChangeState {
-    return stateOf(this.deps.db);
+    return accountChangeState(this.deps.db);
   }
 
   /** Every confirmation, withdrawal and activation, oldest first. */
@@ -381,14 +383,26 @@ export async function settleAccounts(deps: {
       deps.crash();
       file = writeConfigOf(db, home, pending, file);
     } else {
-      db.update(schema.accountChanges)
-        .set({ failedCheck: failed })
-        .where(eq(schema.accountChanges.id, pending.id))
-        .run();
+      db.transaction((tx) => {
+        const { changes } = tx
+          .update(schema.accountChanges)
+          .set({ failedCheck: failed })
+          .where(stillPending(pending.id))
+          .run();
+        if (changes === 1) changeEvent(tx, pending.id, 'account_change.check_failed', { failed });
+      });
       log(`the pending account change was not applied: ${failed}`);
     }
   }
   return settleFile(db, file, log);
+}
+
+function stillPending(id: string) {
+  return and(eq(schema.accountChanges.id, id), eq(schema.accountChanges.state, 'pending'));
+}
+
+function changeEvent(tx: Tx, id: string, type: string, payload: Record<string, unknown>): void {
+  appendEvent(tx, { entityKind: 'account_change', entityId: id, type, actor: STARTUP, payload });
 }
 
 async function failedCheck(
@@ -417,8 +431,13 @@ function activate(db: FactoryDb, change: ChangeRow): void {
     (tx) => {
       const now = new Date().toISOString();
       const harness = storedConfig(change.harnessJson);
+      const current = pendingChange(tx);
+      if (current?.id !== change.id || openRuns(tx).length > 0) {
+        throw new Error(`account change ${change.id} changed while it was checked`);
+      }
+      const version = sql`${schema.harnessAccounts.version} + 1`;
       tx.update(schema.harnessAccounts)
-        .set({ active: false, configMismatch: null })
+        .set({ active: false, configMismatch: null, version })
         .where(eq(schema.harnessAccounts.id, change.fromAccountId))
         .run();
       const toAccountId = change.toAccountId ?? newId('hac');
@@ -436,7 +455,7 @@ function activate(db: FactoryDb, change: ChangeRow): void {
           .run();
       } else {
         tx.update(schema.harnessAccounts)
-          .set({ active: true, harnessJson: change.harnessJson })
+          .set({ active: true, harnessJson: change.harnessJson, version })
           .where(eq(schema.harnessAccounts.id, toAccountId))
           .run();
       }
@@ -447,17 +466,21 @@ function activate(db: FactoryDb, change: ChangeRow): void {
         .run();
       const jobs = unfinishedJobs(tx).map((j) => j.id);
       for (const jobId of jobs) {
-        tx.update(schema.jobs)
-          .set({ heldByAccountChange: change.id })
-          .where(and(eq(schema.jobs.id, jobId), isNull(schema.jobs.heldByAccountChange)))
-          .run();
-        appendEvent(tx, {
-          entityKind: 'job',
-          entityId: jobId,
-          jobId,
-          type: 'job.held',
-          actor: STARTUP,
-          payload: { accountChangeId: change.id, toAccountId },
+        changeJobIn(tx, { jobId, expectedVersion: 'current', actor: STARTUP }, (_tx, { job }) => {
+          // Held already, by a change before this one: one resume is still all it needs.
+          if (job.heldByAccountChange !== null) return;
+          tx.update(schema.jobs)
+            .set({ heldByAccountChange: change.id })
+            .where(eq(schema.jobs.id, jobId))
+            .run();
+          appendEvent(tx, {
+            entityKind: 'job',
+            entityId: jobId,
+            jobId,
+            type: 'job.held',
+            actor: STARTUP,
+            payload: { accountChangeId: change.id, toAccountId },
+          });
         });
       }
       record(tx, STARTUP, 'account_change.activated', change, { ...change, ...values, jobs });
@@ -481,10 +504,13 @@ function writeConfigOf(
     .get();
   const untouched = from !== undefined && same(accountSettings(file), settingsOf(from));
   if (untouched) writeHarnessConfig(home, harness);
-  db.update(schema.accountChanges)
-    .set({ configWritten: true })
-    .where(eq(schema.accountChanges.id, change.id))
-    .run();
+  db.transaction((tx) => {
+    tx.update(schema.accountChanges)
+      .set({ configWritten: true })
+      .where(eq(schema.accountChanges.id, change.id))
+      .run();
+    changeEvent(tx, change.id, 'account_change.config_settled', { written: untouched });
+  });
   return untouched ? harness : file;
 }
 
@@ -509,20 +535,25 @@ function settleFile(
   if (mismatch !== null && account.harnessJson === null) {
     throw new Error(`${account.name} has no saved settings, and config.json doesn't match it`);
   }
-  db.transaction((tx) => {
-    tx.update(schema.harnessAccounts)
-      .set({ configMismatch: mismatch, ...(matches ? { harnessJson: JSON.stringify(file) } : {}) })
-      .where(eq(schema.harnessAccounts.id, account.id))
-      .run();
-    if (mismatch === account.configMismatch) return;
-    appendEvent(tx, {
-      entityKind: 'harness_account',
-      entityId: account.id,
-      type: matches ? 'harness_account.config_restored' : 'harness_account.config_mismatch',
-      actor: STARTUP,
-      payload: { before: account.configMismatch, after: mismatch },
+  const harnessJson = matches ? JSON.stringify(file) : account.harnessJson;
+  if (mismatch !== account.configMismatch || harnessJson !== account.harnessJson) {
+    db.transaction((tx) => {
+      tx.update(schema.harnessAccounts)
+        .set({ configMismatch: mismatch, harnessJson })
+        .where(eq(schema.harnessAccounts.id, account.id))
+        .run();
+      appendEvent(tx, {
+        entityKind: 'harness_account',
+        entityId: account.id,
+        type: matches ? 'harness_account.config_matches' : 'harness_account.config_mismatch',
+        actor: STARTUP,
+        payload: {
+          mismatch: { before: account.configMismatch, after: mismatch },
+          settingsSaved: harnessJson !== account.harnessJson,
+        },
+      });
     });
-  });
+  }
   if (matches || account.harnessJson === null) return file;
   log(`config.json was changed by hand (${mismatch ?? ''}); no Harness Run starts`);
   return storedConfig(account.harnessJson);

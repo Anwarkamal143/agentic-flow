@@ -70,7 +70,7 @@ pnpm format        # Prettier --write
 pnpm --filter @factory/db db:generate   # write a migration after editing packages/db/src/schema.ts
 pnpm factory <cmd> # run the built CLI: init | start | status | stop | doctor | config show | config set <key> <value> [--expect-version <n>]
                    #   | config set redaction.secretVariables '["NAME"]'   (variables to redact: names only, never values)
-                   #   | account list | account set <account> name <text> | account set <account> maxConcurrentRuns <1-64|unlimited> | account resume <account>
+                   #   | account list | account set <account> name <text> [--expect-version <n>] | account set <account> maxConcurrentRuns <1-64|unlimited> | account resume <account> [--expect-version <n>]
                    #   | account change (--to <account> | --new <name> [--billing subscription|api_key]) [--from-config] [--confirm <preview>] | account withdraw
                    #   | job resume <job>   (after an account change, each unfinished Job waits for this or its cancel)
                    #   | budget list | budget set <job|project|account> <id|name> <tokens|usd> [--warn|--soft|--hard <n|off>] [--cancel-on-hard true|false] [--expect-version <n>]

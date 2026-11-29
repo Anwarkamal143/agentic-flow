@@ -30,8 +30,8 @@ import {
   type HarnessStartInput,
   type HarnessUsage,
 } from '@factory/harness';
-import { and, eq, inArray } from 'drizzle-orm';
-import { pauseAfterRun, startTry } from './account-pause.js';
+import { and, eq, inArray, isNull } from 'drizzle-orm';
+import { limitOf, pauseAfterRun, startTry } from './account-pause.js';
 import { parseProcess } from './attempt-process.js';
 import { cancellingBudget, reconcileBudgets } from './budgets.js';
 import type { CrashPoint } from './closure.js';
@@ -126,6 +126,10 @@ export class HarnessRuns {
           })
           .run();
         input.starting?.(tx, id);
+        this.event(tx, { id, jobId }, 'harness_run.starting', {
+          ...{ to: 'running', role: start.role, stageId, n: input.n, accountId: account.id },
+          ...input.owner,
+        });
         return waiting;
       },
       { behavior: 'immediate' },
@@ -140,9 +144,13 @@ export class HarnessRuns {
       run = await harness.start(start);
     } catch (err) {
       // There was no Harness Run, so there is nothing to record.
-      db.delete(schema.harnessRuns).where(eq(schema.harnessRuns.id, id)).run();
+      const message = err instanceof Error ? err.message : String(err);
+      db.transaction((tx) => {
+        tx.delete(schema.harnessRuns).where(eq(schema.harnessRuns.id, id)).run();
+        this.event(tx, { id, jobId }, 'harness_run.not_started', { message });
+      });
       this.watched.delete(id);
-      return { kind: 'not_started', message: err instanceof Error ? err.message : String(err) };
+      return { kind: 'not_started', message };
     }
     db.transaction((tx) => {
       tx.update(schema.harnessRuns)
@@ -197,8 +205,14 @@ export class HarnessRuns {
     this.watched.add(id);
     this.active.set(id, run);
     input.inFlight(run);
-    // A Budget asked to stop it before a crash: the stop is finished now.
-    if (this.stopRequested(id)) void run.cancel();
+    // A Budget asked to stop it before a crash: the stop is finished now, unless it already
+    // ended by itself. A limit reached while it was starting stops it now too.
+    const row = this.row(id);
+    if (row?.stopRequestedBy != null) {
+      if (!processStopped(row)) void run.cancel();
+    } else {
+      this.enforceBudgets();
+    }
     // Progress events are only counted; draining them keeps the stream from backing up.
     const drained = (async () => {
       let count = 0;
@@ -208,10 +222,12 @@ export class HarnessRuns {
     const ended = await run.result;
     const events = await drained;
     this.active.delete(id);
-    // Stopped by its Budget, however its process ended; one that finished first did finish.
-    const finished = ended.exit.kind === 'exited' && ended.exit.code === 0;
+    // Stopped by its Budget, however its process ended. One that had already finished, or met a
+    // limit on its account, ended by that.
+    const byItself =
+      limitOf(ended.exit) !== undefined || (ended.exit.kind === 'exited' && ended.exit.code === 0);
     const result: HarnessRawResult =
-      !finished && this.stopRequested(id)
+      !byItself && this.row(id)?.stopRequestedBy != null
         ? { ...ended, exit: { kind: 'cancelled', stoppedBy: 'budget' } }
         : ended;
     input.inFlight(undefined);
@@ -331,11 +347,19 @@ export class HarnessRuns {
       if (row?.state !== 'running' || row.stopRequestedBy !== null) continue;
       const budgetId = cancellingBudget(db, row, clock.now());
       if (budgetId === undefined) continue;
-      db.transaction((tx) => {
-        tx.update(schema.harnessRuns)
+      const requested = db.transaction((tx) => {
+        const { changes } = tx
+          .update(schema.harnessRuns)
           .set({ stopRequestedBy: budgetId })
-          .where(eq(schema.harnessRuns.id, id))
+          .where(
+            and(
+              eq(schema.harnessRuns.id, id),
+              eq(schema.harnessRuns.state, 'running'),
+              isNull(schema.harnessRuns.stopRequestedBy),
+            ),
+          )
           .run();
+        if (changes !== 1) return false;
         appendEvent(tx, {
           entityKind: 'harness_run',
           entityId: run.executionId,
@@ -344,20 +368,21 @@ export class HarnessRuns {
           actor: ACTOR,
           payload: { harnessRunId: id, budgetId, role: row.role, attemptId: row.attemptId },
         });
+        return true;
       });
+      if (!requested) continue;
       if (crashAt === 'budget.after_stop_requested') process.kill(process.pid, 'SIGKILL');
       log(`Harness Run ${id}: stopped by the hard limit of Budget ${budgetId}`);
       void run.cancel();
     }
   }
 
-  private stopRequested(id: string): boolean {
-    const row = this.deps.db
-      .select({ by: schema.harnessRuns.stopRequestedBy })
+  private row(id: string): HarnessRunRow | undefined {
+    return this.deps.db
+      .select()
       .from(schema.harnessRuns)
       .where(eq(schema.harnessRuns.id, id))
       .get();
-    return row?.by != null;
   }
 
   /** Why a Harness Run for this can't start now. */
@@ -392,6 +417,19 @@ export class HarnessRuns {
         ),
       )
       .run();
+  }
+
+  /** An event about the row itself: its process has no id of its own yet, or no longer. */
+  private event(
+    tx: Tx,
+    row: { id: string; jobId: string },
+    type: string,
+    payload: Record<string, unknown>,
+  ): void {
+    appendEvent(tx, {
+      ...{ entityKind: 'harness_run', entityId: row.id, jobId: row.jobId, type, actor: ACTOR },
+      payload: { harnessRunId: row.id, ...payload },
+    });
   }
 
   private now(): string {

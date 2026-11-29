@@ -286,6 +286,20 @@ describe('a soft limit', { timeout: 150_000 }, () => {
     await decide(open[1]);
     await completed(rt, job.id);
   });
+
+  it("closes a Job's Approval when the Job finishes", async () => {
+    const { rt, repo } = await start(metered());
+    const job = await createJob(rt, repo.id);
+    // Four proposals, the developer and the review: only the last one reaches 60.
+    await mustSet(rt, 'job', job.id, 'tokens', '--soft', '60');
+    await completed(rt, job.id);
+    await waitFor(
+      async () => (await items(rt)).some((i) => i.state === 'superseded'),
+      5_000,
+      `the Approval to close: ${JSON.stringify(await items(rt))}`,
+    );
+    expect(await openItems(rt)).toEqual([]);
+  });
 });
 
 describe('unknown usage', { timeout: 90_000 }, () => {
@@ -499,6 +513,41 @@ describe('a hard limit', { timeout: 150_000 }, () => {
       } else {
         expect(tasks[0]?.blocker?.reason).toBe('recovery_uncertain');
       }
+    }
+  });
+
+  it('believes how a Harness Run ended by itself before its stop was carried out', async () => {
+    for (const limited of [false, true]) {
+      const valid = validTaskResponse();
+      const limit = limited ? { limit: { kind: 'credit', resetAt: null } } : {};
+      const response = { ...valid, steps: [...valid.steps, { run: 'sleep 2' }], ...limit };
+      const { rt: first, repo } = await start(metered({}, { 'add-sum': [response] }), {
+        FACTORY_TEST_CRASH_AT: 'budget.after_stop_requested',
+      });
+      const job = await createJob(first, repo.id);
+      await developerStarted(first, job.id);
+      const started = (await events(first, job.id)).find(
+        (e) => e.type === 'harness_run.started' && e.payload['role'] === 'developer',
+      );
+      await setBudget(
+        first,
+        ...(['project', 'demo', 'tokens', '--hard', '40', '--cancel-on-hard', 'true'] as const),
+      );
+      await first.exited;
+      const pid = started?.payload['pid'] as number;
+      await waitFor(() => !groupAlive(pid), 15_000, 'the developer to end by itself');
+
+      const rt = await startRuntime(first.home);
+      killGroupsOnFinish(rt);
+      await waitsForBudget(rt, job.id);
+      const run = (await usage(rt, job.id)).runs.find((r) => r.role === 'developer');
+      expect(run?.exit).toMatchObject(
+        limited ? { kind: 'exited', limit: { kind: 'credit' } } : { kind: 'exited', code: 0 },
+      );
+      const [account] = await json<{ pause: { kind: string } | null }[]>(
+        rt.request('/v1/harness-accounts'),
+      );
+      expect(account?.pause?.kind).toBe(limited ? 'credit' : undefined);
     }
   });
 });

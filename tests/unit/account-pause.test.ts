@@ -85,6 +85,34 @@ describe('pauseAfterLimit', () => {
     const login = { kind: 'login', resetAt: null } as const;
     expect(pauseAfterLimit(window, login, { now: NOW, tried: false }).until).toBeNull();
   });
+
+  it('gives a Usage Window its own wait after a temporary limit, tried or not', () => {
+    let pause = pauseAfterLimit(
+      null,
+      { kind: 'overloaded', resetAt: null },
+      { now: NOW, tried: false },
+    );
+    expect(pauseAfterLimit(pause, unknown, { now: NOW, tried: false })).toMatchObject({
+      kind: 'usage_window',
+      until: at(15),
+    });
+    for (let i = 0; i < 3; i++) pause = triedAgain(pause, 'overloaded');
+    const now = Date.parse(pause.until ?? '');
+    const next = pauseAfterLimit(pause, unknown, { now, tried: true });
+    expect((Date.parse(next.until ?? '') - now) / MINUTE).toBe(15);
+  });
+
+  it('keeps doubling when one temporary limit follows another', () => {
+    const first = pauseAfterLimit(
+      null,
+      { kind: 'overloaded', resetAt: null },
+      { now: NOW, tried: false },
+    );
+    const other = { kind: 'rate_limited', resetAt: null } as const;
+    const now = Date.parse(first.until ?? '');
+    const next = pauseAfterLimit(first, other, { now, tried: true });
+    expect((Date.parse(next.until ?? '') - now) / MINUTE).toBe(2);
+  });
 });
 
 describe('pauseAdmission', () => {

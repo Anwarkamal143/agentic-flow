@@ -34,13 +34,14 @@ import {
 } from '@factory/harness';
 import {
   API_KEY_MISSING,
+  describeAccountChangeState,
   createLearningRedactor,
   secretsFromEnv,
   FEATURE_RECIPE_VERSIONS,
 } from '@factory/domain';
 import { GitHubPort, TokenSource } from '@factory/github';
 import { BudgetService } from './budgets.js';
-import { AccountChangeService, settleAccounts } from './account-change.js';
+import { accountChangeState, AccountChangeService, settleAccounts } from './account-change.js';
 import { AccountPauseTimer } from './account-pause.js';
 import { HarnessAccountService } from './harness-accounts.js';
 import { HarnessRuns } from './harness-runs.js';
@@ -224,6 +225,19 @@ function detectionProblem(id: string, found: HarnessDetection): string | undefin
     : `harness '${id}' ${found.version ?? ''} can't be used: ${found.problems.join('; ')}`;
 }
 
+async function usableHarness(
+  settings: HarnessConfig,
+): Promise<
+  { ok: true; harness: AgentHarness; detection: HarnessDetection } | { ok: false; problem: string }
+> {
+  const built = buildHarness(settings);
+  if (!built.ok) return built;
+  const { harness } = built;
+  const detection = await harness.detect();
+  const problem = detectionProblem(harness.id, detection);
+  return problem === undefined ? { ok: true, harness, detection } : { ok: false, problem };
+}
+
 /** Set once every part the runtime wakes exists. */
 let notify = (): void => undefined;
 /** Test-only fault injection (ADR-0012); an unknown point is refused, never ignored. */
@@ -261,24 +275,24 @@ const harnessConfig =
           harnessRuns.check();
         },
         problem: async (settings) => {
-          const built = buildHarness(settings);
-          return built.ok
-            ? detectionProblem(built.harness.id, await built.harness.detect())
-            : built.problem;
+          const found = await usableHarness(settings);
+          return found.ok ? undefined : found.problem;
         },
         crash: () => {
           if (crashAt === 'account_change.after_activate') process.kill(process.pid, 'SIGKILL');
         },
         log,
       });
-const built = harnessConfig === undefined ? undefined : buildHarness(harnessConfig);
-if (built?.ok === false) fail(built.problem);
-const harness = built?.harness;
-const detection = await harness?.detect();
-// A configured Harness that can't be driven is a configuration error.
-if (harness !== undefined && detection !== undefined) {
-  const problem = detectionProblem(harness.id, detection);
-  if (problem !== undefined) fail(problem);
+/** Nothing may start a Harness Run now, so a Harness that can't be used must not stop the runtime. */
+const harnessHeld = describeAccountChangeState(accountChangeState(database.db)) !== undefined;
+const usable = harnessConfig === undefined ? undefined : await usableHarness(harnessConfig);
+if (usable?.ok === false) {
+  if (!harnessHeld) fail(usable.problem);
+  log(`${usable.problem}; no Harness is used until the account change or hand edit is settled`);
+}
+const { harness, detection } =
+  usable?.ok === true ? usable : { harness: undefined, detection: undefined };
+if (harness !== undefined) {
   if (detection.credentials === 'absent') {
     log(`warning: harness '${harness.id}' reports no login; its Runs will fail until there is one`);
   }
@@ -438,6 +452,7 @@ const merger = new Merger({
 notify = () => {
   accountPause.schedule();
   harnessRuns.enforceBudgets();
+  budgets.closeFinished();
   outbox.notify();
   scheduler.wake();
   tasks.wake();
@@ -496,7 +511,7 @@ const app = createApp({
     workspaceRoot: config.workspaceRoot,
     database: { journalMode: database.journalMode, migrations: database.appliedMigrations },
     harness:
-      harness === undefined || detection === undefined
+      harness === undefined
         ? null
         : {
             id: harness.id,

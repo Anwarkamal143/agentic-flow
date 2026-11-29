@@ -1,7 +1,8 @@
 /**
  * Harness Accounts (ADR-0082, ADR-0092): created from the Harness settings,
- * known by id and name only, and what each has used. Each change is one
- * transaction with its audit row and its event.
+ * known by id and name only, and what each has used. Each change a human makes
+ * here is one transaction with its audit row and its event. Pauses
+ * (`account-pause.ts`) and account changes (`account-change.ts`) have their own.
  */
 import { appendEvent, schema, type FactoryDb, type Tx } from '@factory/db';
 import {
@@ -94,7 +95,7 @@ export class HarnessAccountService {
           before: {},
           after: row,
         });
-        adoptRunning(tx, row.id);
+        listUnrecorded(tx, row.id, adoptRunning(tx, row.id));
       },
       { behavior: 'immediate' },
     );
@@ -164,7 +165,7 @@ export class HarnessAccountService {
     return this.show(updated);
   }
 
-  /** Every change to the account, oldest first. */
+  /** Its creation and every change a human made to it, oldest first. */
   audit(id: string): AuditEntry[] {
     requireAccount(this.db, id);
     return auditOf(this.db, targetOf(id));
@@ -192,8 +193,9 @@ export class HarnessAccountService {
       .from(schema.harnessRuns)
       .where(eq(schema.harnessRuns.accountId, row.id))
       .all();
+    const { id, name, harnessId, active, maxConcurrentRuns, version, createdAt } = row;
     return {
-      ...row,
+      ...{ id, name, harnessId, active, maxConcurrentRuns, version, createdAt },
       billing: row.billing === null ? null : BillingSchema.parse(row.billing),
       runsInUse: placesInUse(this.db, row.id),
       pause: pauseOf(row),
@@ -241,7 +243,8 @@ function record(
 }
 
 /** Records the Harness Runs a runtime from before accounts left in progress. */
-function adoptRunning(tx: Tx, accountId: string): void {
+function adoptRunning(tx: Tx, accountId: string): Set<string> {
+  const adopted = new Set<string>();
   const left = tx
     .select({ attempt: schema.attempts, task: schema.tasks })
     .from(schema.attempts)
@@ -278,7 +281,44 @@ function adoptRunning(tx: Tx, accountId: string): void {
       .set({ processJson: JSON.stringify({ ...process, harnessRunId: id }) })
       .where(eq(schema.attempts.id, attempt.id))
       .run();
+    appendEvent(tx, {
+      ...{ entityKind: 'harness_run', entityId: id, jobId: task.jobId },
+      ...{ type: 'harness_run.adopted', actor: 'system:migration' },
+      payload: {
+        ...{ harnessRunId: id, executionId: process.executionId ?? null, to: 'running' },
+        ...{ accountId, attemptId: attempt.id, role: process.role, n: process.run ?? 1 },
+      },
+    });
+    if (process.executionId !== undefined) adopted.add(process.executionId);
   }
+  return adopted;
+}
+
+/** Lists every older Harness Run but the `adopted` ones: their usage is unknown, never zero. */
+function listUnrecorded(tx: Tx, accountId: string, adopted: ReadonlySet<string>): void {
+  const started = tx
+    .select({
+      executionId: schema.events.entityId,
+      jobId: schema.events.jobId,
+      startedAt: schema.events.ts,
+    })
+    .from(schema.events)
+    .where(eq(schema.events.type, 'harness_run.started'))
+    .all();
+  let listed = 0;
+  for (const { executionId, jobId, startedAt } of started) {
+    if (jobId === null || adopted.has(executionId)) continue;
+    tx.insert(schema.unrecordedHarnessRuns)
+      .values({ executionId, accountId, jobId, startedAt })
+      .run();
+    listed++;
+  }
+  if (listed === 0) return;
+  appendEvent(tx, {
+    ...{ entityKind: 'harness_account', entityId: accountId },
+    ...{ type: 'harness_account.unrecorded_runs_listed', actor: 'system:migration' },
+    payload: { runs: listed },
+  });
 }
 
 function toRecord(row: typeof schema.harnessRuns.$inferSelect): HarnessRunRecord {

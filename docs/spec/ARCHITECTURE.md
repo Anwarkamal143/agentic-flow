@@ -102,6 +102,8 @@ Board columns show **the current stage**. Status shows as a badge.
 
 `pending → queued → running → (succeeded | failed | blocked | waiting_human | skipped | cancelled | rejected)`
 
+[Phase E] A proposal Stage Run goes back from `running` to `queued` when its next Harness Run can't start yet, or something outside it ended the last one (ADR-0093 to ADR-0095).
+
 `rejected` is terminal and means a correct "no", not a broken stage: `running → rejected` (triage) and `waiting_human → rejected` (plan_approval). It is never `failed` (which would mix it up with a broken stage in retries and metrics) and never `succeeded` with the verdict only in an artifact (the status derivation reads state tables, not artifacts).
 
 Every blocked or waiting stage run stores `resume_stage_id` (usually itself) and `blocker` (kind, reason, required action, evidence links). **Resolving the blocker re-queues `resume_stage_id`, not the start of the job.**
@@ -203,7 +205,7 @@ review_findings(id, review_id, severity, fault_origin, location, problem, why,
 approvals(id, job_id, task_id?, kind, subject_ref, question, options_json, recommended,
           state, deferred, decided_by, decided_at, decision_json, expires_policy,
           rebuild_json?, secret_commits_json? /*Phase E, ADR-0089*/, version)
-         -- kind: question | plan | spec_change | blocker | cleanup | merge [Phase C] | contract_job | issue_job [Phase D]   (an "Inbox Item"; job_id null only for issue_job, ADR-0072)
+         -- kind: question | plan | spec_change | blocker | cleanup | merge [Phase C] | contract_job | issue_job [Phase D] | budget [Phase E]   (an "Inbox Item"; job_id null for issue_job, ADR-0072, and for a Project's or account's budget, ADR-0095)
          --   a PR closed without merging: the `pr_closed` Blocker Approval [Phase C, ADR-0043]
          --   cleanup: questions worktrees | pull_request | remote_branch, each default keep [ADR-0043]
          -- state: open | decided | cancelled | superseded;  expires_policy: remain_pending
@@ -242,16 +244,33 @@ pr_feedback(id, job_id, pull_request_id, source, external_id, author, review_sta
          --   GitHub text; attempt_id: the Rework Attempt that carried it (ADR-0039)
 ```
 
-Added in Phase E: secret_scans.
+Added in Phase E: secret_scans, harness_accounts, account_changes, harness_runs, unrecorded_harness_runs, budgets, budget_periods. Also `wait_json` on attempts and stage_runs (the Harness Run it starts next), and `held_by_account_change` on jobs.
 
 ```
 secret_scans(id, job_id, task_id, attempt_id?, purpose, head_sha, base_sha, remote_base_sha?,
              rules_version, status, matches_json, match_count, commits_json, error?, created_at)
          -- purpose: approval | push | published; status: passed | found | failed (only passed passes)
          -- matches_json: rule and place only, never a value (ADR-0088)
+harness_accounts(id, name, harness_id, billing?, active /*at most one*/, max_concurrent_runs?,
+             pause_json?, harness_json?, config_mismatch?, created_at, version)
+         -- no credential, ever (ADR-0092, ADR-0094, ADR-0096)
+account_changes(id, state, from_account_id, to_account_id?, to_name, harness_json, confirmed_by,
+             confirmed_at, ended_at?, failed_check?, config_written)
+         -- state: pending | withdrawn | active; at most one is pending (ADR-0096)
+harness_runs(id, account_id, job_id, stage_run_id?, task_id?, attempt_id?, stage_id, role, n, state,
+             spool, pid?, stop_requested_by?, started_at, finished_at?, exit_json?,
+             /* usage, null when unknown: */ usage_tag, input_tokens?, output_tokens?,
+             cache_read_tokens?, cache_write_tokens?, cost_usd?, cost_tag)
+         -- state: running | uncertain | finished | lost; one row per Harness Run (ADR-0092)
+unrecorded_harness_runs(execution_id, account_id, job_id, started_at)
+         -- from before accounts: their usage is unknown (ADR-0092)
+budgets(id, scope, subject_id, unit, warn?, soft?, hard?, cancel_on_hard, version, created_at,
+             updated_at)
+budget_periods(budget_id, period, added, accepted_unknown_runs, accepted_unenforceable, warned_at?)
+         -- what a period used is read from harness_runs, never stored (ADR-0095)
 ```
 
-Added in v1: organizations, users, memberships, budgets, usage_records, skills, recipes (as DB rows), notifications. Write a table's migration only in the phase that uses it.
+Added in v1: organizations, users, memberships, skills, recipes (as DB rows), notifications. (budgets and usage_records were in this list; Phase E built budgets, and harness_runs for usage.) Write a table's migration only in the phase that uses it.
 
 ## 6. Agent harness contract [MVP]
 

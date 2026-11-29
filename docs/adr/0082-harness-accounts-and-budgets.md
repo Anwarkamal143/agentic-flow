@@ -1,6 +1,6 @@
 # Harness Accounts, usage and budgets
 
-**Status:** accepted as a design (Phase E grilling, 2026-11-29; summary confirmed by the human directly the same day). Not built: Phase E needs its own go-ahead.
+**Status:** accepted as a design (Phase E grilling, 2026-11-29; summary confirmed by the human directly the same day). Built in Phase E slice 2: see ADR-0091 to ADR-0096.
 
 The factory has one Harness and no record of a Harness Account, and usage outside Attempts has no table. A subscription's cost is unknown, so a dollar limit could never stop work on the primary account. Switching accounts automatically could spend money without approval.
 

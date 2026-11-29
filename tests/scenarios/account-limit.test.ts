@@ -169,7 +169,7 @@ describe('the limit on concurrent Harness Runs', { timeout: 120_000 }, () => {
     const dash = await startDashboard(rt.home);
     expect(text(await dash.html(`/jobs/${second.id}`))).toContain('1 of 1 Harness Runs are in use');
     expect(text(await dash.html('/account'))).toContain('1 of 1 Harness Runs in use');
-    expect((await rt.home.cli(['account', 'list'])).stdout).toContain('1 of 1 in use');
+    expect((await rt.home.cli(['account', 'list'])).stdout).toContain('1 of 1 Harness Runs');
 
     await setLimit(rt, 'unlimited');
     await eventOf(rt, second.id, 'harness_run.started', 'triager');
