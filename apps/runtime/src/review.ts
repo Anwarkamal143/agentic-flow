@@ -30,7 +30,6 @@ import {
   type AttemptFinding,
   type AttemptState,
   type Blocker,
-  type RebuildPreview,
   type EvidenceVerdict,
   type GateRef,
   type ReviewPacket,
@@ -43,6 +42,7 @@ import { changedPaths, diffBetween } from '@factory/git';
 import { describeHarnessExit, type HarnessRawResult } from '@factory/harness';
 import { and, asc, eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
+import type { SecretHold } from './secret-rebuild.js';
 import type { ArtifactStore } from './artifacts.js';
 import { criteriaCoveredBy, currentCriteria, currentSpec } from './criteria.js';
 import { changeJob, type JobState, type StageRunStepper } from './engine.js';
@@ -272,8 +272,8 @@ export interface AttemptOutcome {
   findings?: AttemptFinding[];
   /** The Blocker it ends on whatever the routing says: the secret-scan Gate's (ADR-0088). */
   blocker?: Pick<Blocker, 'kind' | 'reason' | 'detail' | 'requiredAction'>;
-  /** What a rebuild would undo, offered on that Blocker's Approval (ADR-0089). */
-  rebuild?: RebuildPreview | null;
+  /** The commits a secret Blocker is about, and what a rebuild would undo (ADR-0089). */
+  secret?: SecretHold;
 }
 
 /** The reviewer's proposal and what it was given, or why there is none. */

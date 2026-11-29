@@ -340,7 +340,8 @@ export function SecretScans({ scans }: { scans: SecretScan[] }) {
       <CardHeader>
         <CardTitle>Secret scans</CardTitle>
         <CardDescription>
-          Every commit this Job adds is scanned before approval and before each push. A match shows
+          Every commit this Job adds is scanned before approval and before each push or merge the
+          factory makes. Open pull requests are scanned again when the rules change. A match shows
           its rule and place only. There is no way to ignore one. Encoded secrets can be missed.
         </CardDescription>
       </CardHeader>

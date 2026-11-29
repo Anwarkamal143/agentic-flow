@@ -18,6 +18,7 @@
 import { appendEvent, schema, type FactoryDb, type Tx } from '@factory/db';
 import {
   BlockerSchema,
+  SECRET_REASONS,
   CheckOutcomeSchema,
   CheckSourceSchema,
   evaluateMergeGate,
@@ -36,7 +37,6 @@ import {
   type ApprovalKind,
   type EarlierPullRequest,
   type Blocker,
-  type BlockerReason,
   type ExpiresPolicy,
   type GitHubCoordinates,
   type MergeGate,
@@ -760,13 +760,6 @@ export function recordPoll(
 }
 
 // ---- secrets on the remote (#129) --------------------------------------------------------------
-
-const SECRET_REASONS: readonly BlockerReason[] = [
-  'secret_found',
-  'secret_found_approved',
-  'secret_exposed',
-  'secret_scan_failed',
-];
 
 /**
  * Whether `merge_approval` is held by the secret-scan Gate (ADR-0090). The

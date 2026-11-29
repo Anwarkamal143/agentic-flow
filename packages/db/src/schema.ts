@@ -554,6 +554,8 @@ export const secretScans = sqliteTable(
     /** JSON array of `SecretMatch`, at most `MAX_STORED_MATCHES`. */
     matchesJson: text('matches_json').notNull(),
     matchCount: integer('match_count').notNull(),
+    /** JSON array of `SecretCommit`: every matched commit, however many. */
+    commitsJson: text('commits_json').notNull().default('[]'),
     /** Why it couldn't finish; null unless `failed`. */
     error: text('error'),
     createdAt: text('created_at').notNull(),
@@ -673,6 +675,11 @@ export const approvals = sqliteTable(
     questionsJson: text('questions_json'),
     /** What its `rebuild` option would undo (`RebuildPreview`, ADR-0089); null when it offers none. */
     rebuildJson: text('rebuild_json'),
+    /**
+     * JSON array of the commits a secret Blocker Approval is about (ADR-0089): a
+     * Task blocked by the same ones joins it. Null for every other item.
+     */
+    secretCommitsJson: text('secret_commits_json'),
     /** JSON array of `ApprovalOption`. */
     optionsJson: text('options_json').notNull(),
     recommended: text('recommended'),

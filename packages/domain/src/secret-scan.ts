@@ -110,11 +110,36 @@ export const SecretMatchSchema = z.object({
   rule: z.string(),
   commit: z.string(),
   /** `file_name`: the path itself holds the secret, so `path` is left out. */
-  where: z.enum(['file', 'file_name', 'message']),
+  /** `earlier`: an earlier scan matched a marked variable's value here, which may have changed since. */
+  where: z.enum(['file', 'file_name', 'message', 'earlier']),
   path: z.string().nullable(),
   line: z.number().int().positive().nullable(),
 });
 export type SecretMatch = z.infer<typeof SecretMatchSchema>;
+
+/** A matched commit and its rule: the one for a known value, if any (`known_secret:…`). */
+export const SecretCommitSchema = z.object({ sha: z.string(), rule: z.string() });
+export type SecretCommit = z.infer<typeof SecretCommitSchema>;
+
+const KNOWN = 'known_secret:';
+
+/** Every matched commit once. */
+export function matchedCommits(matches: readonly SecretMatch[]): SecretCommit[] {
+  const rules = new Map<string, string>();
+  for (const { commit, rule } of matches) {
+    if (!rules.has(commit) || rule.startsWith(KNOWN)) rules.set(commit, rule);
+  }
+  return [...rules].map(([sha, rule]) => ({ sha, rule }));
+}
+
+/**
+ * Whether a commit an earlier scan matched still counts when this scan doesn't
+ * match it. A value the factory knew may have been rotated since, and then it
+ * can't be matched again. A pattern can always be.
+ */
+export function staysMatched(commit: SecretCommit): boolean {
+  return commit.rule.startsWith(KNOWN);
+}
 
 /** Only `passed` lets anything through: `failed` is a scan that couldn't finish. */
 export const SecretScanStatusSchema = z.enum(['passed', 'found', 'failed']);
@@ -138,6 +163,8 @@ export const SecretScanSchema = z.object({
   rulesVersion: z.string(),
   status: SecretScanStatusSchema,
   matches: z.array(SecretMatchSchema),
+  /** Every matched commit, however many matches are stored. */
+  commits: z.array(SecretCommitSchema),
   /** How many matches there were; `matches` holds at most {@link MAX_STORED_MATCHES}. */
   matchCount: z.number().int().nonnegative(),
   /** Why the scan couldn't finish; `null` unless `failed`. */
@@ -166,11 +193,13 @@ export function describeSecretScan(scan: SecretScan): string {
 /** `github_token in src/config.ts:12 (commit 1a2b3c4d5e6f)`. */
 export function describeSecretMatch(match: SecretMatch): string {
   const place =
-    match.where === 'message'
-      ? 'the commit message'
-      : match.where === 'file_name'
-        ? 'a file name'
-        : `${match.path ?? 'a file'}:${String(match.line ?? 1)}`;
+    match.where === 'earlier'
+      ? 'an earlier scan'
+      : match.where === 'message'
+        ? 'the commit message'
+        : match.where === 'file_name'
+          ? 'a file name'
+          : `${match.path ?? 'a file'}:${String(match.line ?? 1)}`;
   return `${match.rule} in ${place} (commit ${match.commit.slice(0, 12)})`;
 }
 
@@ -182,18 +211,24 @@ export function describeSecretMatches(matches: readonly SecretMatch[], count: nu
 }
 
 /** How far commits with a secret got: it decides what can be done about them. */
-export type SecretStage = 'unapproved' | 'approved' | 'pushed';
+export type SecretReach = 'unapproved' | 'approved' | 'pushed';
 
-const STAGE_REASONS = {
+const REACH_REASONS = {
   unapproved: 'secret_found',
   approved: 'secret_found_approved',
   pushed: 'secret_exposed',
-} as const satisfies Record<SecretStage, BlockerReason>;
+} as const satisfies Record<SecretReach, BlockerReason>;
+
+/** The reasons the secret-scan Gate blocks with. */
+export const SECRET_REASONS: readonly BlockerReason[] = [
+  ...Object.values(REACH_REASONS),
+  'secret_scan_failed',
+];
 
 /** The human Blocker of a scan that did not pass. `stage`: only for one that found a secret. */
 export function secretBlocker(
   scan: Pick<SecretScan, 'status' | 'matches' | 'matchCount' | 'error'>,
-  stage: SecretStage,
+  stage: SecretReach,
 ): Pick<Blocker, 'kind' | 'reason' | 'detail' | 'requiredAction'> {
   if (scan.status !== 'found') {
     return {
@@ -207,7 +242,7 @@ export function secretBlocker(
   const found = describeSecretMatches(scan.matches, scan.matchCount);
   return {
     kind: 'human',
-    reason: STAGE_REASONS[stage],
+    reason: REACH_REASONS[stage],
     detail: {
       unapproved: `a commit holds a secret: ${found}. Nothing was changed. Rework can't remove it, because it stays in git history`,
       approved: `approved commits that were not pushed hold a secret: ${found}. Nothing was changed, and nothing that includes them goes on`,

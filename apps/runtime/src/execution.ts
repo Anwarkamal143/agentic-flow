@@ -161,19 +161,22 @@ import {
   mergeBaseIn,
   passedAttemptOf,
 } from './base-change.js';
+import { withCloneLock } from './clone-lock.js';
 import { blockOnForeignRewrite } from './foreign-push.js';
 import {
-  offerRebuild,
-  previewRebuild,
+  joinedBlocker,
+  joinSecretItem,
   quarantineBranch,
   rebuildFinding,
+  recordSecretItem,
+  secretHold,
 } from './secret-rebuild.js';
 import { frozenRepositoryConfig } from './repositories.js';
 import {
   fetchBase,
   hasPassedScan,
   scanForSecrets,
-  secretStageOf,
+  secretReachOf,
   type SecretScanDeps,
 } from './secret-scan.js';
 import { dependencyHashOf, diskUsageBytes, recordSetupRun, setupRunsOf } from './setup.js';
@@ -420,8 +423,6 @@ export class TaskScheduler {
   private readonly loop = new PassLoop(() => this.pass(), POLL_MS);
   /** The work in flight, by Task id (an Attempt) or `closure:<Stage Run id>`. */
   private readonly slots = new Map<string, Slot>();
-  /** Serializes the git setup of new Worktrees per Factory Clone (fetch, Dependency Base, `worktree add`). */
-  private readonly cloneLocks = new Map<string, Promise<void>>();
   private closed = false;
   private readonly holder = `runtime:${String(process.pid)}`;
   private readonly wallClockMs: number;
@@ -644,19 +645,8 @@ export class TaskScheduler {
   }
 
   /** Runs `body` while holding the clone's setup lock (one Worktree setup at a time per clone). */
-  private async withClone<T>(clone: string, body: () => Promise<T>): Promise<T> {
-    const before = this.cloneLocks.get(clone) ?? Promise.resolve();
-    const run = before.then(body);
-    const settled = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    this.cloneLocks.set(clone, settled);
-    try {
-      return await run;
-    } finally {
-      if (this.cloneLocks.get(clone) === settled) this.cloneLocks.delete(clone);
-    }
+  private withClone<T>(clone: string, body: () => Promise<T>): Promise<T> {
+    return withCloneLock(clone, body);
   }
 
   /** Runs `body`; an unexpected error fails the work where it can be seen, never silently. */
@@ -835,11 +825,11 @@ export class TaskScheduler {
       // from the freshly fetched default branch. One setup per clone at a time.
       const base = await this.withClone(clone, async () => {
         const sha = await fetchBase(db, repo);
-        const dependencyBase = await makeDependencyBase(db, clone, task);
-        if (dependencyBase.kind !== 'none') return dependencyBase;
         if (sha === undefined)
           throw new Error(`the Factory Clone has no ${repo.defaultBranch} to start from`);
-        return { sha, dependencies: [] };
+        const dependencyBase = await makeDependencyBase(db, clone, task);
+        if (dependencyBase.kind !== 'none') return { ...dependencyBase, fetchedSha: sha };
+        return { sha, dependencies: [], fetchedSha: sha };
       });
       if ('paths' in base) {
         // A human Blocker, never a replan (ADR-0028): no Attempt or Worktree is made.
@@ -850,7 +840,7 @@ export class TaskScheduler {
       // Approved work can turn out to hold a secret, so nothing starts on top of it (ADR-0088).
       if (
         base.dependencies.length > 0 &&
-        !(await this.scanBase({ job, task, repo, baseSha: base.sha }))
+        !(await this.scanBase({ job, task, repo, headSha: base.sha, baseSha: base.fetchedSha }))
       ) {
         return;
       }
@@ -1412,6 +1402,10 @@ export class TaskScheduler {
       throw new Error(`the Worktree of Task ${task.key} is ${worktree.state}, not preserved`);
     }
     const fetched = await this.withClone(clone, async () => {
+      // It may have merged in a newer base, whose history the secret scan leaves out.
+      const fetchedBase = await fetchBase(db, repo);
+      if (fetchedBase === undefined)
+        throw new Error(`the Factory Clone has no ${repo.defaultBranch} to compare with`);
       // Whatever the branch holds now: a later push than the one the poller saw is adopted too.
       const headSha = await fetchBranchHead(clone, githubRemoteUrl(coordinates), worktree.branch);
       if (headSha === undefined) {
@@ -2161,8 +2155,8 @@ export class TaskScheduler {
   }
 
   private get scanDeps(): SecretScanDeps {
-    const { db, knownSecrets, onCommit } = this.opts;
-    return { db, knownSecrets, onCommit };
+    const { db, knownSecrets, onCommit, log } = this.opts;
+    return { db, knownSecrets, onCommit, log };
   }
 
   /**
@@ -2183,7 +2177,7 @@ export class TaskScheduler {
     if (scan.status === 'failed') return scanFailedOutcome(scan);
     // A foreign push was fetched from the remote, so its head is there.
     const foreign = requireAttempt(db, attemptId).cause === 'foreign_push';
-    const stage = await secretStageOf(db, scan, ctx.repo.id, foreign ? [headSha] : []);
+    const stage = await secretReachOf(db, scan, ctx.repo.id, foreign ? [headSha] : []);
     const blocker = secretBlocker(scan, stage);
     return {
       state: 'failed',
@@ -2191,8 +2185,7 @@ export class TaskScheduler {
       detail: blocker.detail,
       findings: [secretFinding({ id: attemptId, n }, blocker.detail)],
       blocker,
-      rebuild:
-        stage === 'pushed' ? null : await previewRebuild(this.scanDeps, ctx.job.id, ctx.task.id),
+      secret: await secretHold(this.scanDeps, scan, stage),
     };
   }
 
@@ -2204,27 +2197,30 @@ export class TaskScheduler {
     job: typeof schema.jobs.$inferSelect;
     task: TaskRow;
     repo: typeof schema.repositories.$inferSelect;
+    /** The Dependency Base, and the fetched base it adds to. */
+    headSha: string;
     baseSha: string;
   }): Promise<boolean> {
     const { db } = this.opts;
-    const { job, task, repo, baseSha } = input;
+    const { job, task, repo, headSha, baseSha } = input;
     const scan = await scanForSecrets(this.scanDeps, {
       ...{ jobId: job.id, taskId: task.id, attemptId: null },
       purpose: 'approval',
       repositoryId: repo.id,
-      ...{ headSha: baseSha, baseSha },
+      ...{ headSha, baseSha },
     });
     if (scan.status === 'passed') return true;
     const found = scan.status === 'found';
-    const stage = found ? await secretStageOf(db, scan, repo.id) : 'approved';
-    const preview =
-      found && stage !== 'pushed' ? await previewRebuild(this.scanDeps, job.id, task.id) : null;
+    const stage = found ? await secretReachOf(db, scan, repo.id) : 'approved';
+    const hold = found ? await secretHold(this.scanDeps, scan, stage) : undefined;
     changeJob(
       db,
       { jobId: job.id, expectedVersion: 'current', actor: ACTOR },
       (tx, state, step) => {
+        const joined = hold === undefined ? undefined : joinSecretItem(tx, job.id, hold);
+        const found = secretBlocker(scan, stage);
         const blocker: Blocker = {
-          ...secretBlocker(scan, stage),
+          ...(joined === undefined ? found : joinedBlocker(found, joined)),
           taskId: task.id,
           attemptId: task.id,
           createdAt: new Date().toISOString(),
@@ -2236,11 +2232,12 @@ export class TaskScheduler {
           'blocked',
           {
             reason: blocker.reason,
-            payload: { scanId: scan.id, baseSha },
+            payload: { scanId: scan.id, headSha, baseSha },
             blocker,
+            openItem: joined === undefined,
           },
         );
-        offerRebuild(tx, task.id, preview);
+        if (hold !== undefined && joined === undefined) recordSecretItem(tx, task.id, hold);
         releaseAttemptTokens(tx, task.id, undefined);
         settleExecution(tx, state, step);
       },
@@ -3578,8 +3575,10 @@ function endAttempt(
         payload: { ...payload, nextAttempt: attempt.n + 1, maxAttempts: task.maxAttempts },
       });
     } else {
+      const { secret } = outcome;
+      const joined = secret === undefined ? undefined : joinSecretItem(tx, jobId, secret);
       const blocker: Blocker = {
-        ...route.blocker,
+        ...(joined === undefined ? route.blocker : joinedBlocker(route.blocker, joined)),
         taskId,
         attemptId,
         createdAt: new Date().toISOString(),
@@ -3589,8 +3588,9 @@ function endAttempt(
         blocker.reason === 'rework_cap_reached'
           ? stepTask(tx, op, task, 'changes_requested', { reason, payload })
           : task;
-      stepTask(tx, op, from, 'blocked', { reason: blocker.reason, payload, blocker });
-      if (outcome.rebuild !== undefined) offerRebuild(tx, taskId, outcome.rebuild);
+      const openItem = joined === undefined;
+      stepTask(tx, op, from, 'blocked', { reason: blocker.reason, payload, blocker, openItem });
+      if (secret !== undefined && openItem) recordSecretItem(tx, taskId, secret);
     }
   }
   const worktree = requireWorktree(tx, input.worktreeId);

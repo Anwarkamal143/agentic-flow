@@ -57,6 +57,7 @@ import {
   holdMergeOnSecret,
 } from './merge-approval.js';
 import { scanOpenPullRequest } from './secret-exposure.js';
+import type { CrashPoint } from './closure.js';
 import type { SecretScanDeps } from './secret-scan.js';
 import { PassLoop } from './pass-loop.js';
 import {
@@ -88,6 +89,8 @@ export interface PollerDeps {
   redact: Redactor;
   /** The secret-scan Gate, for the head of each open PR (ADR-0090). */
   scan: SecretScanDeps;
+  /** Test-only: `secret_scan.after_published` kills the runtime before it holds the merge. */
+  crashAt?: CrashPoint | undefined;
   pollIntervalMs: number;
   checksGraceMs: number;
   onCommit: () => void;
@@ -352,6 +355,7 @@ export class GitHubPoller {
     if (heldOnSecret(before) || rechecking(db, before)) return false;
     const blocker = await scanOpenPullRequest(scan, row);
     if (blocker === undefined) return false;
+    if (this.deps.crashAt === 'secret_scan.after_published') process.kill(process.pid, 'SIGKILL');
     changeJob(
       db,
       { jobId: row.jobId, expectedVersion: 'current', actor: POLLER },

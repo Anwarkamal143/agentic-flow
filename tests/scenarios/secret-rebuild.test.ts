@@ -5,7 +5,7 @@
  * and results are kept. The secrets are generated and fake; GitHub is the fake
  * one, so nothing here is evidence against the real GitHub.
  */
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
@@ -461,6 +461,143 @@ describe('approved work that was not pushed (#128)', { timeout: 180_000 }, () =>
     ]);
     expect(of('x')).toEqual([['initial', 'passed']]);
     expect(of('b')).toEqual([['initial', 'passed']]);
+  });
+
+  /** Two Tasks that would start on `a`; `x` holds both back until the value is marked. */
+  function dependents(value: string, marker: string, more: Record<string, unknown> = {}) {
+    const wait = {
+      run: `touch ${marker}/started; while [ ! -e ${marker}/go ]; do sleep 0.1; done`,
+    };
+    return {
+      a: [writes('a', value), writes('a', 'clean')],
+      x: [writes('x', 'x', [wait])],
+      b: [writes('b', 'b')],
+      c: [writes('c', 'c')],
+      ...more,
+    };
+  }
+
+  async function approvedThenMarked(rt: RunningRuntime, jobId: string, marker: string) {
+    const deadline = Date.now() + 60_000;
+    while (
+      filesUnder(marker).length === 0 ||
+      (await tasksOf(rt, jobId)).find((t) => t.key === 'a')?.state !== 'approved'
+    ) {
+      if (Date.now() > deadline) throw new Error(`\`a\` was not approved: ${rt.output()}`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    await markSecret(rt);
+  }
+
+  it('opens one item for one secret, however many Tasks would start on it', async () => {
+    const value = fakePlainValue();
+    const marker = tempDir('factory-rebuild-');
+    const home = await initializedHome();
+    const tasks = [
+      planTask('a'),
+      planTask('x'),
+      planTask('b', ['a', 'x']),
+      planTask('c', ['a', 'x']),
+    ];
+    const ok = validReviewResponse();
+    useFakeHarness(
+      home,
+      scriptWith({ planning: [{ output: { tasks } }] }, dependents(value, marker), {
+        ...{ a: [ok, ok], x: [ok], b: [ok], c: [ok], integration: [ok] },
+      }),
+    );
+    const rt = await startRuntime(home, { env: { PAYMENTS_DSN: value } });
+    killGroupsOnFinish(rt);
+    const repo = await project(rt, tinyTsRepo());
+    const { id: jobId } = await createJob(rt, repo.id);
+    await approvedThenMarked(rt, jobId, marker);
+    writeFileSync(join(marker, 'go'), '');
+    const job = await waitForJob(rt, jobId, (j) => j.status !== 'active', 60_000);
+    expect(job.status, rt.output()).toBe('waiting_human');
+    const blocked = (await tasksOf(rt, jobId)).filter((t) => t.state === 'blocked');
+    expect(blocked.map((t) => t.key)).toEqual(['b', 'c']); // control: both were stopped
+
+    const item = await onlyItem(rt, jobId);
+    expect(item.rebuild?.tasks.map((t) => t.key)).toEqual(['a', 'b', 'c']);
+    expect((await rebuild(rt, item)).status).toBe(200);
+    const done = await waitForJob(rt, jobId, (j) => j.status === 'completed', 90_000);
+    expect(done.status, rt.output()).toBe('completed');
+  });
+
+  it('never starts a rebuild while the process of an affected Task may still be running', async () => {
+    const value = fakePlainValue();
+    const marker = tempDir('factory-rebuild-');
+    const home = await initializedHome();
+    const tasks = [planTask('a'), planTask('x'), planTask('b', ['a']), planTask('c', ['a', 'x'])];
+    const ok = validReviewResponse();
+    const hung = { ...validTaskResponse(), steps: [], delayMs: 120_000 };
+    useFakeHarness(
+      home,
+      scriptWith(
+        { planning: [{ output: { tasks } }] },
+        dependents(value, marker, { b: [hung, hung] }),
+        { a: [ok, ok], x: [ok], b: [ok], c: [ok], integration: [ok] },
+      ),
+    );
+    // No heartbeat: `b`'s lease expires, and nothing proves that its process is gone.
+    const rt = await startRuntime(home, {
+      env: {
+        PAYMENTS_DSN: value,
+        FACTORY_TEST_FREEZE_HEARTBEAT: '1',
+        FACTORY_TEST_LEASE_TTL_MS: '12000',
+      },
+    });
+    killGroupsOnFinish(rt);
+    const repo = await project(rt, tinyTsRepo());
+    const { id: jobId } = await createJob(rt, repo.id);
+    await approvedThenMarked(rt, jobId, marker);
+    const taskId = (await tasksOf(rt, jobId)).find((t) => t.key === 'b')?.id;
+    const pidFile = () =>
+      filesUnder(join(home.dir, 'run')).find((f) => f.endsWith('developer-1/pid') && bRun(f));
+    let attemptId: string | undefined;
+    const bRun = (file: string) => attemptId !== undefined && file.includes(attemptId);
+    const deadline = Date.now() + 10_000;
+    while (pidFile() === undefined) {
+      if (Date.now() > deadline) throw new Error(`\`b\` did not start: ${rt.output()}`);
+      attemptId = (await attemptsOf(rt, jobId)).find((a) => a.taskId === taskId)?.id;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    rmSync(pidFile() ?? '');
+    writeFileSync(join(marker, 'go'), '');
+    const stopped = (tasks: TaskBody[]) =>
+      ['b', 'c'].every((key) => tasks.find((t) => t.key === key)?.state === 'blocked');
+    const until = Date.now() + 40_000;
+    while (!stopped(await tasksOf(rt, jobId))) {
+      if (Date.now() > until) throw new Error(`not stopped: ${rt.output()}`);
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    const b = (await tasksOf(rt, jobId)).find((t) => t.key === 'b');
+    expect(b?.blocker?.reason).toBe('recovery_uncertain'); // control
+
+    const items = await openItems(rt, jobId);
+    const uncertain = items.find((i) => i.taskId === taskId);
+    const secret = items.find((i) => i.rebuild !== null);
+    if (secret === undefined) throw new Error('no item offers a rebuild');
+    let refused = await rebuild(rt, secret);
+    if ((await refused.clone().text()).includes('stale_rebuild')) {
+      // `b` was stopped, which recorded its head, after the item opened: read the item again.
+      refused = await rebuild(rt, await get<ItemBody>(rt, `/v1/inbox/${secret.id}`));
+    }
+    expect(refused.status, await refused.clone().text()).toBe(409);
+    expect(await refused.text()).toContain('process_unconfirmed');
+    expect((await attemptsOf(rt, jobId)).filter((a) => a.taskId === taskId)).toHaveLength(1);
+    expect((await openItems(rt, jobId)).map((i) => i.id)).toContain(uncertain?.id);
+  });
+
+  it('can still be rebuilt after the secret is rotated and the runtime restarts', async () => {
+    const s = await heldAtFirstPush();
+    const old = await attemptsOf(s.rt, s.jobId);
+    expect(await s.rt.stop()).toBe(0);
+    const env = { ...s.env, PAYMENTS_DSN: fakePlainValue() };
+    const rt = await startRuntime(s.home, { env });
+    const decided = await rebuild(rt, await onlyItem(rt, s.jobId));
+    expect(decided.status, await decided.clone().text()).toBe(200);
+    await expectRebuiltAndPushed(rt, s, old);
   });
 
   /** Integrated, then marked secret right before the first push. */

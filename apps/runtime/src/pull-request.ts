@@ -62,8 +62,8 @@ import { integrationSources } from './integration.js';
 import { latestArtifact } from './plan-approval.js';
 import { openMergeApproval, publishedBranchNumber, skipMergeStages } from './merge-approval.js';
 import { fetchJobBranches } from './secret-exposure.js';
-import { offerRebuild, previewRebuild } from './secret-rebuild.js';
-import { scanForSecrets, secretStageOf, type SecretScanDeps } from './secret-scan.js';
+import { recordSecretItem, secretHold } from './secret-rebuild.js';
+import { scanForSecrets, secretReachOf, type SecretScanDeps } from './secret-scan.js';
 import { openBlockerItem } from './blocker-approvals.js';
 import { startRecheckedRepositories } from './recheck.js';
 import { latestStageRun } from './replan.js';
@@ -781,10 +781,9 @@ async function blockOnSecrets(
   // The remote itself too: a push whose pull request was never recorded is published all the same.
   const published = found ? await fetchJobBranches(repo, jobId).catch(() => new Map()) : new Map();
   const stage = found
-    ? await secretStageOf(deps.db, scan, repo.id, [...published.values()])
+    ? await secretReachOf(deps.db, scan, repo.id, [...published.values()])
     : 'approved';
-  const preview =
-    found && stage !== 'pushed' ? await previewRebuild(deps.scan, jobId, task.id) : null;
+  const hold = found ? await secretHold(deps.scan, scan, stage) : undefined;
   changeJob(deps.db, { jobId, expectedVersion: 'current', actor: ACTOR }, (tx, state, step) => {
     const run = state.stageRuns.find((r) => r.id === stageRunId);
     if (run?.state !== 'running') return;
@@ -796,7 +795,7 @@ async function blockOnSecrets(
     };
     step(run, 'waiting_human', { blocker });
     openBlockerItem(tx, { jobId, actor: ACTOR }, task, blocker, { stageRunId: run.id });
-    offerRebuild(tx, task.id, preview);
+    if (hold !== undefined) recordSecretItem(tx, task.id, hold);
   });
   deps.onCommit();
 }

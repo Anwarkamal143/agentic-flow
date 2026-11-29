@@ -2,7 +2,15 @@
  * The secret-scan Gate's pure rules (ADR-0080, ADR-0088): what counts as a
  * secret in text a commit adds. Every secret here is fake and generated.
  */
-import { addedSecrets, SECRET_SCAN_RULES, secretScanVersion } from '@factory/domain';
+import {
+  addedSecrets,
+  matchedCommits,
+  MAX_STORED_MATCHES,
+  SECRET_SCAN_RULES,
+  secretScanVersion,
+  staysMatched,
+  type SecretMatch,
+} from '@factory/domain';
 import { describe, expect, it } from 'vitest';
 import {
   fakeAwsKeyId,
@@ -59,6 +67,28 @@ describe('addedSecrets', () => {
       'host: localhost, password: postgres',
     ].join('\n');
     expect(addedSecrets(text, [], [{ name: 'DB_PASSWORD', value: 'postgres' }])).toEqual([]);
+  });
+});
+
+describe('matchedCommits', () => {
+  const match = (commit: string, rule = 'github_token'): SecretMatch => ({
+    ...{ rule, commit, where: 'file', path: 'a.txt', line: 1 },
+  });
+
+  it('keeps every matched commit once, past the number of matches that are stored', () => {
+    const many = Array.from({ length: MAX_STORED_MATCHES + 5 }, (_, i) => match(`c${String(i)}`));
+    expect(matchedCommits([...many, match('c0')])).toHaveLength(MAX_STORED_MATCHES + 5);
+  });
+
+  it('keeps counting a commit that held a known value, which may be rotated, but not a pattern', () => {
+    const commits = matchedCommits([
+      match('both'),
+      match('both', 'known_secret:PAYMENTS_DSN'),
+      match('pattern'),
+    ]);
+    expect(commits.filter(staysMatched)).toEqual([
+      { sha: 'both', rule: 'known_secret:PAYMENTS_DSN' },
+    ]);
   });
 });
 

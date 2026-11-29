@@ -117,7 +117,7 @@ Every blocked or waiting stage run stores `resume_stage_id` (usually itself) and
 | `verifying` | Factory-run verification commands and path gate in progress |
 | `in_review` | Independent review in progress |
 | `changes_requested` | A gate failed and routes back to this task, creating a new attempt |
-| `approved` | **All task gates passed on `head_sha` X.** Not yet integrated. [Phase E] An approved rebuild sends it back to `pending` or `ready`, and its passed Attempts become `invalidated` (ADR-0089). Feedback on the open PR sends the Integration Task back to `changes_requested` (ADR-0039). |
+| `approved` | **All task gates passed on `head_sha` X.** Not yet integrated. [Phase E] An approved rebuild sends it back to `pending` or `ready`, and its passed Attempts become `invalidated` (ADR-0089). An affected `ready` or `blocked` Task can go back to `pending` too. Feedback on the open PR sends the Integration Task back to `changes_requested` (ADR-0039). |
 | `integrated` | Merged into the job integration branch. **Terminal success.** |
 | `blocked` | A Blocker holds the Task (e.g. `awaiting_human` for a Question, a cap reached, `base_merge_conflict`, `recovery_uncertain`). No process is alive; the Worktree is kept. |
 | `failed` | A non-routable end, such as `invalid_output` after its one re-prompt or `factory_error`. Hitting a cap is never `failed`; it is a human Blocker (§4.6). |
@@ -202,7 +202,7 @@ review_findings(id, review_id, severity, fault_origin, location, problem, why,
                 recommendation, blocking)
 approvals(id, job_id, task_id?, kind, subject_ref, question, options_json, recommended,
           state, deferred, decided_by, decided_at, decision_json, expires_policy,
-          rebuild_json? /*Phase E, ADR-0089*/, version)
+          rebuild_json?, secret_commits_json? /*Phase E, ADR-0089*/, version)
          -- kind: question | plan | spec_change | blocker | cleanup | merge [Phase C] | contract_job | issue_job [Phase D]   (an "Inbox Item"; job_id null only for issue_job, ADR-0072)
          --   a PR closed without merging: the `pr_closed` Blocker Approval [Phase C, ADR-0043]
          --   cleanup: questions worktrees | pull_request | remote_branch, each default keep [ADR-0043]
@@ -246,7 +246,7 @@ Added in Phase E: secret_scans.
 
 ```
 secret_scans(id, job_id, task_id, attempt_id?, purpose, head_sha, base_sha, remote_base_sha?,
-             rules_version, status, matches_json, match_count, error?, created_at)
+             rules_version, status, matches_json, match_count, commits_json, error?, created_at)
          -- purpose: approval | push | published; status: passed | found | failed (only passed passes)
          -- matches_json: rule and place only, never a value (ADR-0088)
 ```

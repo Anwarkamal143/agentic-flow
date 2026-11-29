@@ -13,6 +13,13 @@ import type { TaskState } from './execution.js';
 export const RebuildReasonSchema = z.enum(['contains', 'depends_on', 'integrates']);
 export type RebuildReason = z.infer<typeof RebuildReasonSchema>;
 
+/** {@link RebuildReason} in words. */
+export const REBUILD_REASONS: Readonly<Record<RebuildReason, string>> = {
+  contains: 'its commits hold the secret',
+  depends_on: 'it depends on an affected Task',
+  integrates: 'it integrates an affected Task',
+};
+
 /** What a rebuild undoes, as it was when the Inbox Item last changed. */
 export const RebuildPreviewSchema = z.object({
   /** The redacted Finding: rules and places. It is all a new Attempt is told. */

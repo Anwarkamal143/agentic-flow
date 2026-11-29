@@ -6,6 +6,7 @@
 import { readFileSync } from 'node:fs';
 import {
   QuestionAnswerSchema,
+  REBUILD_REASONS,
   rebuildHeads,
   type AnswerQuestionInput,
   type Approval,
@@ -279,12 +280,6 @@ export async function planShow(jobId: string, opts: { json: boolean }): Promise<
   return 0;
 }
 
-const REBUILD_WHY = {
-  contains: 'its commits hold the secret',
-  depends_on: 'it depends on an affected Task',
-  integrates: 'it integrates an affected Task',
-} as const;
-
 /** Everything a rebuild would undo, and the exact decision that names it (ADR-0089). */
 function rebuildLines(i: Approval): string[] {
   if (i.rebuild === null) return [];
@@ -293,7 +288,7 @@ function rebuildLines(i: Approval): string[] {
     '  a rebuild would set aside (kept, never deleted):',
     ...i.rebuild.tasks.map(
       (t) =>
-        `    Task ${t.key} (${t.taskId}) at ${t.headSha ?? 'no head yet'}: ${REBUILD_WHY[t.why]}`,
+        `    Task ${t.key} (${t.taskId}) at ${t.headSha ?? 'no head yet'}: ${REBUILD_REASONS[t.why]}`,
     ),
     ...i.rebuild.branches.map(
       (b) => `    unpublished ${b.branch} at ${b.headSha ?? 'no head yet'}: built again`,

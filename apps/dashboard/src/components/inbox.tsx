@@ -8,6 +8,7 @@
 import {
   GRANT_DEFAULT,
   GRANT_MAX,
+  REBUILD_REASONS,
   rebuildHeads,
   type Approval,
   type PlanView,
@@ -237,12 +238,6 @@ function Questions({ item }: { item: Approval }) {
   );
 }
 
-const REBUILD_WHY = {
-  contains: 'its commits hold the secret',
-  depends_on: 'it depends on an affected Task',
-  integrates: 'it integrates an affected Task',
-} as const;
-
 /** Everything a rebuild would undo (ADR-0089). The decision names these heads. */
 function RebuildDetails({ rebuild }: { rebuild: NonNullable<Approval['rebuild']> }) {
   return (
@@ -253,7 +248,7 @@ function RebuildDetails({ rebuild }: { rebuild: NonNullable<Approval['rebuild']>
       <ul className="space-y-1">
         {rebuild.tasks.map((t) => (
           <li key={t.taskId}>
-            Task {t.key}: {REBUILD_WHY[t.why]}{' '}
+            Task {t.key}: {REBUILD_REASONS[t.why]}{' '}
             <span className="font-mono text-xs break-all">{t.headSha ?? 'no head yet'}</span>
           </li>
         ))}

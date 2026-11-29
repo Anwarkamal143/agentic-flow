@@ -6,6 +6,8 @@
  * generated and fake; GitHub is the fake one (tests/support/github.ts), so
  * nothing here is evidence against the real GitHub.
  */
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   createJob,
@@ -22,6 +24,7 @@ import {
   initializedHome,
   patchFactoryConfig,
   startRuntime,
+  tempDir,
   tinyTsRepo,
   useFakeHarness,
   type RunningRuntime,
@@ -102,9 +105,12 @@ async function start(value?: string) {
   patchFactoryConfig(home, {
     github: { token: 'env:GH_ACCESS', apiBaseUrl: gh.url, pollIntervalMs: 250, checksGraceMs: 0 },
   });
-  const rt = await startRuntime(home, {
-    env: { ...gh.gitEnv(), GH_ACCESS, ...(value === undefined ? {} : { PAYMENTS_DSN: value }) },
-  });
+  const env = {
+    ...gh.gitEnv(),
+    GH_ACCESS,
+    ...(value === undefined ? {} : { PAYMENTS_DSN: value }),
+  };
+  const rt = await startRuntime(home, { env });
   await createProject(rt, 'demo');
   const added = await rt.home.cli([
     ...['repo', 'add', source, '--project', 'demo', '--yes'],
@@ -117,7 +123,7 @@ async function start(value?: string) {
   await declareCommands(rt, repo.id);
   await skipPlanApproval(rt, repo.projectId);
   const { id: jobId } = await createJob(rt, repo.id);
-  return { gh, remote, rt, repo, jobId, branch: `factory/${jobId}/integration` };
+  return { gh, remote, home, env, rt, repo, jobId, branch: `factory/${jobId}/integration` };
 }
 
 const itemsOf = async (rt: RunningRuntime, jobId: string) =>
@@ -235,6 +241,73 @@ describe('secrets already on GitHub (#129)', { timeout: 180_000 }, () => {
       'the rewritten head to be scanned',
     );
     expect(scans.find((s) => s.headSha === rewritten)?.status).toBe('passed');
+  });
+
+  it('stays exposed after the secret is rotated and the runtime restarts, until its commits are gone', async () => {
+    const { gh, home, env, rt, jobId } = await start(fakePlainValue());
+    await openItem(rt, jobId, 'merge');
+    await markSecret(rt);
+    await openItem(rt, jobId, 'check_again');
+    expect(await rt.stop()).toBe(0);
+
+    // Rotated, as the item asks: the factory no longer knows the old value.
+    const again = await startRuntime(home, { env: { ...env, PAYMENTS_DSN: fakePlainValue() } });
+    const item = await openItem(again, jobId, 'check_again');
+    const refused = await decide(again, item, 'check_again');
+    expect(refused.status).toBe(409);
+    expect(await refused.text()).toContain('still_exposed');
+    expect((await itemsOf(again, jobId)).filter((i) => i.kind === 'merge')).toEqual([]);
+    expect(gh.pullRequests(FULL_NAME)[0]?.merged).toBe(false);
+  });
+
+  it('holds the merge after a crash between recording the scan and holding it', async () => {
+    const { home, env, rt, jobId } = await start(fakePlainValue());
+    await openItem(rt, jobId, 'merge');
+    expect(await rt.stop()).toBe(0);
+    const crashing = await startRuntime(home, {
+      env: { ...env, FACTORY_TEST_CRASH_AT: 'secret_scan.after_published' },
+    });
+    await markSecret(crashing);
+    expect(await crashing.exited).toBeNull(); // killed
+
+    const again = await startRuntime(home, { env });
+    const scans = await json<ScanBody[]>(again.request(`/v1/jobs/${jobId}/secret-scans`));
+    expect(scans.at(-1)).toMatchObject({ purpose: 'published', status: 'found' }); // control
+    expectExposed(
+      await openItem(again, jobId, 'check_again'),
+      'known_secret:PAYMENTS_DSN in test/leak.txt:1',
+    );
+    expect((await itemsOf(again, jobId)).filter((i) => i.kind === 'merge')).toEqual([]);
+  });
+
+  it('does not take history that a foreign merge of the newer base brings in for a secret of the Job', async () => {
+    const token = fakeGitHubToken();
+    const { gh, remote, rt, jobId, branch } = await start();
+    await openItem(rt, jobId, 'merge');
+    // As GitHub's "Update branch" does: main moves, and is merged into the branch. Both appear
+    // at once, so the factory has fetched neither.
+    const dir = tempDir('factory-update-branch-');
+    git(dir, ['clone', '-q', remote.bareDir, 'work']);
+    const work = join(dir, 'work');
+    writeFileSync(join(work, 'old-fixture.txt'), `${token}\n`);
+    git(work, ['checkout', '-q', 'main']);
+    git(work, ['add', '-A']);
+    git(work, ['commit', '-qm', 'A secret that is already in the base']);
+    git(work, ['checkout', '-q', branch]);
+    git(work, ['merge', '-q', '--no-ff', '-m', 'Update branch', 'main']);
+    const merged = git(work, ['rev-parse', 'HEAD']).trim();
+    git(work, ['push', '-q', '--atomic', 'origin', 'main', branch]);
+    expect(gh.branchHead(FULL_NAME, branch)).toBe(merged); // control
+
+    const scans = await until(
+      () => json<ScanBody[]>(rt.request(`/v1/jobs/${jobId}/secret-scans`)),
+      (all) => all.some((s) => s.headSha === merged),
+      'the merged head to be scanned',
+    );
+    expect(scans.filter((s) => s.headSha === merged).map((s) => s.status)).not.toContain('found');
+    expect((await itemsOf(rt, jobId)).flatMap((i) => i.options.map((o) => o.id))).not.toContain(
+      'check_again',
+    );
   });
 
   it('is never merged, even after a human approved the merge', async () => {

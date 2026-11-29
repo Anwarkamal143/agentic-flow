@@ -220,6 +220,8 @@ export function stepTask(
     reason?: string | undefined;
     payload?: Record<string, unknown>;
     blocker?: Blocker;
+    /** `false`: an open item already asks about this Blocker (ADR-0089). Default: one is opened. */
+    openItem?: boolean;
     cancelReason?: TaskCancelReason;
   } = {},
 ): TaskRow {
@@ -272,7 +274,8 @@ export function stepTask(
       ...opts.payload,
     },
   });
-  if (opts.blocker !== undefined) openBlockerItem(tx, op, task, opts.blocker);
+  if (opts.blocker !== undefined && opts.openItem !== false)
+    openBlockerItem(tx, op, task, opts.blocker);
   if (to === 'failed') cancelDependents(tx, op, task);
   return {
     ...task,

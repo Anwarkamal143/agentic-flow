@@ -281,6 +281,13 @@
       "when": 1795976794597,
       "tag": "0039_salty_exodus",
       "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "6",
+      "when": 1795978977018,
+      "tag": "0040_wealthy_kingpin",
+      "breakpoints": true
     }
   ]
 }

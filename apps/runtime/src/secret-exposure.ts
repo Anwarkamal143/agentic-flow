@@ -15,7 +15,7 @@ import {
   type SecretScan,
 } from '@factory/domain';
 import { fetchRemoteBranch, remoteBranches } from '@factory/git';
-import { and, desc, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import { passedAttemptOf } from './base-change.js';
 import { blockedTaskOf, requeueExecution } from './blocker-effects.js';
 import { stepTask, type JobState, type StageRunStepper } from './engine.js';
@@ -24,7 +24,13 @@ import { foreignPushed, startForeignPushAdoption } from './foreign-push.js';
 import type { ApprovalRow, ItemDecisions } from './inbox-items.js';
 import { resumeMergeApproval } from './merge-approval.js';
 import { githubRemoteUrl } from './pull-request.js';
-import { scanForSecrets, secretStageOf, type SecretScanDeps } from './secret-scan.js';
+import {
+  latestScanOf,
+  refreshBase,
+  scanForSecrets,
+  secretReachOf,
+  type SecretScanDeps,
+} from './secret-scan.js';
 
 type PullRequestRow = typeof schema.pullRequests.$inferSelect;
 type RepositoryRow = typeof schema.repositories.$inferSelect;
@@ -56,7 +62,7 @@ async function publishedBlocker(
   scan: SecretScan,
 ): Promise<Blocker> {
   const attempt = passedAttemptOf(deps.db, pr.taskId);
-  const stage = await secretStageOf(deps.db, scan, pr.repositoryId, [scan.headSha]);
+  const stage = await secretReachOf(deps.db, scan, pr.repositoryId, [scan.headSha]);
   return {
     ...secretBlocker(scan, stage),
     taskId: pr.taskId,
@@ -67,25 +73,25 @@ async function publishedBlocker(
 
 /**
  * Scans the head of an open pull request the factory pushed, unless its
- * newest scan already used the current rules. Returns the Blocker to hold the
- * merge with when that scan did not pass. A push is scanned when it is made,
- * so this runs only once the rules have changed.
+ * newest scan used the same SHAs and rules. Returns the Blocker to hold the
+ * merge with unless that scan passed. A recorded scan that didn't pass still
+ * holds it: the runtime may have stopped between recording it and the hold.
  */
 export async function scanOpenPullRequest(
   deps: SecretScanDeps,
   pr: PullRequestRow,
 ): Promise<Blocker | undefined> {
-  const { secretScans } = schema;
   // A foreign head isn't fetched yet: its own Attempt scans it (ADR-0042).
   if (pr.headSha !== pr.pushedSha) return undefined;
-  const latest = deps.db
-    .select({ rulesVersion: secretScans.rulesVersion })
-    .from(secretScans)
-    .where(and(eq(secretScans.taskId, pr.taskId), eq(secretScans.headSha, pr.headSha)))
-    .orderBy(desc(sql`"secret_scans"."rowid"`))
-    .get();
-  if (latest?.rulesVersion === secretScanVersion(deps.knownSecrets())) return undefined;
-  return scanBeforeMerge(deps, pr, { headSha: pr.headSha, baseSha: pr.baseSha });
+  const { headSha, baseSha } = pr;
+  const latest = latestScanOf(deps.db, pr.taskId, headSha);
+  if (
+    latest?.baseSha !== baseSha ||
+    latest.rulesVersion !== secretScanVersion(deps.knownSecrets())
+  ) {
+    return scanBeforeMerge(deps, pr, { headSha, baseSha });
+  }
+  return latest.status === 'passed' ? undefined : publishedBlocker(deps, pr, latest);
 }
 
 /** Scans a head on the remote; the Blocker to hold the merge with, unless the scan passed. */
@@ -123,7 +129,10 @@ export async function decideCheckAgain(
   const { db } = deps;
   const { task, repo, pr } = subjectOf(db, item);
   let heads: Map<string, string>;
+  let baseSha: string | undefined;
   try {
+    // The base first: a branch may have merged in a newer one, whose history doesn't count.
+    baseSha = await refreshBase(db, repo);
     heads = await fetchJobBranches(repo, item.jobId);
   } catch {
     throw new ApiFailure(
@@ -132,12 +141,19 @@ export async function decideCheckAgain(
       "the Job's branches could not be read from GitHub, so nothing was checked",
     );
   }
+  if (baseSha === undefined) {
+    throw new ApiFailure(
+      409,
+      'no_base',
+      `the Factory Clone has no ${repo.defaultBranch} to leave out, so nothing was checked`,
+    );
+  }
   for (const [branch, headSha] of heads) {
     const scan = await scanForSecrets(deps, {
       ...{ jobId: item.jobId, taskId: task.id, attemptId: null },
       purpose: 'published',
       repositoryId: repo.id,
-      ...{ headSha, baseSha: pr?.baseSha ?? headSha },
+      ...{ headSha, baseSha },
     });
     if (scan.status === 'passed') continue;
     const why =

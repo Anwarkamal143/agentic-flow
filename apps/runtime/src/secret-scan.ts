@@ -6,6 +6,9 @@
 import { appendEvent, schema, type FactoryDb, type Tx } from '@factory/db';
 import {
   addedSecrets,
+  matchedCommits,
+  SecretCommitSchema,
+  staysMatched,
   MAX_STORED_MATCHES,
   SecretMatchSchema,
   SecretScanPurposeSchema,
@@ -15,13 +18,16 @@ import {
   type SecretMatch,
   type SecretScan,
   type SecretScanPurpose,
-  type SecretStage,
+  type SecretReach,
 } from '@factory/domain';
 import { fetchRemote, isAncestor, readAddedCommits, resolveCommit } from '@factory/git';
 import { and, asc, eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
+import { withCloneLock } from './clone-lock.js';
 import { newId } from './ids.js';
 import { latestArtifact } from './plan-approval.js';
+
+const ACTOR = 'system:secret-scan';
 
 type RepositoryRow = typeof schema.repositories.$inferSelect;
 
@@ -30,6 +36,7 @@ export interface SecretScanDeps {
   /** The secret values redaction knows. They are matched, and never stored. */
   knownSecrets: () => readonly Secret[];
   onCommit: () => void;
+  log: (message: string) => void;
 }
 
 export interface SecretScanInput {
@@ -55,13 +62,43 @@ export async function fetchBase(
   const sha =
     (await resolveCommit(repo.clonePath, `refs/remotes/origin/${repo.defaultBranch}`)) ??
     (await resolveCommit(repo.clonePath, `refs/heads/${repo.defaultBranch}`));
-  if (sha !== undefined) {
-    db.update(schema.repositories)
-      .set({ fetchedBaseSha: sha })
-      .where(eq(schema.repositories.id, repo.id))
-      .run();
-  }
+  if (sha !== undefined) recordBase(db, repo.id, sha);
   return sha;
+}
+
+/** {@link fetchBase} under the clone's setup lock, for a caller that doesn't hold it. */
+export function refreshBase(
+  db: FactoryDb,
+  repo: Pick<RepositoryRow, 'id' | 'clonePath' | 'defaultBranch'>,
+): Promise<string | undefined> {
+  return withCloneLock(repo.clonePath, () => fetchBase(db, repo));
+}
+
+/** Records a new fetched base with its event: it decides what the Gate leaves out. */
+function recordBase(db: FactoryDb, repositoryId: string, sha: string): void {
+  const { repositories } = schema;
+  db.transaction(
+    (tx) => {
+      const before = tx
+        .select({ sha: repositories.fetchedBaseSha })
+        .from(repositories)
+        .where(eq(repositories.id, repositoryId))
+        .get();
+      if (before === undefined || before.sha === sha) return;
+      tx.update(repositories)
+        .set({ fetchedBaseSha: sha })
+        .where(eq(repositories.id, repositoryId))
+        .run();
+      appendEvent(tx, {
+        entityKind: 'repository',
+        entityId: repositoryId,
+        type: 'repository.base_fetched',
+        actor: ACTOR,
+        payload: { from: before.sha, to: sha },
+      });
+    },
+    { behavior: 'immediate' },
+  );
 }
 
 /**
@@ -88,23 +125,30 @@ export async function scanForSecrets(
     // A match is certain even when the rest couldn't be read.
     status: matches.length > 0 ? 'found' : error === null ? 'passed' : 'failed',
     matches: matches.slice(0, MAX_STORED_MATCHES),
+    commits: matchedCommits(matches),
     matchCount: matches.length,
     error,
     createdAt: new Date().toISOString(),
   };
   deps.db.transaction(
     (tx) => {
-      const { matches: stored, ...row } = scan;
+      const { matches: stored, commits, ...row } = scan;
+      // The commits stay in the row: there can be any number of them.
+      const event = { ...row, matches: stored };
       tx.insert(schema.secretScans)
-        .values({ ...row, matchesJson: JSON.stringify(stored) })
+        .values({
+          ...row,
+          matchesJson: JSON.stringify(stored),
+          commitsJson: JSON.stringify(commits),
+        })
         .run();
       appendEvent(tx, {
         entityKind: 'task',
         entityId: scan.taskId,
         jobId: scan.jobId,
         type: 'secret_scan.recorded',
-        actor: 'system:secret-scan',
-        payload: { ...scan },
+        actor: ACTOR,
+        payload: { ...event },
       });
     },
     { behavior: 'immediate' },
@@ -118,7 +162,7 @@ export async function scanForSecrets(
  * search stopped, if it did. Records nothing.
  */
 export async function findSecrets(
-  deps: Omit<SecretScanDeps, 'onCommit'>,
+  deps: Pick<SecretScanDeps, 'db' | 'knownSecrets'>,
   repositoryId: string,
   headSha: string,
 ): Promise<{
@@ -139,11 +183,13 @@ export async function findSecrets(
       .get();
     if (repo === undefined) throw new Error(`no Repository ${repositoryId}`);
     // A Job from before this Gate may not have fetched since.
-    remoteBaseSha = repo.fetchedBaseSha ?? (await fetchBase(deps.db, repo)) ?? null;
+    remoteBaseSha = repo.fetchedBaseSha ?? (await refreshBase(deps.db, repo)) ?? null;
     if (remoteBaseSha === null) {
       throw new Error(`the Factory Clone has no ${repo.defaultBranch} to leave out`);
     }
+    const earlier = earlierCommits(deps.db, repositoryId);
     for await (const commit of readAddedCommits(repo.clonePath, headSha, remoteBaseSha)) {
+      const before = matches.length;
       const at = (rule: string, rest: Omit<SecretMatch, 'rule' | 'commit'>) =>
         matches.push({ rule, commit: commit.sha, ...rest });
       for (const { rule } of addedSecrets(commit.raw, [], known)) {
@@ -158,11 +204,28 @@ export async function findSecrets(
           at(rule, { where: 'file', path, line });
         }
       }
+      const rule = earlier.get(commit.sha);
+      if (matches.length === before && rule !== undefined) {
+        at(rule, { where: 'earlier', path: null, line: null });
+      }
     }
   } catch (err) {
     error = err instanceof Error ? err.message : String(err);
   }
   return { matches, remoteBaseSha, rulesVersion: secretScanVersion(known), error };
+}
+
+/** The Repository's commits that {@link staysMatched} keeps, with their rules. */
+function earlierCommits(db: FactoryDb, repositoryId: string): Map<string, string> {
+  const { secretScans, tasks } = schema;
+  const rows = db
+    .select({ commits: secretScans.commitsJson })
+    .from(secretScans)
+    .innerJoin(tasks, eq(tasks.id, secretScans.taskId))
+    .where(and(eq(tasks.repositoryId, repositoryId), eq(secretScans.status, 'found')))
+    .all();
+  const commits = rows.flatMap((r) => z.array(SecretCommitSchema).parse(JSON.parse(r.commits)));
+  return new Map(commits.filter(staysMatched).map((c) => [c.sha, c.rule]));
 }
 
 /**
@@ -199,12 +262,34 @@ export function secretScansOf(db: FactoryDb, jobId: string): SecretScan[] {
     .where(eq(schema.secretScans.jobId, jobId))
     .orderBy(asc(sql`"secret_scans"."rowid"`))
     .all()
-    .map(({ matchesJson, ...row }) => ({
-      ...row,
-      purpose: SecretScanPurposeSchema.parse(row.purpose),
-      status: SecretScanStatusSchema.parse(row.status),
-      matches: z.array(SecretMatchSchema).parse(JSON.parse(matchesJson)),
-    }));
+    .map(toSecretScan);
+}
+
+/** The newest scan of `headSha` made for `taskId`, if any. */
+export function latestScanOf(
+  db: FactoryDb,
+  taskId: string,
+  headSha: string,
+): SecretScan | undefined {
+  const { secretScans } = schema;
+  const row = db
+    .select()
+    .from(secretScans)
+    .where(and(eq(secretScans.taskId, taskId), eq(secretScans.headSha, headSha)))
+    .orderBy(sql`"secret_scans"."rowid" desc`)
+    .get();
+  return row === undefined ? undefined : toSecretScan(row);
+}
+
+function toSecretScan(stored: typeof schema.secretScans.$inferSelect): SecretScan {
+  const { matchesJson, commitsJson, ...row } = stored;
+  return {
+    ...row,
+    purpose: SecretScanPurposeSchema.parse(row.purpose),
+    status: SecretScanStatusSchema.parse(row.status),
+    matches: z.array(SecretMatchSchema).parse(JSON.parse(matchesJson)),
+    commits: z.array(SecretCommitSchema).parse(JSON.parse(commitsJson)),
+  };
 }
 
 /**
@@ -212,20 +297,20 @@ export function secretScansOf(db: FactoryDb, jobId: string): SecretScan[] {
  * `pushed` when a head the factory knows to be on the remote holds one of
  * them, `approved` when an approved Task's head does, else `unapproved`.
  */
-export async function secretStageOf(
+export async function secretReachOf(
   db: FactoryDb,
-  scan: Pick<SecretScan, 'jobId' | 'matches'>,
+  scan: Pick<SecretScan, 'jobId' | 'commits'>,
   repositoryId: string,
   /** A head known to be on the remote that no pull request row names yet (a foreign push). */
   published: readonly string[] = [],
-): Promise<SecretStage> {
+): Promise<SecretReach> {
   const repo = db
     .select({ clonePath: schema.repositories.clonePath })
     .from(schema.repositories)
     .where(eq(schema.repositories.id, repositoryId))
     .get();
   if (repo === undefined) throw new Error(`no Repository ${repositoryId}`);
-  const commits = [...new Set(scan.matches.map((m) => m.commit))];
+  const commits = scan.commits.map((c) => c.sha);
   const holds = async (head: string) => {
     if ((await resolveCommit(repo.clonePath, head)) === undefined) return false;
     for (const commit of commits) {

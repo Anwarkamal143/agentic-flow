@@ -325,6 +325,7 @@ const scan: SecretScanDeps = {
   onCommit: () => {
     notify();
   },
+  log,
 };
 // Polls each open PR whose Job waits in merge_approval (ADR-0037).
 const poller = new GitHubPoller({
@@ -334,6 +335,7 @@ const poller = new GitHubPoller({
   artifacts,
   redact,
   scan,
+  crashAt,
   pollIntervalMs: github.pollIntervalMs,
   checksGraceMs: github.checksGraceMs,
   onCommit: () => {

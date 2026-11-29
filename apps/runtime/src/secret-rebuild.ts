@@ -13,6 +13,7 @@ import {
   integrationBranch,
   namesRebuild,
   REBUILD_OPTIONS,
+  retryNowCheck,
   secretBlocker,
   type Blocker,
   RebuildPreviewSchema,
@@ -20,11 +21,15 @@ import {
   TaskStateSchema,
   type DecideInput,
   type RebuildPreview,
+  type SecretReach,
+  type SecretScan,
   type TaskState,
 } from '@factory/domain';
+import { inspectSpool } from '@factory/harness';
 import { isAncestor, releaseBranch, remoteBranches, resolveCommit, updateRef } from '@factory/git';
 
-import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNotNull, sql } from 'drizzle-orm';
+import { z } from 'zod';
 import { openBlockerItem, replaceBlocker } from './blocker-approvals.js';
 import {
   changeJob,
@@ -36,6 +41,7 @@ import {
   type StageRunStepper,
 } from './engine.js';
 import { ApiFailure } from './errors.js';
+import { parseProcess } from './execution.js';
 import { newId } from './ids.js';
 import { bumpItem, requireItem, type ApprovalRow, type ItemDecisions } from './inbox-items.js';
 import { replaceStageBlocker } from './merge-approval.js';
@@ -43,7 +49,7 @@ import { latestArtifact } from './plan-approval.js';
 import { githubRemoteUrl } from './pull-request.js';
 import { addStageRun, latestStageRun } from './replan.js';
 import { fetchJobBranches } from './secret-exposure.js';
-import { findSecrets, secretScansOf, secretStageOf, type SecretScanDeps } from './secret-scan.js';
+import { findSecrets, secretScansOf, secretReachOf, type SecretScanDeps } from './secret-scan.js';
 
 type TaskRow = typeof schema.tasks.$inferSelect;
 type RepositoryRow = typeof schema.repositories.$inferSelect;
@@ -165,7 +171,6 @@ function previewFrom(
 interface Contamination {
   contains: Set<string>;
   finding: string;
-  heads: Map<string, string>;
 }
 
 /**
@@ -193,9 +198,8 @@ async function contaminationOf(
   if (found.matches.length === 0) return undefined;
   const commits = [...new Set(found.matches.map((m) => m.commit))];
   const clone = cloneOf(db, task.repositoryId);
-  // The head of the Attempt that was just scanned may not be stored yet.
-  const heads = new Map(scan.attemptId === null ? [] : [[taskId, scan.headSha]]);
-  const contains = new Set([taskId]);
+  // With no Attempt, the secret is in the Task's Dependency Base, not in work of its own.
+  const contains = new Set(scan.attemptId === null ? [] : [taskId]);
   for (const other of currentTasks(db, jobId)) {
     if (other.repositoryId !== task.repositoryId || contains.has(other.id)) continue;
     const head = headOf(db, other);
@@ -206,7 +210,7 @@ async function contaminationOf(
       break;
     }
   }
-  return { contains, heads, finding: describeSecretMatches(found.matches, found.matches.length) };
+  return { contains, finding: describeSecretMatches(found.matches, found.matches.length) };
 }
 
 function cloneOf(db: FactoryDb, repositoryId: string): string {
@@ -219,29 +223,100 @@ function requireRepository(db: FactoryDb, id: string): RepositoryRow {
   return repo;
 }
 
-/**
- * What a rebuild for the secret just found in `taskId` would undo; `null` when
- * none can be offered. A failure to work it out only means it isn't offered.
- */
-export async function previewRebuild(
-  deps: SecretScanDeps,
-  jobId: string,
-  taskId: string,
-): Promise<RebuildPreview | null> {
-  try {
-    const c = await contaminationOf(deps, jobId, taskId);
-    return c === undefined ? null : previewFrom(deps.db, jobId, c.contains, c.finding, c.heads);
-  } catch {
-    return null;
-  }
+/** What a secret Blocker is about: the matched commits, and what a rebuild would undo. */
+export interface SecretHold {
+  commits: readonly string[];
+  /** `null`: no rebuild can be offered. */
+  preview: RebuildPreview | null;
 }
 
 /**
- * Offers the rebuild `preview` on the Blocker Approval just opened for
- * `taskId`, in the same transaction, so it is never shown without it.
+ * Works out the hold for a scan that found a secret in `scan.taskId`. If git
+ * can't be read, only that Task is shown. A decision reads git again, so it is
+ * refused and shows the rest before anything can be rebuilt.
  */
-export function offerRebuild(tx: Tx, taskId: string, preview: RebuildPreview | null): void {
-  if (preview === null) return;
+export async function secretHold(
+  deps: SecretScanDeps,
+  scan: SecretScan,
+  reach: SecretReach,
+): Promise<SecretHold> {
+  const { jobId, taskId } = scan;
+  const commits = scan.commits.map((c) => c.sha);
+  if (reach === 'pushed') return { commits, preview: null };
+  const heads = new Map(scan.attemptId === null ? [] : [[taskId, scan.headSha]]);
+  try {
+    const c = await contaminationOf(deps, jobId, taskId);
+    if (c !== undefined) {
+      return { commits, preview: previewFrom(deps.db, jobId, c.contains, c.finding, heads) };
+    }
+  } catch (err) {
+    deps.log(`secret scan: what a rebuild of ${taskId} would undo is unknown: ${String(err)}`);
+  }
+  const finding = describeSecretMatches(scan.matches, scan.matchCount);
+  return { commits, preview: previewFrom(deps.db, jobId, new Set([taskId]), finding, heads) };
+}
+
+/**
+ * The Job's open item about any of the same commits: one secret is decided
+ * once, however many Tasks it stops (ADR-0089). What that item shows is
+ * updated to include the Task being blocked. `undefined` when there is none,
+ * or only one of them can be rebuilt. Call before that Task is stepped.
+ */
+export function joinSecretItem(tx: Tx, jobId: string, hold: SecretHold): string | undefined {
+  const { approvals } = schema;
+  const item = tx
+    .select()
+    .from(approvals)
+    .where(and(eq(approvals.jobId, jobId), eq(approvals.state, 'open')))
+    .all()
+    .find((row) => {
+      const about = commitsOf(row);
+      return (
+        (row.rebuildJson === null) === (hold.preview === null) &&
+        hold.commits.some((sha) => about.includes(sha))
+      );
+    });
+  if (item === undefined) return undefined;
+  const shown = previewOf(item);
+  if (shown === null || hold.preview === null) return item.id;
+  const contains = new Set(
+    [...shown.tasks, ...hold.preview.tasks]
+      .filter((t) => t.why === 'contains')
+      .map((t) => t.taskId),
+  );
+  const findings = [...new Set([shown.finding, hold.preview.finding])];
+  const preview = previewFrom(tx, jobId, contains, findings.join('; '), new Map()) ?? shown;
+  bumpItem(tx, item, {
+    rebuildJson: JSON.stringify(preview),
+    secretCommitsJson: JSON.stringify([...new Set([...commitsOf(item), ...hold.commits])]),
+  });
+  appendEvent(tx, {
+    entityKind: 'approval',
+    entityId: item.id,
+    jobId,
+    type: 'approval.rebuild_changed',
+    actor: 'system:secret-scan',
+    payload: { rebuild: preview },
+  });
+  return item.id;
+}
+
+/** `blocker`, when the item `itemId` already asks about it. */
+export function joinedBlocker<B extends Pick<Blocker, 'requiredAction'>>(
+  blocker: B,
+  itemId: string,
+): B {
+  return {
+    ...blocker,
+    requiredAction: `decide Inbox Item ${itemId}, which is about the same commits`,
+  };
+}
+
+/**
+ * Puts `hold` on the Blocker Approval just opened for `taskId`, in the same
+ * transaction, so the item is never shown without it.
+ */
+export function recordSecretItem(tx: Tx, taskId: string, hold: SecretHold): void {
   const { approvals } = schema;
   const item = tx
     .select({ id: approvals.id })
@@ -253,9 +328,23 @@ export function offerRebuild(tx: Tx, taskId: string, preview: RebuildPreview | n
     .get();
   if (item === undefined) throw new Error(`Task ${taskId} has no open Blocker Approval`);
   tx.update(approvals)
-    .set({ rebuildJson: JSON.stringify(preview), optionsJson: JSON.stringify(REBUILD_OPTIONS) })
+    .set({
+      secretCommitsJson: JSON.stringify(hold.commits),
+      ...(hold.preview === null
+        ? {}
+        : {
+            rebuildJson: JSON.stringify(hold.preview),
+            optionsJson: JSON.stringify(REBUILD_OPTIONS),
+          }),
+    })
     .where(eq(approvals.id, item.id))
     .run();
+}
+
+function commitsOf(item: { secretCommitsJson: string | null }): string[] {
+  return item.secretCommitsJson === null
+    ? []
+    : z.array(z.string()).parse(JSON.parse(item.secretCommitsJson));
 }
 
 function previewOf(item: Pick<ApprovalRow, 'rebuildJson'>): RebuildPreview | null {
@@ -307,18 +396,29 @@ export async function decideRebuild(
       `${published} is on the remote, and a published branch is never rewritten this way; nothing was rebuilt`,
     );
   }
-  const found = await contaminationOf(deps, item.jobId, item.taskId);
-  const now =
-    found === undefined
-      ? null
-      : previewFrom(deps.db, item.jobId, found.contains, found.finding, new Map());
-  if (found === undefined || now === null || !samePreview(now, shown)) {
+  let found: Contamination | undefined;
+  try {
+    found = await contaminationOf(deps, item.jobId, item.taskId);
+  } catch (err) {
+    deps.log(`secret rebuild: ${item.id}: ${String(err)}`);
+  }
+  if (found === undefined) {
+    // The offer stays: this says nothing about whether the work can be rebuilt.
+    throw new ApiFailure(
+      409,
+      'rebuild_unreadable',
+      'the commits that hold the secret could not be read, so nothing was rebuilt; decide again once the Factory Clone can be read',
+    );
+  }
+  const { contains, finding } = found;
+  const now = previewFrom(deps.db, item.jobId, contains, finding, new Map());
+  if (now === null || !samePreview(now, shown)) {
     updateOffer(decisions, item, actor, now);
     throw stale('what a rebuild would undo has changed since you looked: read the item again');
   }
   decisions.decideOnly(item, input, actor, null, (tx, state, step, row) => {
     // Anything that moved while git and the remote were read.
-    const current = previewFrom(tx, row.jobId, found.contains, found.finding, new Map());
+    const current = previewFrom(tx, row.jobId, contains, finding, new Map());
     if (current === null || !samePreview(current, shown)) {
       throw stale('what a rebuild would undo has just changed: read the item again');
     }
@@ -388,9 +488,10 @@ async function becomeExposed(
   } catch {
     return false;
   }
-  if ((await secretStageOf(db, scan, repo.id, heads)) !== 'pushed') return false;
+  if ((await secretReachOf(db, scan, repo.id, heads)) !== 'pushed') return false;
   const { jobId } = item;
   const op = { jobId, actor };
+  const hold = { commits: scan.commits.map((c) => c.sha), preview: null };
   changeJob(db, { jobId, expectedVersion: 'current', actor }, (tx, state) => {
     if (requireItem(tx, item.id).state !== 'open') return;
     const blocker: Blocker = {
@@ -404,12 +505,14 @@ async function becomeExposed(
     if (run?.stageId === 'pull_request') {
       replaceStageBlocker(tx, run, blocker, actor);
       openBlockerItem(tx, op, task, blocker, { stageRunId: run.id });
+      recordSecretItem(tx, task.id, hold);
       return;
     }
     const current = tx.select().from(schema.tasks).where(eq(schema.tasks.id, task.id)).get();
     if (current?.state !== 'blocked') throw new Error(`Task ${task.id} is not blocked`);
     replaceBlocker(tx, op, current, blocker);
     openBlockerItem(tx, op, current, blocker);
+    recordSecretItem(tx, task.id, hold);
   });
   decisions.onCommit();
   return true;
@@ -501,6 +604,7 @@ function startRebuild(
       `${busy.map((t) => t.key).join(', ')} is still running: decide again once it has stopped`,
     );
   }
+  for (const task of affected) confirmStopped(tx, task);
   const reason = `${actor} approved rebuilding work that holds a secret (Inbox Item ${item.id})`;
   const edges = tx.select().from(schema.taskDependencies).all();
   for (const task of affected) {
@@ -542,6 +646,32 @@ function startRebuild(
   }
   restartStages(tx, step, { jobId, actor, reason, plan });
   audit(tx, input);
+}
+
+/**
+ * Refuses the rebuild unless every recorded process of `task` is proven gone
+ * (pid and start time), by the rule "retry now" uses: nothing starts beside a
+ * live one. The record of a process that is gone is cleared.
+ */
+function confirmStopped(tx: Tx, task: TaskRow): void {
+  const { attempts } = schema;
+  const recorded = tx
+    .select({ id: attempts.id, processJson: attempts.processJson })
+    .from(attempts)
+    .where(and(eq(attempts.taskId, task.id), isNotNull(attempts.processJson)))
+    .all();
+  for (const { id, processJson } of recorded) {
+    if (processJson === null) continue;
+    const verdict = retryNowCheck(inspectSpool(parseProcess(processJson).spool).state);
+    if (verdict !== 'retry') {
+      throw new ApiFailure(
+        409,
+        verdict === 'kill_first' ? 'process_alive' : 'process_unconfirmed',
+        `the process of Attempt ${id} (Task ${task.key}) ${verdict === 'kill_first' ? 'is still alive' : "can't be checked, so it may still be running"}; nothing was rebuilt. Decide that Task's own Inbox Item first`,
+      );
+    }
+    tx.update(attempts).set({ processJson: null }).where(eq(attempts.id, id)).run();
+  }
 }
 
 /** Starts the Job's Stages again from the first one the rebuild affects. */
