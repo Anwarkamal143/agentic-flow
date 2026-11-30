@@ -25,6 +25,7 @@ import {
 } from './merge-approval.js';
 import { latestArtifact } from './plan-approval.js';
 import { addStageRun, latestStageRun } from './replan.js';
+import { notPaused } from './restore-hold.js';
 
 type TaskRow = typeof schema.tasks.$inferSelect;
 type PullRequestRow = typeof schema.pullRequests.$inferSelect;
@@ -170,7 +171,13 @@ export function pullRequestsWhileRechecking(db: FactoryDb): PullRequestRow[] {
         gt(schema.stageRuns.attempt, 1),
       ),
     )
-    .where(and(eq(schema.pullRequests.state, 'open'), isNull(schema.pullRequests.replacedById)))
+    .where(
+      and(
+        eq(schema.pullRequests.state, 'open'),
+        isNull(schema.pullRequests.replacedById),
+        notPaused(db, schema.pullRequests.jobId),
+      ),
+    )
     .all()
     .map((r) => r.pr);
   return rows.filter((pr) => rechecking(db, readJobState(db, pr.jobId)));

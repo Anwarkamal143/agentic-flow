@@ -56,6 +56,7 @@ import { newId } from './ids.js';
 import { addStageRun, latestStageRun } from './replan.js';
 import { frozenRepositoryConfig } from './repositories.js';
 import { storedDeliveryOrder } from './multi-repo.js';
+import { notPaused } from './restore-hold.js';
 
 /** The actor of everything the poller writes, and of a `merge` item closed by a merge on GitHub. */
 export const POLLER = 'system:github-poller';
@@ -446,6 +447,7 @@ export function trackedPullRequests(db: FactoryDb): PullRequestRow[] {
     .where(
       and(
         inArray(schema.pullRequests.state, ['open', 'closed']),
+        notPaused(db, schema.pullRequests.jobId),
         isNull(schema.pullRequests.replacedById),
       ),
     )
@@ -1632,7 +1634,7 @@ export function mergeStageRuns(db: FactoryDb): { jobId: string; id: string }[] {
       state: schema.stageRuns.state,
     })
     .from(schema.stageRuns)
-    .where(eq(schema.stageRuns.stageId, 'merge'))
+    .where(and(eq(schema.stageRuns.stageId, 'merge'), notPaused(db, schema.stageRuns.jobId)))
     .all()
     .filter((r) => r.state === 'queued' || r.state === 'running');
 }

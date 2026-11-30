@@ -204,6 +204,11 @@ function replanFeedback(item: ApprovalRow, comment: string | undefined): string 
     : `${comment.trim()}\n(Replan requested from Inbox Item ${item.id}: ${shown})`;
 }
 
+/** An item's subject as people see it and decide on it: one a restore opened differs from the old one's. */
+export function shownSubject(row: Pick<AnyApprovalRow, 'subjectRef' | 'restoreId'>): string {
+  return row.restoreId === null ? row.subjectRef : `${row.subjectRef}~${row.restoreId}`;
+}
+
 export function refuseUnless(
   row: AnyApprovalRow,
   change: { actor: string; expectedVersion: number; subjectRef?: string; option?: string },
@@ -212,7 +217,7 @@ export function refuseUnless(
     {
       state: ApprovalSchema.shape.state.parse(row.state),
       version: row.version,
-      subjectRef: row.subjectRef,
+      subjectRef: shownSubject(row),
       options: ApprovalOptionSchema.array().parse(JSON.parse(row.optionsJson)),
     },
     change,

@@ -29,6 +29,7 @@ import { and, asc, eq, sql } from 'drizzle-orm';
 import { openBlockerItem } from './blocker-approvals.js';
 import { ApiFailure } from './errors.js';
 import { releaseIdleProjectSlot } from './project-slot.js';
+import { refusePaused } from './restore-hold.js';
 
 /** A Job's row and its Stage Runs, as read inside a transaction. */
 export interface JobState {
@@ -41,6 +42,8 @@ export interface JobOperation {
   /** The Job version the caller saw, or `current` for the factory's own decisions. */
   expectedVersion: number | 'current';
   actor: string;
+  /** The only changes allowed to a Job a restore paused (ADR-0099): the restore itself, its resume, its cancel, and an account change's hold. */
+  whilePaused?: true;
 }
 
 /**
@@ -67,6 +70,7 @@ export function changeJobIn<T>(
   if (current === undefined) {
     throw new ApiFailure(404, 'job_not_found', `no Job ${op.jobId}`);
   }
+  if (op.whilePaused !== true) refusePaused(tx, op.jobId);
   const expected = op.expectedVersion === 'current' ? current.version : op.expectedVersion;
   const bumped = tx
     .update(schema.jobs)

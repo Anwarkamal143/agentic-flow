@@ -7,7 +7,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { schema, type FactoryDb, type Tx } from '@factory/db';
 import { integrationBranch, RESULT_FILE } from '@factory/domain';
-import { commitAll, infoExcludePath, uncommittedPaths } from '@factory/git';
+import { commitAll, infoExcludePath, uncommittedPaths, updateRef } from '@factory/git';
 import { and, eq } from 'drizzle-orm';
 import { releaseClaim } from './claim.js';
 import { newId } from './ids.js';
@@ -147,6 +147,28 @@ export async function commitLeftovers(
     pin,
   );
   return { sha, paths };
+}
+
+/**
+ * Pins the head recorded for an Attempt that was cut short, which nothing else
+ * may keep once its work is rewritten: a later backup needs it (ADR-0097). Not
+ * at an Attempt's own ref, which would keep its commits from being made again
+ * without closing keywords. A clone that can't be written to doesn't stop recovery.
+ */
+export async function pinInterruptedHead(
+  worktree: string,
+  attemptId: string,
+  head: string | undefined,
+  log: (message: string) => void,
+): Promise<void> {
+  if (head === undefined) return;
+  try {
+    await updateRef(worktree, `refs/factory/interrupted/${attemptId}`, head);
+  } catch (err) {
+    log(
+      `could not pin the head of Attempt ${attemptId}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
 }
 
 /** Keeps the Task Result file out of every commit, via the Factory Clone's `info/exclude`. */

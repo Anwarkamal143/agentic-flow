@@ -4,8 +4,25 @@
  * (`GIT_OPTIONAL_LOCKS=0`), and never runs `status`, `fetch` or `gc` there.
  */
 import { execFile, spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdir } from 'node:fs/promises';
+import { dirname } from 'node:path';
+
+import { assertGitAllowed } from './limits.js';
+import { deletingRefs } from './ref-deletion.js';
 
 export { readAddedCommits, type AddedCommit, type AddedFile } from './added-commits.js';
+export {
+  bundleClone,
+  checkBundle,
+  KEPT_COMMIT_PREFIX,
+  missingCommits,
+  restoreClone,
+  type BundleInput,
+  type BundleResult,
+} from './bundles.js';
+export { limitGit, type GitLimit } from './limits.js';
+export { pauseRefDeletion } from './ref-deletion.js';
 
 export class GitError extends Error {
   constructor(
@@ -51,6 +68,7 @@ export function git(
   opts: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
 ): Promise<string> {
   return new Promise((resolve, reject) => {
+    assertGitAllowed(args);
     execFile(
       'git',
       args,
@@ -203,9 +221,9 @@ function fetchGit(repo: string, args: readonly string[]): Promise<string> {
 /** The identity of commits the factory itself makes (WIP commits). */
 export const FACTORY_COMMITTER = { name: 'Software Factory', email: 'factory@factory.invalid' };
 
-/** Fetches every branch of `remote` into `refs/remotes/<remote>/*`. */
+/** Fetches every branch of `remote` into `refs/remotes/<remote>/*`, and deletes those it no longer has. */
 export async function fetchRemote(repo: string, remote = 'origin'): Promise<void> {
-  await fetchGit(repo, ['fetch', '--quiet', '--prune', remote]);
+  await deletingRefs(() => fetchGit(repo, ['fetch', '--quiet', '--prune', remote]));
 }
 
 /** The full SHA `rev` names, or undefined when it names no commit. */
@@ -242,6 +260,35 @@ export async function addWorktree(opts: {
 }
 
 /**
+ * Makes a Worktree whose directory is gone again (ADR-0100), with `branch` at
+ * `sha`. Commits the branch had that `sha` doesn't are kept at `keptRef`, and
+ * their tip is returned. One already made there, at `sha` and clean, is left as
+ * it is; anything else there is refused, never replaced.
+ */
+export async function recreateWorktree(opts: {
+  repo: string;
+  path: string;
+  branch: string;
+  sha: string;
+  keptRef: string;
+}): Promise<string | undefined> {
+  const { repo, path, branch, sha, keptRef } = opts;
+  if (existsSync(path)) {
+    const there = await resolveCommit(path, 'HEAD');
+    if (there !== sha || (await uncommittedPaths(path)).length > 0) {
+      throw new Error(`${path} already exists, and is not a clean Worktree at ${sha}`);
+    }
+    return resolveCommit(repo, keptRef);
+  }
+  const tip = await resolveCommit(repo, `refs/heads/${branch}`);
+  const kept = tip !== undefined && !(await isAncestor(repo, tip, sha)) ? tip : undefined;
+  if (kept !== undefined) await updateRef(repo, keptRef, kept);
+  await mkdir(dirname(path), { recursive: true });
+  await addWorktree({ repo, path, branch, startSha: sha, resetBranch: true });
+  return kept;
+}
+
+/**
  * Frees `branch` for a new Worktree: every Worktree of `repo` that has it
  * checked out is detached at the same commit (its files and commits stay as
  * they are), and the records of Worktrees whose directory is gone are pruned.
@@ -256,7 +303,9 @@ export async function releaseBranch(repo: string, branch: string): Promise<strin
     if (path === undefined || !lines.includes(`branch refs/heads/${branch}`)) continue;
     holders.push({ path, prunable: lines.some((l) => l.startsWith('prunable')) });
   }
-  if (holders.some((h) => h.prunable)) await worktreeGit(repo, ['worktree', 'prune']);
+  if (holders.some((h) => h.prunable)) {
+    await deletingRefs(() => worktreeGit(repo, ['worktree', 'prune']));
+  }
   const detached: string[] = [];
   for (const h of holders.filter((x) => !x.prunable)) {
     await worktreeGit(h.path, ['checkout', '--quiet', '--detach']);
@@ -270,7 +319,7 @@ export async function releaseBranch(repo: string, branch: string): Promise<strin
  * Worktree has changes that are neither committed nor ignored.
  */
 export async function removeWorktree(repo: string, path: string): Promise<void> {
-  await worktreeGit(repo, ['worktree', 'remove', '--', path]);
+  await deletingRefs(() => worktreeGit(repo, ['worktree', 'remove', '--', path]));
 }
 
 /** Paths with uncommitted changes (tracked or untracked, not ignored). */
@@ -629,6 +678,7 @@ export async function diffPatchId(
 function withInput(repo: string, command: readonly string[], input: string): Promise<string> {
   const args = ['-C', repo, ...NO_HOOKS, ...command];
   return new Promise((resolve, reject) => {
+    assertGitAllowed(args);
     const child = spawn('git', args, { env: worktreeGitEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';

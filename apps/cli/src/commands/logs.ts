@@ -27,7 +27,13 @@ export async function logs(jobId: string, opts: { json: boolean }): Promise<numb
     return 0;
   }
   for (const entry of entries) {
-    process.stdout.write(`== ${heading(entry)}\n`);
+    if (entry.content === null) {
+      process.stdout.write(
+        `== ${where(entry)}: a log (${entry.contentHash}) removed by retention at ${entry.removedAt ?? ''}\n\n`,
+      );
+      continue;
+    }
+    process.stdout.write(`== ${where(entry)}: ${heading(entry.content)}\n`);
     const output = entry.content.output.replace(/\n$/, '');
     process.stdout.write(output === '' ? '   (no output)\n' : indent(output) + '\n');
     process.stdout.write('\n');
@@ -35,15 +41,17 @@ export async function logs(jobId: string, opts: { json: boolean }): Promise<numb
   return 0;
 }
 
-function heading(entry: JobLogEntry): string {
-  const where = `${entry.taskKey} Attempt ${String(entry.attemptN)}`;
-  const c = entry.content;
+function where(entry: JobLogEntry): string {
+  return `${entry.taskKey} Attempt ${String(entry.attemptN)}`;
+}
+
+function heading(c: NonNullable<JobLogEntry['content']>): string {
   if (c.source === 'harness') {
     const run = c.n === 1 ? '' : ` #${String(c.n)} (re-prompt)`;
-    return `${where}: ${c.role} Harness Run${run} (${c.harnessId}), ${describeHarnessExit(c.exit)}`;
+    return `${c.role} Harness Run${run} (${c.harnessId}), ${describeHarnessExit(c.exit)}`;
   }
   const status = c.timedOut ? 'timed out' : `exit ${String(c.exitCode)}`;
-  return `${where}: verification ${c.key}: ${c.command} → ${status}${c.truncated ? ' (output truncated)' : ''}`;
+  return `verification ${c.key}: ${c.command} → ${status}${c.truncated ? ' (output truncated)' : ''}`;
 }
 
 function indent(text: string): string {

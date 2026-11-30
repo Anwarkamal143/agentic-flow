@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { appendEvent, schema, type FactoryDb, type Tx } from '@factory/db';
 import { DEPENDENCY_FILES, SetupRunSchema, type SetupRun } from '@factory/domain';
-import { asc, desc, eq, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, sql } from 'drizzle-orm';
 import type { ArtifactStore, StoredContent } from './artifacts.js';
 import { newId } from './ids.js';
 
@@ -62,7 +62,14 @@ export function setupRunsOf(
       dependencyHash: schema.setupRuns.dependencyHash,
     })
     .from(schema.setupRuns)
-    .where(eq(schema.setupRuns.worktreeId, worktreeId))
+    .innerJoin(schema.worktrees, eq(schema.worktrees.id, schema.setupRuns.worktreeId))
+    .where(
+      and(
+        eq(schema.setupRuns.worktreeId, worktreeId),
+        // One made again after a restore has none of what an earlier run set up (ADR-0100).
+        gte(schema.setupRuns.startedAt, sql`coalesce(${schema.worktrees.recreatedAt}, '')`),
+      ),
+    )
     .orderBy(asc(schema.setupRuns.startedAt))
     .all();
 }

@@ -13,6 +13,8 @@ export function jobLogs(db: FactoryDb, artifacts: ArtifactStore, jobId: string):
     .select({
       artifactId: schema.artifacts.id,
       createdAt: schema.artifacts.createdAt,
+      contentHash: schema.artifacts.contentHash,
+      removedAt: schema.artifactRemovals.removedAt,
       taskId: schema.tasks.id,
       taskKey: schema.tasks.key,
       attemptId: schema.attempts.id,
@@ -21,11 +23,13 @@ export function jobLogs(db: FactoryDb, artifacts: ArtifactStore, jobId: string):
     .from(schema.artifacts)
     .innerJoin(schema.attempts, eq(schema.attempts.id, schema.artifacts.attemptId))
     .innerJoin(schema.tasks, eq(schema.tasks.id, schema.attempts.taskId))
+    .leftJoin(schema.artifactRemovals, eq(schema.artifactRemovals.artifactId, schema.artifacts.id))
     .where(and(eq(schema.artifacts.jobId, jobId), eq(schema.artifacts.kind, 'log')))
     .orderBy(asc(sql`${schema.artifacts}.rowid`))
     .all()
     .map((row) => ({
       ...row,
-      content: LogContentSchema.parse(artifacts.readJson(row.artifactId)),
+      content:
+        row.removedAt === null ? LogContentSchema.parse(artifacts.readJson(row.artifactId)) : null,
     }));
 }

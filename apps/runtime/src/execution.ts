@@ -197,7 +197,9 @@ import {
   releaseAttemptTokens,
   requireWorktree,
   taskWorktree,
+  pinInterruptedHead,
 } from './worktree.js';
+import { mergesAgain } from './restore-resume.js';
 
 const ACTOR = 'system:scheduler';
 const POLL_MS = 1_000;
@@ -746,7 +748,7 @@ export class TaskScheduler {
       }
     }
     // The Integration Task's first Attempt merges and verifies; no Harness runs (ADR-0034).
-    if (task.kind === 'integration' && previous === undefined) {
+    if (task.kind === 'integration' && (previous === undefined || mergesAgain(db, previous))) {
       const n = (latest?.n ?? 0) + 1;
       await this.runMerge(harness, { task, definition, job, repo, n, replaced }, slot);
       return;
@@ -3129,6 +3131,7 @@ export class TaskScheduler {
     const attempt = requireAttempt(db, attemptId);
     const worktree = requireWorktree(db, attempt.worktreeId);
     const head = existsSync(worktree.path) ? await resolveCommit(worktree.path, 'HEAD') : undefined;
+    await pinInterruptedHead(worktree.path, attemptId, head, this.opts.log);
     const task = db.select().from(schema.tasks).where(eq(schema.tasks.id, attempt.taskId)).get();
     if (task === undefined) return;
     changeJob(

@@ -468,6 +468,8 @@ export const worktrees = sqliteTable(
     state: text('state').notNull(),
     /** First port of the block leased to this Worktree (a `port_block` lease while held). */
     portBase: integer('port_base').notNull(),
+    /** When it was made again after a restore (ADR-0100): earlier setup runs don't count for it. */
+    recreatedAt: text('recreated_at'),
     createdAt: text('created_at').notNull(),
   },
   (t) => [index('worktrees_task').on(t.taskId), uniqueIndex('worktrees_path').on(t.path)],
@@ -694,6 +696,8 @@ export const approvals = sqliteTable(
      * Task blocked by the same ones joins it. Null for every other item.
      */
     secretCommitsJson: text('secret_commits_json'),
+    /** The restore that opened it in place of an old Approval (ADR-0100). It is part of the subject people see. */
+    restoreId: text('restore_id'),
     /** JSON array of `ApprovalOption`. */
     optionsJson: text('options_json').notNull(),
     recommended: text('recommended'),
@@ -1121,3 +1125,126 @@ export const accountChanges = sqliteTable(
       .where(sql`"state" = 'pending'`),
   ],
 );
+
+/** A backup a human asked for (ADR-0097). At most one is running. */
+export const backups = sqliteTable(
+  'backups',
+  {
+    id: text('id').primaryKey(),
+    directory: text('directory').notNull(),
+    /** `running | succeeded | failed`. */
+    state: text('state').notNull(),
+    requestedBy: text('requested_by').notNull(),
+    startedAt: text('started_at').notNull(),
+    finishedAt: text('finished_at'),
+    error: text('error'),
+    files: integer('files'),
+    bytes: integer('bytes'),
+  },
+  (t) => [
+    uniqueIndex('backups_running')
+      .on(t.state)
+      .where(sql`"state" = 'running'`),
+  ],
+);
+
+/**
+ * A restore of this database (ADR-0083, ADR-0097). A backup's own database has one,
+ * in the state `snapshot`, so whatever is made from it can't start work: the runtime
+ * refuses it until `factory restore` made its home, then keeps it in Restore Hold.
+ */
+export const restores = sqliteTable(
+  'restores',
+  {
+    /** The backup it was made from. */
+    id: text('id').primaryKey(),
+    /** `snapshot | held | released`. */
+    state: text('state').notNull(),
+    backedUpAt: text('backed_up_at').notNull(),
+    /** When the restored factory first started; null for a `snapshot`. */
+    startedAt: text('started_at'),
+    /** A human confirmed that the original is stopped. */
+    stoppedConfirmedAt: text('stopped_confirmed_at'),
+    stoppedConfirmedBy: text('stopped_confirmed_by'),
+    /** The newest checks (`RestoreReport`, without `current`, which only the runtime that made them knows). */
+    reportJson: text('report_json'),
+    releasedAt: text('released_at'),
+    releasedBy: text('released_by'),
+    version: integer('version').notNull(),
+  },
+  () => [
+    uniqueIndex('restores_unreleased')
+      .on(sql`(1)`)
+      .where(sql`"state" <> 'released'`),
+  ],
+);
+
+/**
+ * A Job that was unfinished in the backup a restore was made from (ADR-0098).
+ * While it is `paused`, the factory does nothing for it. Its usage since the
+ * backup is unknown, also once it goes on.
+ */
+export const restoredJobs = sqliteTable(
+  'restored_jobs',
+  {
+    restoreId: text('restore_id')
+      .notNull()
+      .references(() => restores.id),
+    jobId: text('job_id')
+      .notNull()
+      .references(() => jobs.id),
+    /** `paused | resumed | ended`: until a human resumes or cancels it. */
+    state: text('state').notNull(),
+    /** Why it couldn't be resumed the last time (`RestoreBlocker`). */
+    blockerJson: text('blocker_json'),
+  },
+  (t) => [primaryKey({ columns: [t.restoreId, t.jobId] }), index('restored_jobs_job').on(t.jobId)],
+);
+
+/** Retention's settings (ADR-0101): one row, `id` is always `retention`, written on the first preview. */
+export const retention = sqliteTable('retention', {
+  id: text('id').primaryKey(),
+  /** The period in force; null: nothing is deleted. */
+  enabledDays: integer('enabled_days'),
+  enabledAt: text('enabled_at'),
+  enabledBy: text('enabled_by'),
+  /** The newest preview: only its period can be turned on. */
+  previewId: text('preview_id'),
+  previewDays: integer('preview_days'),
+  version: integer('version').notNull(),
+});
+
+/** One run of retention. At most one is running, and never beside a backup. */
+export const retentionRuns = sqliteTable(
+  'retention_runs',
+  {
+    id: text('id').primaryKey(),
+    /** `running | finished`. */
+    state: text('state').notNull(),
+    days: integer('days').notNull(),
+    startedAt: text('started_at').notNull(),
+    finishedAt: text('finished_at'),
+    files: integer('files').notNull(),
+    bytes: integer('bytes').notNull(),
+  },
+  (t) => [
+    uniqueIndex('retention_runs_running')
+      .on(t.state)
+      .where(sql`"state" = 'running'`),
+  ],
+);
+
+/** An Artifact whose content retention deleted. Its own row never changes. */
+export const artifactRemovals = sqliteTable('artifact_removals', {
+  artifactId: text('artifact_id')
+    .primaryKey()
+    .references(() => artifacts.id),
+  runId: text('run_id')
+    .notNull()
+    .references(() => retentionRuns.id),
+  contentHash: text('content_hash').notNull(),
+  bytes: integer('bytes').notNull(),
+  /** `removing` before the file is deleted, `removed` after. */
+  state: text('state').notNull(),
+  removedAt: text('removed_at'),
+});

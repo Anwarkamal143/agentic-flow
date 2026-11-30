@@ -13,6 +13,7 @@ import type {
   JobUsage,
   RequestReplanInput,
   ResumeJobInput,
+  ResumedWorktree,
   JobSummary,
   PullRequestRecord,
   Repository,
@@ -21,6 +22,7 @@ import type {
   Task,
 } from '@factory/domain';
 import {
+  describePausedJob,
   API_KEY_BILLING_NOTE,
   costTagOf,
   describeHarnessWait,
@@ -199,6 +201,9 @@ export async function jobShow(id: string, opts: { json: boolean }): Promise<numb
     api.json<GitHubState>('GET', '/v1/github'),
   ]);
   writeJob(job);
+  if (job.pausedByRestore !== null) {
+    process.stdout.write(`\nThis Job is ${describePausedJob(job.id, job.pausedByRestore)}\n`);
+  }
   writePlan(criteria, tasks);
   writeAttempts(tasks, attempts, worktrees, reviews);
   writeSecretScans(scans);
@@ -259,8 +264,31 @@ export async function jobResume(id: string): Promise<number> {
   const job = await getJob(api, id);
   if (job === undefined) return 1;
   const body: ResumeJobInput = { expectedVersion: job.version };
-  await api.json<Job>('POST', `/v1/jobs/${encodeURIComponent(id)}/resume`, { body });
-  process.stdout.write(`Job ${id} goes on, on the Harness Account active now.\n`);
+  const resumed = await api.json<Job & { resumedWorktrees?: ResumedWorktree[] }>(
+    'POST',
+    `/v1/jobs/${encodeURIComponent(id)}/resume`,
+    // Resuming after a restore reads GitHub, and makes Worktrees again.
+    { body, timeoutMs: 10 * 60_000 },
+  );
+  if (resumed.resumedWorktrees === undefined) {
+    process.stdout.write(`Job ${id} goes on, on the Harness Account active now.\n`);
+    return 0;
+  }
+  const out = [
+    `Job ${id} is resumed. Any uncommitted work it had when the backup was made is lost.`,
+    ...resumed.resumedWorktrees.map(
+      (w) => `  ${w.path}: made again from ${w.commit}, the last commit the factory recorded`,
+    ),
+    ...resumed.resumedWorktrees.flatMap(({ kept }) =>
+      kept === null
+        ? []
+        : [
+            `  commits the factory never recorded, up to ${kept.commit}, are not used. They are kept at ${kept.ref}`,
+          ],
+    ),
+    'Work that was interrupted waits for your decision: factory inbox',
+  ];
+  process.stdout.write(out.join('\n') + '\n');
   return 0;
 }
 

@@ -432,7 +432,14 @@ export type TaskResult = z.infer<typeof TaskResultSchema>;
 
 // ---- Worktrees, verification, Evidence (ARCHITECTURE §5, §10) ----------------
 
-export const WorktreeStateSchema = z.enum(['active', 'preserved', 'quarantined', 'removed']);
+/** `lost`: the factory was restored from a backup, which has no Worktrees (ADR-0098). Never a clean one. */
+export const WorktreeStateSchema = z.enum([
+  'active',
+  'preserved',
+  'quarantined',
+  'removed',
+  'lost',
+]);
 export type WorktreeState = z.infer<typeof WorktreeStateSchema>;
 
 export const WorktreeSchema = z.object({

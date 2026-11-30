@@ -33,7 +33,7 @@ import { openRuns } from './harness-accounts.js';
 import { parseWait, releaseAllPlaces } from './harness-admission.js';
 import { processStopped, type HarnessRuns } from './harness-runs.js';
 import { latestStageRunOfTask } from './task-stage.js';
-import { releaseAttemptTokens, requireWorktree } from './worktree.js';
+import { pinInterruptedHead, releaseAttemptTokens, requireWorktree } from './worktree.js';
 
 const ACTOR = 'system:recovery';
 const IN_PROGRESS = ['running', 'verifying', 'in_review'];
@@ -227,6 +227,7 @@ export async function recoverTasks(opts: RecoveryOptions): Promise<Resumption[]>
     }
 
     const head = worktree === 'unknown' ? undefined : await resolveCommit(worktreeRow.path, 'HEAD');
+    await pinInterruptedHead(worktreeRow.path, attempt.id, head, opts.log);
     changeJob(
       db,
       { jobId: task.jobId, expectedVersion: 'current', actor: ACTOR },

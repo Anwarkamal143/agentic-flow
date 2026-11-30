@@ -59,6 +59,7 @@ import {
   type ProjectSlotClaim,
 } from './project-slot.js';
 import { PROPOSAL_STAGE_IDS } from './proposals.js';
+import { notPaused, unreleasedRestore } from './restore-hold.js';
 import { stageIdOfTask } from './task-stage.js';
 
 /** How long a lease lasts without a heartbeat (ARCHITECTURE §12 step 4). */
@@ -139,6 +140,7 @@ class ClaimRefused extends Error {
  * it first).
  */
 export function claimNextTask(db: FactoryDb, opts: ClaimOptions): Claim | undefined {
+  if (unreleasedRestore(db) !== undefined) return undefined;
   const rows = db
     .select({
       jobId: schema.tasks.jobId,
@@ -163,6 +165,7 @@ export function claimNextTask(db: FactoryDb, opts: ClaimOptions): Claim | undefi
     .where(
       and(
         inArray(schema.stageRuns.state, ['queued', 'running']),
+        notPaused(db, schema.tasks.jobId),
         or(
           and(eq(schema.tasks.state, 'ready'), eq(schema.jobs.replanRequested, false)),
           // An Attempt in progress that waits for its next Harness Run is in flight: it goes
@@ -331,6 +334,7 @@ export function claimNextProposalStage(
   db: FactoryDb,
   opts: ProposalClaimOptions,
 ): ProposalClaim | undefined {
+  if (unreleasedRestore(db) !== undefined) return undefined;
   const rows = db
     .select({
       jobId: schema.stageRuns.jobId,
@@ -345,6 +349,7 @@ export function claimNextProposalStage(
     .where(
       and(
         eq(schema.stageRuns.state, 'queued'),
+        notPaused(db, schema.stageRuns.jobId),
         inArray(schema.stageRuns.stageId, [...PROPOSAL_STAGE_IDS]),
       ),
     )

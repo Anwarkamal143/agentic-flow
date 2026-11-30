@@ -9,6 +9,7 @@ import type { ArtifactStore } from './artifacts.js';
 import { buildDeliveryReport } from './delivery.js';
 import { changeJob, readJobState, stepWorktree, type JobState } from './engine.js';
 import { recheckAsked, startRecheckedRepositories } from './recheck.js';
+import { notPaused } from './restore-hold.js';
 import { requireWorktree } from './worktree.js';
 import { heldRepositoryBlocker } from './writability.js';
 import { openContractJobItem } from './contract-job.js';
@@ -21,10 +22,13 @@ const ACTOR = 'system:scheduler';
 export const CRASH_POINTS = [
   'account_change.after_activate',
   'attempt.after_inspect',
+  'backup.before_manifest',
   'budget.after_stop_requested',
   'closure.after_report',
   'rebuild.after_worktree',
   'rebuild.after_merge',
+  'retention.after_marked',
+  'retention.after_unlinked',
   'secret_scan.after_published',
   'pull_request.after_create',
   'pull_request.after_comment',
@@ -38,7 +42,10 @@ export interface ClosureDeps {
   /**
    * Test-only fault injection: the runtime kills itself (SIGKILL) at this
    * point. Unset in normal use. `account_change.after_activate`: the account
-   * changed, but `config.json` isn't written yet (ADR-0096). `budget.after_stop_requested`: a Budget's
+   * changed, but `config.json` isn't written yet (ADR-0096).
+   * `backup.before_manifest`: only a backup's manifest is missing (ADR-0097).
+   * `retention.after_marked` and `retention.after_unlinked`: retention marked a content it
+   * deletes, or has just deleted it (ADR-0101). `budget.after_stop_requested`: a Budget's
    * hard limit asked to stop a Harness Run, which still runs (ADR-0095).
    * `closure.after_report`: once the Delivery
    * Report is recorded. `rebuild.after_worktree` and `rebuild.after_merge`:
@@ -55,7 +62,13 @@ export function runningClosures(db: FactoryDb): { id: string; jobId: string }[] 
   return db
     .select({ id: schema.stageRuns.id, jobId: schema.stageRuns.jobId })
     .from(schema.stageRuns)
-    .where(and(eq(schema.stageRuns.stageId, 'closure'), eq(schema.stageRuns.state, 'running')))
+    .where(
+      and(
+        eq(schema.stageRuns.stageId, 'closure'),
+        eq(schema.stageRuns.state, 'running'),
+        notPaused(db, schema.stageRuns.jobId),
+      ),
+    )
     .all();
 }
 
@@ -65,7 +78,13 @@ export function nextClosure(db: FactoryDb): { id: string; jobId: string } | unde
     .select({ id: schema.stageRuns.id, jobId: schema.stageRuns.jobId })
     .from(schema.stageRuns)
     .innerJoin(schema.jobs, eq(schema.jobs.id, schema.stageRuns.jobId))
-    .where(and(eq(schema.stageRuns.stageId, 'closure'), eq(schema.stageRuns.state, 'queued')))
+    .where(
+      and(
+        eq(schema.stageRuns.stageId, 'closure'),
+        eq(schema.stageRuns.state, 'queued'),
+        notPaused(db, schema.stageRuns.jobId),
+      ),
+    )
     .orderBy(asc(schema.jobs.createdAt))
     .limit(1)
     .get();

@@ -11,11 +11,17 @@ import {
 } from '@factory/home';
 import {
   API_KEY_BILLING_NOTE,
+  type BackupsState,
+  type Retention,
+  type Restore,
   type Billing,
   type GitHubState,
   type Onboarding,
   describeAccountChangeState,
   describeAccountPause,
+  describeBackups,
+  describeRetention,
+  describeRestore,
   type AccountChangeState,
   type AccountPause,
 } from '@factory/domain';
@@ -37,6 +43,9 @@ interface StatusBody {
   accountChange?: AccountChangeState;
   account?: { name: string; pause: AccountPause | null } | null;
   github: GitHubState;
+  backups: BackupsState;
+  retention: Retention;
+  restore: Restore | null;
   onboarding: Pick<Onboarding, 'steps' | 'lastCompleted' | 'next' | 'finished'>;
 }
 
@@ -114,6 +123,7 @@ export async function status(opts: { json: boolean }): Promise<number> {
     body.accountChange === undefined ? undefined : describeAccountChangeState(body.accountChange);
   process.stdout.write(
     `Runtime: ${body.state}\n` +
+      (body.restore === null ? '' : `  restore:        ${describeRestore(body.restore)}\n`) +
       `  pid:            ${String(body.pid)}\n` +
       `  url:            http://${body.host}:${String(body.port)}\n` +
       `  version:        ${body.version}\n` +
@@ -131,6 +141,8 @@ export async function status(opts: { json: boolean }): Promise<number> {
         : `  account:        ${body.account.name}, ${body.account.pause === null ? 'not paused' : describeAccountPause(body.account.pause)}\n`) +
       (change === undefined ? '' : `  account change: ${change}\n`) +
       `  github:         ${describePause(body.github)}\n` +
+      `  backup:         ${describeBackups(body.backups)}\n` +
+      `  retention:      ${describeRetention(body.retention)}\n` +
       `  setup:          ${describeOnboarding(body.onboarding)}\n`,
   );
   return 0;

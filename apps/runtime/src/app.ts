@@ -4,6 +4,7 @@ import {
   RequestReplanInputSchema,
   CreateJobInputSchema,
   AnswerQuestionInputSchema,
+  CreateBackupInputSchema,
   DecideInputSchema,
   DeferInputSchema,
   PlanDecisionInputSchema,
@@ -29,6 +30,13 @@ import {
   type CreateJobFromIssueInput,
   type AccountChangeState,
   type AccountPause,
+  type BackupsState,
+  type Retention,
+  EnableRetentionInputSchema,
+  PreviewRetentionInputSchema,
+  type Restore,
+  ConfirmOriginalStoppedInputSchema,
+  ReleaseRestoreInputSchema,
   type ApiError,
   type Billing,
   type GitHubState,
@@ -46,6 +54,7 @@ import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
 import type { HarnessCredentials } from '@factory/harness';
 import type { AccountChangeService } from './account-change.js';
+import type { BackupService } from './backups.js';
 import type { BudgetService } from './budgets.js';
 import type { HarnessAccountService } from './harness-accounts.js';
 import type { ActivityService } from './activity.js';
@@ -60,6 +69,10 @@ import type { ProjectService } from './projects.js';
 import type { ConfigImportService } from './config-import.js';
 import type { FactoryLevelService } from './factory-level.js';
 import type { OnboardingService } from './onboarding.js';
+import { refusedInHold } from './restore-hold.js';
+import type { RestoredJobs } from './restore-resume.js';
+import type { RestoreService } from './restores.js';
+import type { RetentionService } from './retention.js';
 import type { RepositoryService } from './repositories.js';
 
 export interface RuntimeStatus {
@@ -88,6 +101,12 @@ export interface RuntimeStatus {
   accountChange: AccountChangeState;
   /** The GitHub-wide state: the rate-limit pause in force, if any (ADR-0045). */
   github: GitHubState;
+  /** The running backup, and the newest that succeeded and failed (ADR-0097). */
+  backups: BackupsState;
+  /** Retention's period and last run (ADR-0101). */
+  retention: Retention;
+  /** The restore it was made by, with its Restore Hold (ADR-0098); null when it wasn't restored. */
+  restore: Restore | null;
   /** The onboarding wizard's progress (ADR-0074). */
   onboarding: Onboarding;
 }
@@ -116,6 +135,16 @@ export interface AppDeps {
   logs(jobId: string): JobLogEntry[];
   /** Account changes: previewed, confirmed or withdrawn (ADR-0096). */
   accountChanges: AccountChangeService;
+  /** Backups of the running factory (ADR-0097). */
+  backups: BackupService;
+  /** Deleting old, non-essential files, once a human turned it on (ADR-0101). */
+  retention: RetentionService;
+  /** The restore this factory was made by, if any, and its hold (ADR-0099). */
+  restores: RestoreService;
+  /** Resumes the Jobs a restore paused (ADR-0100). */
+  restoredJobs: RestoredJobs;
+  /** Why Restore Hold refuses something now. */
+  holdReason(): string;
   /** Budgets and where their periods stand (ADR-0095). */
   budgets: BudgetService;
   /** The Harness Accounts, and what each Harness Run used (ADR-0092). */
@@ -143,6 +172,13 @@ export function createApp(deps: AppDeps): Hono {
     const match = /^Bearer (\S+)$/.exec(c.req.header('authorization') ?? '');
     if (match?.[1] === undefined || !timingSafeEqual(digest(match[1]), expected)) {
       return c.json({ error: 'unauthorized' }, 401, { 'www-authenticate': 'Bearer' });
+    }
+    await next();
+  });
+
+  app.use('*', async (c, next) => {
+    if (refusedInHold(c.req.method, c.req.path)) {
+      throw new ApiFailure(409, 'restore_hold', deps.holdReason());
     }
     await next();
   });
@@ -186,6 +222,39 @@ export function createApp(deps: AppDeps): Hono {
     return c.json(deps.accountChanges.confirm(input, OPERATOR));
   });
   app.post('/v1/account-changes/withdraw', (c) => c.json(deps.accountChanges.withdraw(OPERATOR)));
+
+  app.get('/v1/retention', (c) => c.json(deps.retention.show()));
+  app.get('/v1/retention/audit', (c) => c.json(deps.retention.audit()));
+  app.post('/v1/retention/preview', async (c) => {
+    const { days } = await parseBody(c, PreviewRetentionInputSchema);
+    return c.json(deps.retention.preview(days, OPERATOR));
+  });
+  app.post('/v1/retention/enable', async (c) => {
+    const input = await parseBody(c, EnableRetentionInputSchema);
+    return c.json(deps.retention.enable(input, OPERATOR));
+  });
+  app.post('/v1/retention/disable', (c) => c.json(deps.retention.disable(OPERATOR)));
+
+  app.get('/v1/restore', (c) => c.json(deps.restores.current()));
+  app.get('/v1/restore/audit', (c) => c.json(deps.restores.audit()));
+  app.post('/v1/restore/confirm-original-stopped', async (c) => {
+    const input = await parseBody(c, ConfirmOriginalStoppedInputSchema);
+    return c.json(await deps.restores.confirmOriginalStopped(input, OPERATOR));
+  });
+  app.post('/v1/restore/check', async (c) => c.json(await deps.restores.check()));
+  app.post('/v1/restore/release', async (c) => {
+    const input = await parseBody(c, ReleaseRestoreInputSchema);
+    return c.json(deps.restores.release(input, OPERATOR));
+  });
+
+  app.get('/v1/backups', (c) => c.json(deps.backups.state()));
+  app.get('/v1/backups/history', (c) => c.json(deps.backups.list()));
+  app.get('/v1/backups/:id', (c) => c.json(deps.backups.get(c.req.param('id'))));
+  // It goes on after the response: `GET /v1/backups/:id` says how it ended.
+  app.post('/v1/backups', async (c) => {
+    const input = await parseBody(c, CreateBackupInputSchema);
+    return c.json(deps.backups.start(input.directory, OPERATOR), 202);
+  });
 
   app.get('/v1/budgets', (c) => c.json(deps.budgets.list()));
   app.post('/v1/budgets/set', async (c) => {
@@ -373,7 +442,11 @@ export function createApp(deps: AppDeps): Hono {
   });
   app.post('/v1/jobs/:id/resume', async (c) => {
     const input = await parseBody(c, ResumeJobInputSchema);
-    return c.json(deps.jobs.resume(c.req.param('id'), input, OPERATOR));
+    const id = c.req.param('id');
+    // A restore's pause comes first: an account change's hold is then resumed on its own.
+    if (!deps.restoredJobs.isPaused(id)) return c.json(deps.jobs.resume(id, input, OPERATOR));
+    const worktrees = await deps.restoredJobs.resume(id, input, OPERATOR);
+    return c.json({ ...deps.jobs.get(id), resumedWorktrees: worktrees });
   });
   // `requestReplan` (ADR-0029): the Job, with `capApprovalId` when maxReplans held the request.
   app.post('/v1/jobs/:id/replan', async (c) => {

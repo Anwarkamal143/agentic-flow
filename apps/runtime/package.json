@@ -5,6 +5,7 @@
   "type": "module",
   "main": "./dist/start.js",
   "dependencies": {
+    "@factory/backup": "workspace:*",
     "@factory/db": "workspace:*",
     "@factory/domain": "workspace:*",
     "@factory/git": "workspace:*",

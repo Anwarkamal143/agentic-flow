@@ -86,6 +86,9 @@ export const JobLogEntrySchema = z.object({
   taskKey: z.string(),
   attemptId: z.string(),
   attemptN: z.number().int().positive(),
-  content: LogContentSchema,
+  /** Null once retention deleted it. */
+  content: LogContentSchema.nullable(),
+  contentHash: z.string(),
+  removedAt: z.string().nullable(),
 });
 export type JobLogEntry = z.infer<typeof JobLogEntrySchema>;

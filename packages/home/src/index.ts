@@ -51,6 +51,10 @@ export interface FactoryHome {
    * used by every Worktree's setup run (ADR-0047). Created on first use.
    */
   readonly cacheDir: string;
+  /** What `factory restore` left for the first start of a restored home (ADR-0098). */
+  readonly restorePath: string;
+  /** Where a running backup works before it copies anything out (ADR-0097). Emptied at each start. */
+  readonly backupWorkDir: string;
 }
 
 export function resolveHome(env: NodeJS.ProcessEnv = process.env): FactoryHome {
@@ -70,6 +74,8 @@ export function resolveHome(env: NodeJS.ProcessEnv = process.env): FactoryHome {
     runtimeLogPath: join(logDir, 'runtime.log'),
     spoolDir: join(root, 'run'),
     cacheDir: join(root, 'cache'),
+    restorePath: join(root, 'restore.json'),
+    backupWorkDir: join(root, 'backup-work'),
   };
 }
 
@@ -242,6 +248,40 @@ export function createToken(home: FactoryHome): void {
 export function readToken(home: FactoryHome): string | undefined {
   const raw = readIfExists(home.tokenPath)?.trim();
   return raw === undefined || raw === '' ? undefined : raw;
+}
+
+// ---- restore ---------------------------------------------------------------
+
+/**
+ * What `factory restore` did (ADR-0098). It writes no database: the new home's
+ * runtime takes these paths over at its first start. Never read after that.
+ */
+export const RestoreRecordSchema = z
+  .object({
+    version: z.literal(1),
+    backupId: z.string(),
+    restoredAt: z.string(),
+    /** The workspace root in the backup. */
+    previousWorkspaceRoot: z.string(),
+    /** Each Repository's new Factory Clone, by its id. */
+    clones: z.record(z.string(), z.string()),
+  })
+  .strict();
+export type RestoreRecord = z.infer<typeof RestoreRecordSchema>;
+
+export function writeRestoreRecord(home: FactoryHome, record: RestoreRecord): void {
+  writeFileSync(home.restorePath, JSON.stringify(record, null, 2) + '\n', {
+    mode: 0o600,
+    flag: 'wx',
+  });
+}
+
+/** Undefined when this home wasn't restored, or the file isn't valid. */
+export function readRestoreRecord(home: FactoryHome): RestoreRecord | undefined {
+  const raw = readIfExists(home.restorePath);
+  if (raw === undefined) return undefined;
+  const parsed = RestoreRecordSchema.safeParse(JSON.parse(raw));
+  return parsed.success ? parsed.data : undefined;
 }
 
 // ---- runtime record (pidfile) ---------------------------------------------

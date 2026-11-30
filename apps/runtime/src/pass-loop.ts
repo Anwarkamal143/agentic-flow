@@ -1,3 +1,10 @@
+let stopped = false;
+
+/** From now on, no loop runs a pass: nothing is scheduled (Restore Hold, ADR-0098). */
+export function stopAllLoops(): void {
+  stopped = true;
+}
+
 /**
  * The scheduling loop shared by the Stage and the Task scheduler: it runs one
  * pass at a time, when woken and on a poll timer. Another pass starts at once
@@ -27,7 +34,7 @@ export class PassLoop {
 
   /** Asks for a pass soon. Call after committing a state change. */
   wake(): void {
-    if (this.wakeScheduled || this.halted) return;
+    if (this.wakeScheduled || this.halted || stopped) return;
     this.wakeScheduled = true;
     setImmediate(() => {
       this.wakeScheduled = false;

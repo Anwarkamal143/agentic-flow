@@ -2,6 +2,14 @@
 import { parseArgs } from 'node:util';
 import { MergePolicySchema } from '@factory/domain';
 import {
+  retentionDisable,
+  retentionEnable,
+  retentionPreview,
+  retentionShow,
+} from './commands/retention.js';
+import { RETENTION_DAYS_DEFAULT } from '@factory/domain';
+import { holdCheck, holdConfirm, holdRelease, holdShow } from './commands/hold.js';
+import {
   accountChange,
   accountList,
   accountResume,
@@ -9,6 +17,7 @@ import {
   accountWithdraw,
 } from './commands/account.js';
 import { activity, DEFAULT_TAIL_LINES } from './commands/activity.js';
+import { backupCreate, backupList, backupVerify, restore } from './commands/backup.js';
 import { budgetList, budgetSet } from './commands/budget.js';
 import { configExport, configImport, configSet, configShow } from './commands/config.js';
 import { doctor } from './commands/doctor.js';
@@ -57,6 +66,32 @@ Commands:
                                   records it, and the next restart applies it.
                                   --from-config confirms a hand edit of config.json
   account withdraw                Withdraw the pending change
+  backup create <dir>             Back up the running factory to an empty directory;
+                                  Jobs go on. Not encrypted, and has no uncommitted work
+  backup verify <dir>             Check a backup's files; changes nothing, needs no
+                                  runtime, and doesn't test a restore
+  backup list [--json]            Show each backup, and why one failed
+  restore <backup> [--workspace-root <dir>]
+                                  Make a new factory home (FACTORY_HOME) from a backup.
+                                  Both directories must be empty. It starts in Restore
+                                  Hold, where nothing runs
+  hold show [--json]              Show Restore Hold, and the report of its checks
+  hold confirm-original-stopped --expect-version <n>
+                                  Say that the original factory is stopped, which the
+                                  factory can't verify. Only then do the read-only
+                                  checks run
+  hold check                      Run the checks again (needed after each restart)
+  hold release --report <id> --expect-version <n>
+                                  Release the hold on that report. Restart the runtime
+                                  after it. Every unfinished Job stays paused
+  retention show [--json]         Show whether retention is on, and its last run
+  retention preview [--days <n>] [--json]
+                                  Show what a period (30 days unless named) would
+                                  delete now. Deletes nothing
+  retention enable --preview <id> --days <n>
+                                  Turn on exactly that previewed period. It runs at
+                                  each start and once a day
+  retention disable               Turn it off
   budget list [--json]            Show each Budget, what its period used and its limits
   budget set <job|project|account> <id|name> <tokens|usd> [--warn <n|off>]
              [--soft <n|off>] [--hard <n|off>] [--cancel-on-hard true|false]
@@ -237,6 +272,25 @@ async function main(argv: string[]): Promise<number> {
     }
     case 'account':
       return account(rest);
+    case 'backup':
+      return backup(rest);
+    case 'restore': {
+      const { values, positionals } = parseArgs({
+        args: rest,
+        allowPositionals: true,
+        options: { 'workspace-root': { type: 'string' } },
+      });
+      const [from, ...extra] = positionals;
+      if (from === undefined || extra.length > 0) {
+        process.stderr.write(`factory: restore takes exactly one backup\n\n${USAGE}`);
+        return 2;
+      }
+      return restore(from, { workspaceRoot: values['workspace-root'] });
+    }
+    case 'hold':
+      return hold(rest);
+    case 'retention':
+      return retention(rest);
     case 'budget':
       return budget(rest);
     case 'config':
@@ -284,6 +338,82 @@ async function main(argv: string[]): Promise<number> {
       process.stderr.write(`factory: unknown command '${command}'\n\n${USAGE}`);
       return 2;
   }
+}
+
+function backup(args: string[]): Promise<number> {
+  const [sub, ...rest] = args;
+  const { values, positionals } = parseArgs({
+    args: rest,
+    allowPositionals: true,
+    options: { json: { type: 'boolean' } },
+  });
+  const [directory, ...extra] = positionals;
+  if (sub === 'list' && directory === undefined) return backupList({ json: values.json === true });
+  if (directory !== undefined && extra.length === 0) {
+    if (sub === 'create') return backupCreate(directory);
+    if (sub === 'verify') return backupVerify(directory);
+  }
+  process.stderr.write(
+    `factory: usage: backup create <dir> | backup verify <dir> | backup list\n\n${USAGE}`,
+  );
+  return Promise.resolve(2);
+}
+
+function hold(args: string[]): Promise<number> {
+  const [sub, ...rest] = args;
+  const { values, positionals } = parseArgs({
+    args: rest,
+    allowPositionals: true,
+    options: {
+      json: { type: 'boolean' },
+      report: { type: 'string' },
+      'expect-version': { type: 'string' },
+    },
+  });
+  const { report } = values;
+  const version = /^\d+$/.test(values['expect-version'] ?? '')
+    ? Number(values['expect-version'])
+    : undefined;
+  if (positionals.length === 0) {
+    if (sub === 'show') return holdShow({ json: values.json === true });
+    if (sub === 'check') return holdCheck();
+    if (sub === 'confirm-original-stopped' && version !== undefined) return holdConfirm(version);
+    if (sub === 'release' && version !== undefined && report !== undefined) {
+      return holdRelease({ report, expectedVersion: version });
+    }
+  }
+  process.stderr.write(
+    `factory: usage: hold show | hold confirm-original-stopped --expect-version <n> | hold check | hold release --report <id> --expect-version <n>\n\n${USAGE}`,
+  );
+  return Promise.resolve(2);
+}
+
+function retention(args: string[]): Promise<number> {
+  const [sub, ...rest] = args;
+  const { values, positionals } = parseArgs({
+    args: rest,
+    allowPositionals: true,
+    options: {
+      json: { type: 'boolean' },
+      days: { type: 'string' },
+      preview: { type: 'string' },
+    },
+  });
+  const days = values.days === undefined ? undefined : Number(values.days);
+  const valid = days === undefined || (Number.isInteger(days) && days >= 1 && days <= 3650);
+  if (positionals.length === 0 && valid) {
+    const json = values.json === true;
+    if (sub === 'show') return retentionShow({ json });
+    if (sub === 'preview') return retentionPreview(days ?? RETENTION_DAYS_DEFAULT, { json });
+    if (sub === 'disable') return retentionDisable();
+    if (sub === 'enable' && days !== undefined && values.preview !== undefined) {
+      return retentionEnable(values.preview, days);
+    }
+  }
+  process.stderr.write(
+    `factory: usage: retention show | retention preview [--days <1-3650>] | retention enable --preview <id> --days <1-3650> | retention disable\n\n${USAGE}`,
+  );
+  return Promise.resolve(2);
 }
 
 function budget(args: string[]): Promise<number> {

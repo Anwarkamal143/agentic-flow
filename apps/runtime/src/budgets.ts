@@ -99,6 +99,8 @@ interface Standing extends BudgetInput {
   period: string;
   verdict: BudgetVerdict;
   warnedAt: string | null;
+  /** When each backup was made that the factory was restored from in this period. */
+  restoredFrom: string[];
 }
 
 function standingOf(db: FactoryDb | Tx, row: BudgetRow, now: number): Standing {
@@ -115,14 +117,17 @@ function standingOf(db: FactoryDb | Tx, row: BudgetRow, now: number): Standing {
     unknownRuns: stored?.acceptedUnknownRuns ?? 0,
     unenforceable: stored?.acceptedUnenforceable ?? false,
   };
+  const restoredFrom = restoresIn(db, row, { period, zone });
+  const used = usedBy(db, row, { period, zone, now });
   const input: BudgetInput = {
     limits: limitsOf(row),
-    used: usedBy(db, row, { period, zone, now }),
+    // What was used after each backup is unknown, so it counts like a run with unknown usage.
+    used: { ...used, unknownRuns: used.unknownRuns + restoredFrom.length },
     authorized,
     enforceable: enforceable(db, row),
   };
   const verdict = evaluateBudget(input);
-  return { ...input, row, period, verdict, warnedAt: stored?.warnedAt ?? null };
+  return { ...input, row, period, verdict, warnedAt: stored?.warnedAt ?? null, restoredFrom };
 }
 
 function limitsOf(row: BudgetRow) {
@@ -185,6 +190,40 @@ function unrecordedIn(
     .all()
     .filter((r) => row.scope === 'job' || monthOf(Date.parse(r.startedAt), at.zone) === at.period)
     .length;
+}
+
+/**
+ * The restores that lost some of the Budget's usage in its period, each by when
+ * its backup was made: a Job's, if it was unfinished then; a month's, if that
+ * month had any time between the backup and the original being confirmed stopped.
+ */
+function restoresIn(
+  db: FactoryDb | Tx,
+  row: BudgetRow,
+  at: { period: string; zone: string },
+): string[] {
+  const { restores, restoredJobs } = schema;
+  const all = db.select().from(restores).where(ne(restores.state, 'snapshot')).all();
+  if (all.length === 0) return [];
+  if (row.scope === 'job') {
+    const own = db
+      .select({ id: restoredJobs.restoreId })
+      .from(restoredJobs)
+      .where(eq(restoredJobs.jobId, row.subjectId))
+      .all();
+    return all.filter((r) => own.some((o) => o.id === r.id)).map((r) => r.backedUpAt);
+  }
+  return all
+    .filter((r) => {
+      const from = monthOf(Date.parse(r.backedUpAt), at.zone);
+      // Until a human confirms that the original is stopped, it may still be using some.
+      const to =
+        r.stoppedConfirmedAt === null
+          ? at.period
+          : monthOf(Date.parse(r.stoppedConfirmedAt), at.zone);
+      return from <= at.period && at.period <= to;
+    })
+    .map((r) => r.backedUpAt);
 }
 
 /** A dollar limit can't work on a subscription: no Harness Run's cost is known. */
@@ -343,6 +382,7 @@ function openItem(tx: Tx, standing: Standing, subjectRef: string): void {
     questionsJson: null,
     rebuildJson: null,
     secretCommitsJson: null,
+    restoreId: null,
     recommended: null,
     evidenceJson: '[]',
     state: 'open',
@@ -490,7 +530,9 @@ function targetOf(budgetId: string): string {
 }
 
 function show(db: FactoryDb | Tx, standing: Standing): Budget {
-  const { row, verdict, limits, used, authorized, period, warnedAt } = standing;
+  const { row, verdict, limits, authorized, period, warnedAt, restoredFrom } = standing;
+  const { known, unknownRuns } = standing.used;
+  const used = { known, unknownRuns: unknownRuns - restoredFrom.length };
   return {
     id: row.id,
     scope: BudgetScopeSchema.parse(row.scope),
@@ -501,6 +543,7 @@ function show(db: FactoryDb | Tx, standing: Standing): Budget {
     stops: verdict.stops,
     warns: verdict.warns,
     incomplete: verdict.incomplete,
+    restoredFrom: restoredFrom.at(-1) ?? null,
     unenforceable: verdict.unenforceable,
     warnedAt,
     approvalId:

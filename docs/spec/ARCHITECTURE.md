@@ -192,7 +192,8 @@ attempts(id, task_id, n, state, harness_id, session_ref, worktree_id,
          base_sha, head_sha, started_at, finished_at, exit_reason, usage_json)
 leases(resource_kind, resource_id, holder, lease_id, expires_at, heartbeat_at)
          -- PK (resource_kind, resource_id)
-worktrees(id, repository_id, path, branch, base_sha, state /*active|preserved|quarantined|removed*/)
+worktrees(id, repository_id, path, branch, base_sha, state /*active|preserved|quarantined|removed|lost (Phase E, ADR-0098)*/,
+          recreated_at? /*Phase E, ADR-0100*/)
 verification_runs(id, attempt_id, command_key, command, command_name?, command_args_json?,
                   head_sha, exit_code, started_at, duration_ms, output_artifact_id)
          -- command: the shell that ran; command_name/args: the profile command it named [Phase D]
@@ -204,7 +205,8 @@ review_findings(id, review_id, severity, fault_origin, location, problem, why,
                 recommendation, blocking)
 approvals(id, job_id, task_id?, kind, subject_ref, question, options_json, recommended,
           state, deferred, decided_by, decided_at, decision_json, expires_policy,
-          rebuild_json?, secret_commits_json? /*Phase E, ADR-0089*/, version)
+          rebuild_json?, secret_commits_json? /*Phase E, ADR-0089*/,
+          restore_id? /*Phase E: part of the subject people see, ADR-0100*/, version)
          -- kind: question | plan | spec_change | blocker | cleanup | merge [Phase C] | contract_job | issue_job [Phase D] | budget [Phase E]   (an "Inbox Item"; job_id null for issue_job, ADR-0072, and for a Project's or account's budget, ADR-0095)
          --   a PR closed without merging: the `pr_closed` Blocker Approval [Phase C, ADR-0043]
          --   cleanup: questions worktrees | pull_request | remote_branch, each default keep [ADR-0043]
@@ -244,7 +246,7 @@ pr_feedback(id, job_id, pull_request_id, source, external_id, author, review_sta
          --   GitHub text; attempt_id: the Rework Attempt that carried it (ADR-0039)
 ```
 
-Added in Phase E: secret_scans, harness_accounts, account_changes, harness_runs, unrecorded_harness_runs, budgets, budget_periods. Also `wait_json` on attempts and stage_runs (the Harness Run it starts next), and `held_by_account_change` on jobs.
+Added in Phase E: secret_scans, harness_accounts, account_changes, harness_runs, unrecorded_harness_runs, budgets, budget_periods, backups, restores, restored_jobs, retention, retention_runs, artifact_removals. Also `wait_json` on attempts and stage_runs (the Harness Run it starts next), and `held_by_account_change` on jobs.
 
 ```
 secret_scans(id, job_id, task_id, attempt_id?, purpose, head_sha, base_sha, remote_base_sha?,
@@ -268,6 +270,18 @@ budgets(id, scope, subject_id, unit, warn?, soft?, hard?, cancel_on_hard, versio
              updated_at)
 budget_periods(budget_id, period, added, accepted_unknown_runs, accepted_unenforceable, warned_at?)
          -- what a period used is read from harness_runs, never stored (ADR-0095)
+backups(id, directory, state, requested_by, started_at, finished_at?, error?, files?, bytes?)
+         -- state: running | succeeded | failed; at most one is running (ADR-0097)
+restores(id /*the backup's*/, state, backed_up_at, started_at?, stopped_confirmed_at?,
+             stopped_confirmed_by?, report_json?, released_at?, released_by?, version)
+         -- state: snapshot (a backup's own database) | held | released; at most one isn't released
+restored_jobs(restore_id, job_id, state, blocker_json?)
+         -- state: paused | resumed | ended (ADR-0099, ADR-0100)
+retention(id, enabled_days?, enabled_at?, enabled_by?, preview_id?, preview_days?, version)
+retention_runs(id, state, days, started_at, finished_at?, files, bytes)
+         -- state: running | finished; never while a backup is running (ADR-0101)
+artifact_removals(artifact_id, run_id, content_hash, bytes, state, removed_at?)
+         -- state: removing | removed; the Artifact's own row never changes
 ```
 
 Added in v1: organizations, users, memberships, skills, recipes (as DB rows), notifications. (budgets and usage_records were in this list; Phase E built budgets, and harness_runs for usage.) Write a table's migration only in the phase that uses it.
@@ -468,7 +482,7 @@ Loop (every 1–2 s, plus a wake-up after any relevant event):
 
 - **Logs:** structured JSON (pino) with `job_id`, `task_id`, `attempt_id`, `correlation_id`. Agent stdout goes to per-attempt log artifacts, redacted on write.
 - **Redaction:** matches known secret patterns plus the values of any environment variable marked secret. It is applied before anything is persisted or streamed. [Phase E] A human can mark more variables as secret, by name only (`redaction.secretVariables`, ADR-0087). The corpus also covers JSON-escaped, split and truncated secrets, the live tail, errors, exports and backups. Responses and SSE messages are redacted again as they are sent. Encoded or transformed secrets are a documented limitation.
-- **Retention:** keep artifacts and logs for N days (default 30) for terminal jobs. Evidence and review artifacts for jobs that delivered are kept. Events and audit are never deleted (archived jobs stay queryable). [Phase E] **The 30-day default doesn't turn deletion on:** nothing is deleted until a human previews and enables it (ADR-0083).
-- **Backup:** `factory backup` runs `VACUUM INTO` (safe while the runtime is running) and tars the artifacts. [Phase E] It also includes non-secret configuration, installed skills, a checked manifest, and a git bundle per Factory Clone with every commit the database needs, or it fails. It is not encrypted and has no uncommitted work. A restored factory starts in Restore Hold (ADR-0083).
+- **Retention:** keep artifacts and logs for N days (default 30) for terminal jobs. Evidence and review artifacts for jobs that delivered are kept. Events and audit are never deleted (archived jobs stay queryable). [Phase E] **The 30-day default doesn't turn deletion on:** nothing is deleted until a human previews and enables it (ADR-0083). Only the contents of `log`, `discovery` and `task_result` Artifacts that nothing points at can go (ADR-0101).
+- **Backup:** `factory backup` runs `VACUUM INTO` (safe while the runtime is running) and tars the artifacts. [Phase E] It also includes non-secret configuration, installed skills, a checked manifest, and a git bundle per Factory Clone with every commit the database needs, or it fails. It is not encrypted and has no uncommitted work. A restored factory starts in Restore Hold (ADR-0083, ADR-0097 to ADR-0100).
 - **Event schema:** every event `type` has a `v` field. Consumers ignore event types they don't know.
 - **Approval expiry:** default `remain_pending`; the 24 h reminder is [Phase F]. Approvals **never** auto-approve on timeout.

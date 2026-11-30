@@ -130,7 +130,14 @@ export function openCleanupItem(tx: Tx, jobId: string, actor: string): string | 
   const existing = tx
     .select({ id: schema.approvals.id })
     .from(schema.approvals)
-    .where(and(eq(schema.approvals.jobId, jobId), eq(schema.approvals.kind, KIND)))
+    .where(
+      and(
+        eq(schema.approvals.jobId, jobId),
+        eq(schema.approvals.kind, KIND),
+        // One a restore cancelled is replaced (ADR-0100).
+        ne(schema.approvals.state, 'cancelled'),
+      ),
+    )
     .get();
   if (existing !== undefined) return undefined;
   const cleanup = cleanupOf(tx, jobId);
@@ -198,7 +205,11 @@ export function openMissingCleanupItems(db: FactoryDb): number {
             .select({ id: schema.approvals.id })
             .from(schema.approvals)
             .where(
-              and(eq(schema.approvals.jobId, schema.jobs.id), eq(schema.approvals.kind, KIND)),
+              and(
+                eq(schema.approvals.jobId, schema.jobs.id),
+                eq(schema.approvals.kind, KIND),
+                ne(schema.approvals.state, 'cancelled'),
+              ),
             ),
         ),
       ),
@@ -212,6 +223,39 @@ export function openMissingCleanupItems(db: FactoryDb): number {
     });
   }
   return opened;
+}
+
+/** Decided items with something to carry out and no `cleanup.completed`. */
+export function pendingCleanups(db: FactoryDb | Tx): ApprovalRow[] {
+  return db
+    .select()
+    .from(schema.approvals)
+    .where(
+      and(
+        eq(schema.approvals.kind, KIND),
+        eq(schema.approvals.state, 'decided'),
+        notExists(
+          db
+            .select({ seq: schema.events.seq })
+            .from(schema.events)
+            .where(
+              and(
+                eq(schema.events.entityKind, 'approval'),
+                eq(schema.events.entityId, schema.approvals.id),
+                eq(schema.events.type, 'cleanup.completed'),
+              ),
+            ),
+        ),
+      ),
+    )
+    .all()
+    .map(jobBound)
+    .filter((row) => {
+      const choices = choicesOf(db, row);
+      const discards = jobRepositories(db, row.jobId).some((r) => choices(r.id).discardWorktrees);
+      // A kept item still comments on each PR it asked about; a Phase B keep does nothing.
+      return discards || (row.questionsJson !== null && askedAboutPullRequests(row));
+    });
 }
 
 function requireCancelledJob(tx: Tx, item: ApprovalRow): void {
@@ -333,7 +377,7 @@ export class CleanupWorker {
 
   private async pass(): Promise<boolean> {
     const now = Date.now();
-    const item = this.pending().find(
+    const item = pendingCleanups(this.db).find(
       (i) => !this.done.has(i.id) && (this.retry.get(i.id)?.at ?? 0) <= now,
     );
     if (item === undefined) return false;
@@ -365,41 +409,6 @@ export class CleanupWorker {
       this.log(`cleanup: ${item.id} stopped: ${err instanceof Error ? err.message : String(err)}`);
       return true;
     }
-  }
-
-  /** Decided items with something to carry out and no `cleanup.completed`. */
-  private pending(): ApprovalRow[] {
-    return this.db
-      .select()
-      .from(schema.approvals)
-      .where(
-        and(
-          eq(schema.approvals.kind, KIND),
-          eq(schema.approvals.state, 'decided'),
-          notExists(
-            this.db
-              .select({ seq: schema.events.seq })
-              .from(schema.events)
-              .where(
-                and(
-                  eq(schema.events.entityKind, 'approval'),
-                  eq(schema.events.entityId, schema.approvals.id),
-                  eq(schema.events.type, 'cleanup.completed'),
-                ),
-              ),
-          ),
-        ),
-      )
-      .all()
-      .map(jobBound)
-      .filter((row) => {
-        const choices = choicesOf(this.db, row);
-        const discards = jobRepositories(this.db, row.jobId).some(
-          (r) => choices(r.id).discardWorktrees,
-        );
-        // A kept item still comments on each PR it asked about; a Phase B keep does nothing.
-        return discards || (row.questionsJson !== null && askedAboutPullRequests(row));
-      });
   }
 
   /** `true` once completed; `false` when a Worktree could not be removed (tried at the next start). */
@@ -653,7 +662,7 @@ export class CleanupWorker {
 /** A decided item's effect on each Repository of its Job (by id): only that Repository's answers. */
 type ChoicesOf = (repositoryId: string) => CleanupChoices;
 
-function choicesOf(db: FactoryDb, row: ApprovalRow): ChoicesOf {
+function choicesOf(db: FactoryDb | Tx, row: ApprovalRow): ChoicesOf {
   if (row.decisionJson === null) throw new Error(`cleanup item ${row.id} has no decision`);
   const decision = InboxDecisionSchema.parse(JSON.parse(row.decisionJson));
   const prefixes = answerPrefixes(db, row);

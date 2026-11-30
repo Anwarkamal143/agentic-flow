@@ -236,6 +236,14 @@ _Avoid_: Partial success, partial failure
 
 ### Operations
 
+**Backup**:
+A complete copy, checked by its manifest, of what the factory needs to show its history and go on: its database, Artifact contents, configuration and git commits. It has no Worktrees, so no uncommitted work, and it isn't encrypted.
+_Avoid_: Snapshot (that is only its database)
+
+**Retention**:
+The deletion of old, non-essential Artifact contents of finished Jobs. It is off until a human previews a period and turns on exactly that one.
+_Avoid_: Cleanup (that is what a canceled Job leaves), garbage collection
+
 **Restore Hold**:
 The state a factory restored from a backup starts in. Its history can be viewed, but no work starts and nothing outside the factory changes until a human has confirmed that the original is stopped, reviewed the checks and released the hold. Unfinished Jobs then stay paused until each is resumed or canceled.
 _Avoid_: Maintenance mode, safe mode, pause

@@ -40,6 +40,7 @@ import {
   FEATURE_RECIPE_VERSIONS,
 } from '@factory/domain';
 import { GitHubPort, TokenSource } from '@factory/github';
+import { BackupService } from './backups.js';
 import { BudgetService } from './budgets.js';
 import { accountChangeState, AccountChangeService, settleAccounts } from './account-change.js';
 import { AccountPauseTimer } from './account-pause.js';
@@ -69,6 +70,11 @@ import { GitHubPoller } from './poller.js';
 import { createFromIssue, IssueIntakePoller } from './issue-intake.js';
 import { secretScansOf, type SecretScanDeps } from './secret-scan.js';
 import { learnSecretVariables } from './secret-variables.js';
+import { enterRestoreHold, holdReason, refuseGitHub } from './restore-hold.js';
+import { takeOverRestore } from './restore-takeover.js';
+import { RestoredJobs } from './restore-resume.js';
+import { RestoreService } from './restores.js';
+import { RetentionService } from './retention.js';
 import { applyLeaseKnobs, parseLeaseKnobs } from './sweeper.js';
 
 const ACTOR = 'system:runtime';
@@ -163,6 +169,22 @@ if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 655
 }
 
 const database = openDatabase(home.dbPath, { redact });
+/** Before anything else is made or started: a restored factory starts in Restore Hold (ADR-0098). */
+const restored = takeOverRestore({
+  db: database.db,
+  home,
+  workspaceRoot: config.workspaceRoot,
+  clock,
+});
+if (restored.kind === 'refused') {
+  database.close();
+  fail(restored.problem);
+}
+const held = restored.kind === 'held';
+if (held) {
+  enterRestoreHold();
+  log('this factory is in Restore Hold: nothing runs, and nothing outside it changes');
+}
 // The Factory Level (ADR-0056): created on the first start, `config.json`'s concurrency.global copied in once.
 const factoryLevel = new FactoryLevelService(database.db, () => {
   configChanged();
@@ -264,7 +286,8 @@ const accounts = new HarnessAccountService(database.db, clock, () => {
  * left running, and a hand edit is never adopted (ADR-0096).
  */
 const harnessConfig =
-  config.harness === undefined
+  // In Restore Hold no Harness is used, and no account change is applied.
+  config.harness === undefined || held
     ? undefined
     : await settleAccounts({
         db: database.db,
@@ -332,8 +355,35 @@ const recovered =
         log,
       });
 
+const backups = new BackupService({
+  database,
+  home,
+  workspaceRoot: config.workspaceRoot,
+  version,
+  redact,
+  clock,
+  crashAt,
+  onCommit: () => {
+    notify();
+  },
+  log,
+});
+backups.recover();
+const retention = new RetentionService({
+  db: database.db,
+  clock,
+  homeRoot: home.root,
+  artifacts,
+  crashAt,
+  onCommit: () => {
+    notify();
+  },
+  log,
+});
+if (!held) retention.settle();
+
 /** A cancel a crash cut short opens its cleanup item now (ADR-0027). */
-openMissingCleanupItems(database.db);
+if (!held) openMissingCleanupItems(database.db);
 
 /** Test-only (ADR-0034): new Jobs freeze this earlier `feature` Recipe version; unknown is refused. */
 const recipeEnv = process.env['FACTORY_TEST_RECIPE_VERSION'];
@@ -369,6 +419,7 @@ const githubPause = new GitHubPauseGate({
 const githubPort = new GitHubPort({
   apiBaseUrl: github.apiBaseUrl,
   token: () => githubToken.resolve(),
+  refuse: refuseGitHub,
   rateLimit: githubPause,
 });
 // Carries out the cleanup a human decided after a cancel: Worktrees, the PR, its branch (ADR-0043).
@@ -450,6 +501,10 @@ const merger = new Merger({
   log,
 });
 notify = () => {
+  if (held) {
+    outbox.notify();
+    return;
+  }
   accountPause.schedule();
   harnessRuns.enforceBudgets();
   budgets.closeFinished();
@@ -497,6 +552,23 @@ const accountChanges = new AccountChangeService({
     notify();
   },
 });
+const restores = new RestoreService({
+  db: database.db,
+  github: githubPort,
+  homeRoot: home.root,
+  clock,
+  onCommit: () => {
+    notify();
+  },
+});
+const restoredJobs = new RestoredJobs({
+  db: database.db,
+  github: githubPort,
+  homeRoot: home.root,
+  onCommit: () => {
+    notify();
+  },
+});
 const app = createApp({
   token,
   status: () => ({
@@ -523,11 +595,19 @@ const app = createApp({
     account: accounts.activePause(),
     accountChange: accountChanges.state(),
     github: { pause: githubPause.state() },
+    backups: backups.state(),
+    retention: retention.show(),
+    restore: restores.current(),
     onboarding: onboarding.show(),
   }),
   github: () => ({ pause: githubPause.state() }),
   accounts,
   accountChanges,
+  backups,
+  retention,
+  restores,
+  restoredJobs,
+  holdReason: () => holdReason(database.db),
   budgets,
   doctor,
   factoryLevel,
@@ -585,15 +665,18 @@ const server = serve({ fetch: app.fetch, hostname: RUNTIME_HOST, port: requested
     });
   });
   outbox.start();
-  scheduler.start();
-  tasks.start();
-  cleanup.start();
-  githubPause.start();
-  accountPause.schedule();
-  budgets.startPeriods();
-  poller.start();
-  intake.start();
-  merger.start();
+  if (!held) {
+    scheduler.start();
+    tasks.start();
+    cleanup.start();
+    githubPause.start();
+    accountPause.schedule();
+    budgets.startPeriods();
+    poller.start();
+    intake.start();
+    merger.start();
+    retention.start();
+  }
   writeRuntimeRecord(home, {
     pid: process.pid,
     host: RUNTIME_HOST,
@@ -633,6 +716,8 @@ function shutdown(reason: string): void {
     poller.close(),
     intake.close(),
     merger.close(),
+    backups.close(),
+    retention.close(),
   ]);
   server.close(() => {
     void stopped.then(() => {

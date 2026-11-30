@@ -1,4 +1,5 @@
 /** The Job API contracts. */
+import { PausedByRestoreSchema } from './restore.js';
 import { z } from 'zod';
 import { BlockerSchema } from './rework.js';
 import { DeliveryOrderSchema } from './delivery-order.js';
@@ -99,6 +100,8 @@ export const JobSchema = JobSummarySchema.extend({
    * item, or `job create --from-issue`. `null` for any other Job.
    */
   sourceIssue: SourceIssueSchema.nullable(),
+  /** Set while a restored Job waits for a human to resume or cancel it (ADR-0099). */
+  pausedByRestore: PausedByRestoreSchema.nullable(),
 });
 export type Job = z.infer<typeof JobSchema>;
 

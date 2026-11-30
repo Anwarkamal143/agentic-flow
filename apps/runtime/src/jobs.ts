@@ -63,6 +63,7 @@ import { cancelOpenItems } from './inbox.js';
 import { requestReplanIn } from './replan.js';
 import { newId } from './ids.js';
 import { resolveProjectConfig } from './effective-config.js';
+import { endPause, pausedByRestore } from './restore-hold.js';
 import { setupRunsOfAttempts } from './setup.js';
 
 const OPERATOR = 'user:local';
@@ -243,7 +244,10 @@ export class JobService {
 
   get(id: string): Job {
     const state = readJobState(this.db, id);
-    return toJob(state, this.repositoriesOf([id]).get(id) ?? []);
+    return {
+      ...toJob(state, this.repositoriesOf([id]).get(id) ?? []),
+      pausedByRestore: pausedByRestore(this.db, id),
+    };
   }
 
   list(): JobSummary[] {
@@ -279,8 +283,9 @@ export class JobService {
   async cancel(id: string, input: CancelJobInput): Promise<Job> {
     changeJob(
       this.db,
-      { jobId: id, expectedVersion: input.expectedVersion, actor: OPERATOR },
+      { jobId: id, expectedVersion: input.expectedVersion, actor: OPERATOR, whilePaused: true },
       (tx, state, step) => {
+        endPause(tx, id, 'ended');
         const status = JobStatusSchema.parse(state.job.status);
         if (TERMINAL_JOB_STATUSES.includes(status)) {
           throw new ApiFailure(409, 'job_terminal', `Job ${id} is already ${status}`);
@@ -646,7 +651,7 @@ function toSummary(state: JobState, repositories: JobRepository[]): JobSummary {
   };
 }
 
-function toJob(state: JobState, repositories: JobRepository[]): Job {
+function toJob(state: JobState, repositories: JobRepository[]): Omit<Job, 'pausedByRestore'> {
   const effectiveConfig = EffectiveConfigSchema.parse(JSON.parse(state.job.configSnapshotJson));
   return {
     ...toSummary(state, repositories),

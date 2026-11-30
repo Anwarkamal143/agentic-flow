@@ -466,7 +466,14 @@ function activate(db: FactoryDb, change: ChangeRow): void {
         .run();
       const jobs = unfinishedJobs(tx).map((j) => j.id);
       for (const jobId of jobs) {
-        changeJobIn(tx, { jobId, expectedVersion: 'current', actor: STARTUP }, (_tx, { job }) => {
+        // Also one a restore paused: only its hold is added, and refusing would stop every start.
+        const op = {
+          jobId,
+          expectedVersion: 'current',
+          actor: STARTUP,
+          whilePaused: true,
+        } as const;
+        changeJobIn(tx, op, (_tx, { job }) => {
           // Held already, by a change before this one: one resume is still all it needs.
           if (job.heldByAccountChange !== null) return;
           tx.update(schema.jobs)
