@@ -79,7 +79,7 @@ interface ItemBody {
   kind: string;
   taskId: string | null;
   state: string;
-  questions: { id: string; source: string; paths?: string[] }[] | null;
+  scopeRequest: { paths: { path: string; kind: string }[] } | null;
 }
 interface ReportBody {
   integration: { branch: string; state: string; headSha: string | null } | null;
@@ -339,7 +339,7 @@ describe('the Integration Review', { timeout: 120_000 }, () => {
     expect(integrationReviews.map((r) => r.outcome)).toEqual(['approved']);
   });
 
-  it('fails the path gate on a Rework outside the union of globs, and a scope_change_request becomes the existing Question', async () => {
+  it('fails the path gate on a Rework outside the union of globs, and its scope request opens a scope_change Approval', async () => {
     const outside = writes('src/outside.ts', 'export {};\n', 'Touch a file no Task may write');
     const asks = {
       steps: [],
@@ -390,14 +390,10 @@ describe('the Integration Review', { timeout: 120_000 }, () => {
     const [task] = integration;
     expect(task?.state).toBe('blocked');
     const items = await json<ItemBody[]>(rt.request('/v1/inbox'));
-    const question = items.find((i) => i.taskId === task?.id && i.state === 'open');
-    expect(question?.kind).toBe('question');
-    expect(question?.questions).toEqual([
-      expect.objectContaining({
-        id: 'scope',
-        source: 'scope_change_request',
-        paths: ['src/shared.ts'],
-      }),
+    const request = items.find((i) => i.taskId === task?.id && i.state === 'open');
+    expect(request?.kind).toBe('scope_change');
+    expect(request?.scopeRequest?.paths).toMatchObject([
+      { path: 'src/shared.ts', kind: 'ordinary' },
     ]);
   });
 

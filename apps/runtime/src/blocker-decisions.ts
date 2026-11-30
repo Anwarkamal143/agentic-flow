@@ -216,7 +216,7 @@ export class BlockerDecisions {
       // A proposal Stage past its question cap holds no Task (ADR-0071).
       const run = clarificationCapHolder(state, item);
       if (run === undefined) {
-        applyGrant(tx, { item, grant, actor }, state, step);
+        applyGrant(tx, { item, grant, actor, artifacts: this.decisions.artifacts }, state, step);
         return;
       }
       const readJson = (id: string) => this.decisions.artifacts.readJson(id);

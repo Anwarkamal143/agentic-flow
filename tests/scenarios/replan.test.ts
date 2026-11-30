@@ -3,8 +3,8 @@
  * operator asks for a Replan during execution (`factory job replan
  * --feedback`): nothing new is dispatched, planning starts only once every
  * Attempt in flight has settled, and the new Plan keeps the work it doesn't
- * change. Inbox options ("replan" on a cap Blocker or a scope change
- * Question) start the same Replan; at `maxReplans` a `replan_cap_reached`
+ * change. Inbox options ("replan" on a cap Blocker or a scope
+ * request) start the same Replan; at `maxReplans` a `replan_cap_reached`
  * Blocker Approval holds the request. Asserted through the API and the CLI.
  */
 import { writeFileSync } from 'node:fs';
@@ -493,7 +493,7 @@ describe('the Inbox "replan" options', () => {
     );
   });
 
-  it('a scope change Question offers "replan with this request as feedback"', async () => {
+  it('a scope request offers a Replan with the request as feedback', async () => {
     const scopeAsk = {
       steps: [],
       result: {
@@ -512,11 +512,16 @@ describe('the Inbox "replan" options', () => {
     const { rt, repo } = await runtimeWith(script, { planApproval: 'skip' });
     const job = await createJob(rt, repo.id);
     const question = await until(
-      async () => (await openItems(rt)).find((i) => i.kind === 'question'),
+      async () => (await openItems(rt)).find((i) => i.kind === 'scope_change'),
       (i) => i !== undefined,
-      'the scope change Question',
+      'the scope request',
     );
-    expect(question?.options.map((o) => o.id)).toEqual(['answer', 'replan']);
+    expect(question?.options.map((o) => o.id)).toEqual([
+      'approve',
+      'approve_selected',
+      'reject',
+      'replan',
+    ]);
     const res = await post(rt, `/v1/inbox/${question?.id ?? ''}/decide`, {
       expectedVersion: question?.version,
       subjectRef: question?.subjectRef,

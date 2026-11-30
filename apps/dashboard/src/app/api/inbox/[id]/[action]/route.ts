@@ -117,6 +117,13 @@ function answersOf(fields: Record<string, string>) {
   });
 }
 
+/** A scope request's chosen boxes (`path.<n>` or `sensitive.<n>`); the runtime checks each one. */
+function chosen(fields: Record<string, string>, group: 'path' | 'sensitive'): string[] {
+  return Object.entries(fields)
+    .filter(([name]) => name.startsWith(`${group}.`))
+    .map(([, path]) => path);
+}
+
 export async function POST(
   request: Request,
   { params }: { params: Promise<{ id: string; action: string }> },
@@ -154,7 +161,15 @@ export async function POST(
     const result = await changeInboxItem(
       id,
       action,
-      action === 'answer' ? { ...form.data, answers: answersOf(fields) } : form.data,
+      action === 'answer'
+        ? { ...form.data, answers: answersOf(fields) }
+        : action === 'decide' && fields['option'] === 'approve_selected'
+          ? {
+              ...form.data,
+              paths: chosen(fields, 'path'),
+              sensitivePaths: chosen(fields, 'sensitive'),
+            }
+          : form.data,
     );
     if (result.ok) return new Response(null, { status: 303, headers: { location: back } });
     return refusal(result.status, `The ${action} was refused`, result.message, item);

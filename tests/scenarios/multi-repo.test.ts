@@ -261,7 +261,7 @@ describe('multi-repo Jobs (#105)', { timeout: 90_000 }, () => {
     };
     const apiAttempt = attemptOf(apiTask.id);
     const webAttempt = attemptOf(webTask.id);
-    expect(webAttempt.packet.packetVersion).toBe(4);
+    expect(webAttempt.packet.packetVersion).toBe(5);
     expect(webAttempt.packet.context.upstream).toEqual([
       {
         task: { id: apiTask.id, key: 'api-expand', title: 'api-expand in api' },

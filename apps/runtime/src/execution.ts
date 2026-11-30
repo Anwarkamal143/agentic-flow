@@ -18,8 +18,8 @@ import { appendEvent, schema, type FactoryDb, type Tx } from '@factory/db';
 import {
   AttemptCauseSchema,
   AttemptStateSchema,
-  checkPathScope,
   criterionVerdict,
+  evaluatePathScope,
   addUsage,
   attemptsCountedForRework,
   HarnessExitSchema,
@@ -57,6 +57,9 @@ import {
   type TaskDefinition,
   type TaskPacket,
   type UpstreamContextItem,
+  type PathScopeViolation,
+  type ScopeDecision,
+  type ScopeException,
   type TaskResult,
   type Usage,
   toolPolicyOf,
@@ -102,7 +105,7 @@ import {
   type HarnessRawResult,
   type HarnessRun,
 } from '@factory/harness';
-import { and, asc, eq, inArray, isNotNull, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNotNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { ArtifactStore, StoredContent } from './artifacts.js';
 import { claimNextTask, heartbeatIntervalMs, leaseExpiry, taskLeaseId } from './claim.js';
@@ -150,7 +153,9 @@ import {
   type PullRequestDeps,
 } from './pull-request.js';
 import { routeByFaultOrigin, type FaultRouteInput } from './fault-route.js';
-import { answersAfter, openQuestionItem } from './questions.js';
+import { answersAfter, decideAction } from './questions.js';
+import { gateRules, openAskedItems, scopeDecisionsAfter } from './scope-changes.js';
+import { grantedTo } from './scope-grants.js';
 import { guidanceAfter } from './blocker-approvals.js';
 import { feedbackForAttempt, markFeedbackCarried } from './pr-feedback.js';
 import {
@@ -798,6 +803,8 @@ export class TaskScheduler {
     // Every question asked so far on this Task, with the human's answers (ADR-0023).
     const answers =
       previous === undefined ? [] : db.transaction((tx) => answersAfter(tx, previous));
+    // Every scope request so far on this Task, as it was decided (ADR-0081).
+    const scopeDecisions = previous === undefined ? [] : scopeDecisionsAfter(db, previous);
     // Every grant's guidance so far on this Task (ADR-0026).
     const guidance =
       previous === undefined ? [] : db.transaction((tx) => guidanceAfter(tx, previous));
@@ -882,6 +889,7 @@ export class TaskScheduler {
       wallClockMs,
       priorFindings,
       answers,
+      scopeDecisions,
       guidance,
       prFeedback: feedback.entries,
       upstream,
@@ -1157,6 +1165,7 @@ export class TaskScheduler {
       wallClockMs: this.wallClockMs,
       priorFindings: [],
       answers: [],
+      scopeDecisions: [],
       guidance: [],
       prFeedback: [],
       upstream: [],
@@ -1500,6 +1509,7 @@ export class TaskScheduler {
       wallClockMs: this.wallClockMs,
       priorFindings: [],
       answers: [],
+      scopeDecisions: [],
       guidance: [],
       prFeedback: [],
       upstream: [],
@@ -1635,10 +1645,7 @@ export class TaskScheduler {
       result: { kind: 'missing' },
     };
     const self = { id: attemptId, n: ctx.n };
-    const scopeViolations = checkPathScope(
-      await changedPathKinds(path, baseSha, headSha),
-      definition.scope,
-    );
+    const scopeViolations = await this.pathGate(ctx, headSha);
     const stopped = await this.secretGate(ctx, headSha);
     let outcome: Outcome;
     let verificationRuns: VerificationRunRecord[] = [];
@@ -2000,10 +2007,7 @@ export class TaskScheduler {
       this.recordReworded(ctx.job.id, attemptId, inspection.reworded);
     // Every Attempt's head stays reachable, whatever a later Attempt does to the branch.
     await updateRef(ctx.repo.clonePath, attemptRef(attemptId), inspection.headSha);
-    const scopeViolations = checkPathScope(
-      await changedPathKinds(path, baseSha, inspection.headSha),
-      definition.scope,
-    );
+    const scopeViolations = await this.pathGate(ctx, inspection.headSha);
     const self = { id: attemptId, n: ctx.n };
     const resultContent =
       inspection.result.kind === 'missing'
@@ -2221,6 +2225,82 @@ export class TaskScheduler {
     this.dropSpools(ctx.attemptId);
   }
 
+  /**
+   * The path-scope Gate (ARCHITECTURE §7 step 3) with the Task's Scope Grants
+   * (ADR-0081). Each Sensitive Path a grant let through is recorded on the
+   * Attempt. The Integration Branch may hold its Plan Tasks' granted paths, but
+   * its agent may not change them: what it changed since the factory last made
+   * the branch is checked against its own grants.
+   */
+  private async pathGate(ctx: AttemptContext, headSha: string): Promise<PathScopeViolation[]> {
+    const { db, artifacts } = this.opts;
+    const { path, baseSha, attemptId, definition, task } = ctx;
+    const rules = gateRules(db, artifacts, task);
+    const gate = evaluatePathScope(
+      await changedPathKinds(path, baseSha, headSha),
+      definition.scope,
+      rules.all,
+    );
+    this.recordExceptions(ctx.job.id, attemptId, gate.exceptions);
+    if (rules.all.grants.length === rules.own.grants.length) return gate.violations;
+    const { cause } = requireAttempt(db, attemptId);
+    if (FACTORY_MADE.has(AttemptCauseSchema.parse(cause))) return gate.violations;
+
+    const made = db
+      .select({ headSha: schema.attempts.headSha })
+      .from(schema.attempts)
+      .where(
+        and(
+          eq(schema.attempts.taskId, task.id),
+          inArray(schema.attempts.cause, [...FACTORY_MADE]),
+          isNotNull(schema.attempts.headSha),
+        ),
+      )
+      .orderBy(desc(schema.attempts.n))
+      .get();
+    if (made?.headSha == null) throw new Error(`Integration Task ${task.id} has no merged head`);
+    const changes = await changedPathKinds(path, made.headSha, headSha);
+    const pathsOf = (violations: PathScopeViolation[]) => violations.flatMap((v) => v.paths);
+    // Other paths outside its scope are the whole diff's business: it may put them back.
+    const anyway = pathsOf(evaluatePathScope(changes, definition.scope, rules.all).violations);
+    const own = pathsOf(evaluatePathScope(changes, definition.scope, rules.own).violations);
+    const inherited = own.filter((p) => !anyway.includes(p)).sort();
+    if (inherited.length === 0) return gate.violations;
+    return [
+      ...gate.violations,
+      {
+        rule: 'scope.outside_writable',
+        paths: inherited,
+        message: `the Integration Task's agent changed paths only another Task's Scope Grant allows: ${inherited.join(', ')}`,
+      },
+    ];
+  }
+
+  /** Records the Sensitive Paths the path Gate let through, once for the same ones. */
+  private recordExceptions(
+    jobId: string,
+    attemptId: string,
+    exceptions: readonly ScopeException[],
+  ): void {
+    const json = JSON.stringify(exceptions);
+    if (requireAttempt(this.opts.db, attemptId).scopeExceptionsJson === json) return;
+    this.opts.db.transaction((tx) => {
+      tx.update(schema.attempts)
+        .set({ scopeExceptionsJson: json })
+        .where(eq(schema.attempts.id, attemptId))
+        .run();
+      appendEvent(tx, {
+        entityKind: 'attempt',
+        entityId: attemptId,
+        jobId,
+        type: 'attempt.scope_exceptions',
+        actor: ACTOR,
+        payload: { exceptions: [...exceptions] },
+      });
+    });
+    this.opts.onCommit();
+  }
+
   /** Whether the Worktree changed while its review waited: a review of the old head would be stale. */
   private async reviewIsStale(ctx: AttemptContext, headSha: string): Promise<boolean> {
     return (
@@ -2397,6 +2477,7 @@ export class TaskScheduler {
     wallClockMs: number;
     priorFindings: AttemptFinding[];
     answers: AnsweredQuestion[];
+    scopeDecisions: ScopeDecision[];
     guidance: GrantGuidance[];
     prFeedback: PrFeedbackEntry[];
     upstream: UpstreamContextItem[];
@@ -2418,7 +2499,7 @@ export class TaskScheduler {
     const criteria = criteriaCoveredBy(this.opts.db, job.id, definition.acceptance);
     const section = frozenRepositoryConfig(job.configSnapshotJson, repo);
     return TaskPacketSchema.parse({
-      packetVersion: 4,
+      packetVersion: 5,
       job: { id: job.id, title: job.title, objective },
       task: {
         id: task.id,
@@ -2440,6 +2521,7 @@ export class TaskScheduler {
         writable: definition.scope.writable,
         forbidden: definition.scope.forbidden,
         readHints: definition.scope.readHints,
+        granted: grantedTo(this.opts.db, task.id),
       },
       acceptance: criteria.map((c) => ({ code: c.code, text: c.text, mandatory: c.mandatory })),
       verification: definition.verification.map((v) => ({
@@ -2455,6 +2537,7 @@ export class TaskScheduler {
         instructionFiles: section.instructionFiles.value,
         priorFindings: input.priorFindings,
         answers: input.answers,
+        scopeDecisions: input.scopeDecisions,
         guidance: input.guidance,
         prFeedback: input.prFeedback,
         upstream: input.upstream,
@@ -2967,8 +3050,9 @@ export class TaskScheduler {
   /**
    * The developer asked a human (ARCHITECTURE §8 step 2), in one transaction:
    * the Task Result is recorded, the Attempt ends `needs_decision`, one
-   * `question` Inbox Item batches its questions (or, at `max_questions`, a
-   * `question_cap_reached` Blocker opens none), the Task is `blocked`, its
+   * `question` Inbox Item batches its questions and one `scope_change`
+   * Approval holds its scope request (or, at `max_questions`, a
+   * `question_cap_reached` Blocker opens neither; both stay on the Attempt), the Task is `blocked`, its
    * lease and capacity tokens are released and the Worktree is preserved. No
    * process stays alive while it waits.
    */
@@ -2985,6 +3069,7 @@ export class TaskScheduler {
     const taskId = ctx.task.id;
     const { attemptId } = ctx;
     const questions = inboxQuestionsOf(input.result);
+    const asked = describeAsked(questions.length, input.result.scopeChangeRequest !== undefined);
     changeJob(
       this.opts.db,
       { jobId, expectedVersion: 'current', actor: ACTOR },
@@ -3006,19 +3091,21 @@ export class TaskScheduler {
           .where(and(eq(schema.attempts.taskId, taskId), eq(schema.attempts.cause, 'answer')))
           .all().length;
         const route = questionRoute({ answerAttemptsUsed, maxQuestions: task.maxQuestions });
-        const itemId =
+        const scope = input.result.scopeChangeRequest;
+        const items =
           route.kind === 'ask'
-            ? openQuestionItem(tx, {
-                jobId,
-                taskId,
-                taskKey: task.key,
+            ? openAskedItems(tx, this.opts.artifacts, {
+                task,
                 attemptId,
                 questions,
+                request:
+                  scope === undefined ? null : { ...scope, planArtifactId: task.planArtifactId },
                 evidence,
                 requestedBy: `agent:${ctx.harness.id}/${attemptId}`,
                 actor: ACTOR,
               })
-            : undefined;
+            : [];
+        const approvalIds = items.map((i) => i.id);
         stepAttempt(
           tx,
           op,
@@ -3028,9 +3115,9 @@ export class TaskScheduler {
             state: 'needs_decision',
             exitReason: 'needs_decision',
             exitDetail:
-              itemId === undefined
-                ? `the developer asked ${String(questions.length)} question(s) with no answer Attempt left (maxQuestions ${String(task.maxQuestions)})`
-                : `the developer asked ${String(questions.length)} question(s); Inbox Item ${itemId} waits for the answers`,
+              items.length === 0
+                ? `the developer ${asked} with no answer Attempt left (maxQuestions ${String(task.maxQuestions)})`
+                : `the developer ${asked}; Inbox Item${items.length === 1 ? '' : 's'} ${approvalIds.join(' and ')} wait${items.length === 1 ? 's' : ''} for a human`,
             ...inspectionColumns(input.inspection, input.usage),
             processJson: null,
             finishedAt: new Date().toISOString(),
@@ -3040,7 +3127,7 @@ export class TaskScheduler {
             headSha: input.inspection.headSha,
             baseSha: ctx.baseSha,
             questions: questions.length,
-            ...(itemId === undefined ? {} : { approvalId: itemId }),
+            ...(approvalIds[0] === undefined ? {} : { approvalId: approvalIds[0], approvalIds }),
           },
         );
         const blocker: Blocker = {
@@ -3048,8 +3135,8 @@ export class TaskScheduler {
             ? {
                 kind: 'human' as const,
                 reason: 'awaiting_human' as const,
-                detail: `the developer asked ${String(questions.length)} question(s) and waits for the answers`,
-                requiredAction: `answer Inbox Item ${String(itemId)} (factory inbox answer ${String(itemId)})`,
+                detail: `the developer ${asked} and waits for a human`,
+                requiredAction: decideAction(items),
               }
             : route.blocker),
           taskId,
@@ -3061,7 +3148,7 @@ export class TaskScheduler {
           payload: {
             attemptId,
             headSha: input.inspection.headSha,
-            ...(itemId === undefined ? {} : { approvalId: itemId }),
+            ...(approvalIds[0] === undefined ? {} : { approvalId: approvalIds[0], approvalIds }),
           },
           blocker,
         });
@@ -3224,8 +3311,14 @@ export class TaskScheduler {
     }
     // The questions the Task Result asked, kept on the Attempt (redacted on write, ADR-0011).
     if (input.inspection.result.kind === 'valid') {
+      const scope = input.inspection.result.value.scopeChangeRequest;
+      const { planArtifactId } = requireTask(tx, taskId, 'verifying');
       tx.update(schema.attempts)
-        .set({ questionsJson: JSON.stringify(inboxQuestionsOf(input.inspection.result.value)) })
+        .set({
+          questionsJson: JSON.stringify(inboxQuestionsOf(input.inspection.result.value)),
+          scopeRequestJson:
+            scope === undefined ? null : JSON.stringify({ ...scope, planArtifactId }),
+        })
         .where(eq(schema.attempts.id, attemptId))
         .run();
     }
@@ -3504,6 +3597,14 @@ function taskResultIssues(result: Inspection['result']): RuleIssue[] {
 }
 
 /** The Harness Run exited by itself with code 0. That proves nothing about its work. */
+/** What a developer asked a human, in words. */
+function describeAsked(questions: number, scope: boolean): string {
+  return [
+    ...(questions === 0 ? [] : [`asked ${String(questions)} question(s)`]),
+    ...(scope ? ['requested more paths'] : []),
+  ].join(' and ');
+}
+
 function exitedCleanly(
   result: HarnessRawResult | undefined,
 ): result is HarnessRawResult & { exit: { kind: 'exited'; code: 0 } } {

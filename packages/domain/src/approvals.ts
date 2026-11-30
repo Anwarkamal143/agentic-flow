@@ -4,10 +4,13 @@
  */
 import { z } from 'zod';
 import { RebuildHeadsSchema, RebuildPreviewSchema } from './secret-rebuild.js';
+import { GrantedPathsSchema, ScopeRequestViewSchema } from './scope-grants.js';
 import { InboxQuestionSchema, QuestionAnswerSchema, type InboxQuestion } from './questions.js';
 
 export const ApprovalKindSchema = z.enum([
   'question',
+  /** An agent asked for paths its Task may not write (ADR-0081). Only a human grants them. */
+  'scope_change',
   'plan',
   'spec_change',
   'blocker',
@@ -64,6 +67,8 @@ export const InboxDecisionSchema = z.object({
   amount: z.number().positive().optional(),
   /** An `issue_job` item's Job, created by its `start_job` decision (#112). */
   jobId: z.string().optional(),
+  /** A `scope_change` item's granted paths; absent when nothing was granted (ADR-0081). */
+  granted: GrantedPathsSchema.optional(),
 });
 export type InboxDecision = z.infer<typeof InboxDecisionSchema>;
 
@@ -90,6 +95,8 @@ export const ApprovalSchema = z.object({
   recommended: z.string().nullable(),
   /** What its `rebuild` option would undo (ADR-0089); `null` when it offers none. */
   rebuild: RebuildPreviewSchema.nullable(),
+  /** A `scope_change` item's request (agent output, redacted); `null` for other kinds. */
+  scopeRequest: ScopeRequestViewSchema.nullable(),
   /** Artifact ids that back the item. */
   evidence: z.array(z.string()),
   state: ApprovalStateSchema,
@@ -118,6 +125,10 @@ export const DecideInputSchema = z.object({
   amount: z.number().positive().max(Number.MAX_SAFE_INTEGER).optional(),
   /** `rebuild` only: the head of every affected Task, as the item showed them (ADR-0089). */
   heads: RebuildHeadsSchema.optional(),
+  /** `approve_selected` only: the ordinary paths to grant, never wider than requested (ADR-0081). */
+  paths: z.array(z.string().min(1).max(4096)).max(1000).optional(),
+  /** `approve_selected` only: each Sensitive Path to grant, named by itself (ADR-0081). */
+  sensitivePaths: z.array(z.string().min(1).max(4096)).max(1000).optional(),
 });
 export type DecideInput = z.infer<typeof DecideInputSchema>;
 

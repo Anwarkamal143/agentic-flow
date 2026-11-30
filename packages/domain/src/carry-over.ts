@@ -7,6 +7,7 @@
 import { z } from 'zod';
 import type { TaskState } from './execution.js';
 import type { PlanTaskProposal } from './proposals.js';
+import { scopeConflicts, type ScopeTask } from './scope-grants.js';
 
 /** A Task of the Job as the carry-over sees it. */
 export interface CarryOverTask {
@@ -19,6 +20,8 @@ export interface CarryOverTask {
   approvalHolds: boolean;
   /** `blocked` only: its Blocker's Inbox Item is what triggered this Replan. */
   resolvedByReplan: boolean;
+  /** What its Scope Grants add to what it may write (ADR-0081). */
+  granted: readonly string[];
 }
 
 /** Why an unfinished Task was not carried over. */
@@ -27,7 +30,9 @@ export type CarryOverMiss =
   | 'definition_changed'
   | 'dependency_not_carried'
   | 'approval_stale'
-  | 'resolved_by_replan';
+  | 'resolved_by_replan'
+  /** A Task of the new Plan could run in parallel and write a path it was granted. */
+  | 'grant_overlap';
 
 export interface CarryOverPlan {
   /** Kept with its id; `to` is its state under the new Plan (`pending` recomputed). */
@@ -48,7 +53,8 @@ const FINISHED: readonly TaskState[] = ['cancelled', 'failed', 'integrated'];
  * entries (`next`, their repository given by id). A Task carries over only if
  * it is unfinished, its key and whole entry are identical (dependencies
  * included), every Task it depends on carries over, an `approved` one still
- * holds, and a `blocked` one did not trigger this Replan. Throws while an
+ * holds, a `blocked` one did not trigger this Replan, and no other unfinished
+ * Task could run in parallel and write what it was granted (ADR-0081). Throws while an
  * Attempt is in flight.
  */
 export function decideCarryOver(
@@ -78,9 +84,12 @@ export function decideCarryOver(
             ? 'approval_stale'
             : task.state === 'blocked' && task.resolvedByReplan
               ? 'resolved_by_replan'
-              : seen.has(key) || !entry.dependsOn.every((d) => carries(d, new Set([...seen, key])))
-                ? 'dependency_not_carried'
-                : undefined;
+              : grantOverlaps(task, next, live)
+                ? 'grant_overlap'
+                : seen.has(key) ||
+                    !entry.dependsOn.every((d) => carries(d, new Set([...seen, key])))
+                  ? 'dependency_not_carried'
+                  : undefined;
     if (miss !== undefined) misses.set(key, miss);
     return miss === undefined;
   };
@@ -114,6 +123,31 @@ export function decideCarryOver(
     });
   }
   return plan;
+}
+
+/**
+ * Whether a Task that isn't approved was granted a path that a Task of the new
+ * Plan could write at the same time. One with its approval kept is finished.
+ */
+function grantOverlaps(
+  task: CarryOverTask,
+  next: readonly PlanTaskProposal[],
+  live: ReadonlyMap<string, CarryOverTask>,
+): boolean {
+  if (task.state === 'approved' || task.granted.length === 0) return false;
+  const tasks = next.map((entry): ScopeTask => {
+    const kept = live.get(entry.key);
+    const same = kept !== undefined && sameValue(kept.entry, entry);
+    return {
+      id: entry.key,
+      key: entry.key,
+      repositoryId: entry.repository,
+      state: same && kept.state === 'approved' && kept.approvalHolds ? 'approved' : 'ready',
+      writable: [...entry.scope.writable, ...(same ? kept.granted : [])],
+      dependsOn: entry.dependsOn,
+    };
+  });
+  return scopeConflicts(task.key, task.granted, tasks).length > 0;
 }
 
 /** What {@link approvalStillHolds} checks: the Task's last Attempt and what ran against it. */

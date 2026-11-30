@@ -5,7 +5,7 @@
  * so the one re-prompt can carry it back to the planner.
  */
 import {
-  checkPathScope,
+  evaluatePathScope,
   PlanProposalSchema,
   resolveVerification,
   validatePlan,
@@ -311,14 +311,14 @@ describe('Sensitive Paths (ADR-0051)', () => {
   it('forbidden beats writable: a Sensitive Path inside a writable glob fails the path gate', () => {
     const task = onlyTask(plan({ key: 'one', writable: ['src/**', 'infra/main.tf'] }));
     const { scope } = withSensitivePaths(task, SENSITIVE);
-    const violations = checkPathScope(
+    const violations = evaluatePathScope(
       [
         { path: 'src/.env.local', kind: 'added' },
         { path: 'infra/main.tf', kind: 'modified' },
         { path: 'src/ok.ts', kind: 'modified' },
       ],
       scope,
-    );
+    ).violations;
     expect(violations.map((v) => [v.rule, v.paths])).toEqual([
       ['scope.forbidden', ['infra/main.tf', 'src/.env.local']],
     ]);

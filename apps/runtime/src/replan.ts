@@ -1,8 +1,8 @@
 /**
  * Replanning during execution (ARCHITECTURE §4.7, ADR-0029): a Replan asked
  * for by the operator (`requestReplan`) or by an Inbox option ("replan" on a
- * cap Blocker, "replan with this request as feedback" on a scope change
- * Question). The request is stored once (a `replan_request` Artifact) and
+ * cap Blocker, "replan" on a scope
+ * request). The request is stored once (a `replan_request` Artifact) and
  * counted against `maxReplans` in the transaction that records it, with
  * `jobs.replan_requested` and its event. From then on no Task is claimed;
  * `planning` starts only once no Attempt is in flight. At the cap the request
@@ -11,6 +11,7 @@
  */
 import { appendEvent, schema, type Tx } from '@factory/db';
 import {
+  BlockerSchema,
   blockerOptions,
   EffectiveConfigSchema,
   JobStatusSchema,
@@ -25,6 +26,7 @@ import { readJobState, type JobState, type StageRunStepper } from './engine.js';
 import { ApiFailure } from './errors.js';
 import { newId } from './ids.js';
 import { latestArtifact } from './plan-approval.js';
+import { answeredSoFar } from './questions.js';
 
 type StageRunRow = JobState['stageRuns'][number];
 
@@ -79,7 +81,7 @@ export function requestReplanIn(
   if (plan === undefined) throw new Error(`Job ${input.jobId} executes without a Plan`);
   const content: ReplanRequestContent = {
     planArtifactId: plan.id,
-    feedback: input.feedback,
+    feedback: [input.feedback, ...answersGiven(tx, input.jobId)].join('\n'),
     requestedBy: input.actor,
     approvalId: input.approvalId,
   };
@@ -99,6 +101,20 @@ export function requestReplanIn(
     return { kind: 'capped', approvalId };
   }
   return beginReplan(tx, input.jobId, { requestId: request.id, ...content }, step);
+}
+
+/** Answers already given to Tasks that still wait for another decision: the planner gets them too. */
+function answersGiven(tx: Tx, jobId: string): string[] {
+  return tx
+    .select({ blockerJson: schema.tasks.blockerJson })
+    .from(schema.tasks)
+    .where(and(eq(schema.tasks.jobId, jobId), eq(schema.tasks.state, 'blocked')))
+    .all()
+    .flatMap(({ blockerJson }) => {
+      const blocker =
+        blockerJson === null ? undefined : BlockerSchema.parse(JSON.parse(blockerJson));
+      return blocker?.reason === 'awaiting_human' ? answeredSoFar(tx, blocker.attemptId) : [];
+    });
 }
 
 /**

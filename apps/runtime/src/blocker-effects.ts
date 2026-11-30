@@ -11,16 +11,19 @@ import {
   grantedCap,
   InboxQuestionSchema,
   retriesAfterRetryNow,
+  ScopeRequestSchema,
   type Blocker,
   type RetryNowProcess,
 } from '@factory/domain';
 import { and, eq } from 'drizzle-orm';
 import { z } from 'zod';
+import type { ArtifactStore } from './artifacts.js';
 import { openBlockerItem, raiseCap, replaceBlocker } from './blocker-approvals.js';
 import { stepTask, stepWorktree, type JobState, type StageRunStepper } from './engine.js';
 import type { ApprovalRow } from './inbox-items.js';
-import { openQuestionItem } from './questions.js';
 import { recheckHeldRepository } from './recheck.js';
+import { decideAction } from './questions.js';
+import { openAskedItems } from './scope-changes.js';
 import { stageIdOfTask } from './task-stage.js';
 import { requireWorktree } from './worktree.js';
 
@@ -147,12 +150,18 @@ export function requeueExecution(
 /**
  * A grant of +N: the cap is raised to N more than were used (audited). A
  * Rework cap readies the Task for its next Rework Attempt; a question cap
- * opens the capped Attempt's Question, whose answer starts the next Attempt.
+ * opens what the capped Attempt asked, as it was stored: its Question and its
+ * scope request. Deciding them starts the next Attempt; this grants no path.
  * The comment is guidance for every later Attempt (`guidanceAfter`).
  */
 export function applyGrant(
   tx: Tx,
-  input: { item: ApprovalRow; grant: number; actor: string },
+  input: {
+    item: ApprovalRow;
+    grant: number;
+    actor: string;
+    artifacts: Pick<ArtifactStore, 'readJson'>;
+  },
   state: JobState,
   step: StageRunStepper,
 ): void {
@@ -189,12 +198,18 @@ export function applyGrant(
   const to = grantedCap({ used, cap: task.maxQuestions }, grant);
   raiseCap(tx, { ...audit, cap: 'maxQuestions', from: task.maxQuestions, to });
   const asking = requireAttemptRow(tx, blocker.attemptId);
-  const questionId = openQuestionItem(tx, {
-    jobId: item.jobId,
-    taskId: task.id,
-    taskKey: task.key,
+  const opened = openAskedItems(tx, input.artifacts, {
+    task,
     attemptId: asking.id,
     questions: z.array(InboxQuestionSchema).parse(JSON.parse(asking.questionsJson)),
+    request:
+      asking.scopeRequestJson === null
+        ? null
+        : // Its Task may have been carried over since: it is decided under the Plan it has now.
+          {
+            ...ScopeRequestSchema.parse(JSON.parse(asking.scopeRequestJson)),
+            planArtifactId: task.planArtifactId,
+          },
     evidence: [],
     requestedBy: `agent:${asking.harnessId}/${asking.id}`,
     actor,
@@ -202,8 +217,8 @@ export function applyGrant(
   replaceBlocker(tx, op, blockedTaskOf(tx, item).task, {
     kind: 'human',
     reason: 'awaiting_human',
-    detail: `the developer's questions were reopened by a grant of +${String(grant)} (maxQuestions ${String(to)})`,
-    requiredAction: `answer Inbox Item ${questionId} (factory inbox answer ${questionId})`,
+    detail: `what the developer asked was reopened by a grant of +${String(grant)} (maxQuestions ${String(to)}), which grants no path`,
+    requiredAction: decideAction(opened),
     taskId: task.id,
     attemptId: asking.id,
     createdAt: new Date().toISOString(),

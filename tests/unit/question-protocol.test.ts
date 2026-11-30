@@ -91,16 +91,6 @@ describe('a Task Result that asks', () => {
         agentProposed: true,
         paths: [],
       },
-      {
-        id: 'scope',
-        source: 'scope_change_request',
-        text: expect.stringContaining('needs a helper') as unknown as string,
-        options: [],
-        recommended: null,
-        blocking: true,
-        agentProposed: true,
-        paths: ['src/other.ts'],
-      },
     ]);
   });
 

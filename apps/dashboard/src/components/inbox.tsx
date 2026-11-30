@@ -107,6 +107,7 @@ export function InboxItemCard({ item, context }: { item: Approval; context: Item
           </ul>
           <p className="mt-1">Recommended: {item.recommended ?? 'none'}</p>
         </div>
+        {item.scopeRequest !== null && <ScopeRequest item={item} request={item.scopeRequest} />}
         {item.rebuild !== null && <RebuildDetails rebuild={item.rebuild} />}
         <div className="text-sm">
           <p className="text-xs text-muted-foreground">Risks</p>
@@ -234,6 +235,90 @@ function Questions({ item }: { item: Approval }) {
           );
         })}
       </ol>
+    </div>
+  );
+}
+
+const scopeFormId = (item: Approval) => `scope-${item.id}`;
+
+/**
+ * A scope request (agent output, ADR-0081). While it is open, its choices
+ * belong to the item's decision form. Nothing starts chosen, and each
+ * Sensitive Path has its own box, apart from the ordinary paths.
+ */
+function ScopeRequest({
+  item,
+  request,
+}: {
+  item: Approval;
+  request: NonNullable<Approval['scopeRequest']>;
+}) {
+  const choosable = item.state === 'open' && item.options.some((o) => o.id === 'approve_selected');
+  const sensitive = request.paths.filter((p) => p.kind === 'sensitive');
+  const ordinary = request.paths.filter((p) => p.kind === 'ordinary');
+  const refused = request.paths.filter((p) => p.kind === 'refused');
+  const choice = (p: (typeof request.paths)[number], name: string) => (
+    <li key={p.path}>
+      <label className="inline-flex items-center gap-2">
+        {choosable && <input type="checkbox" name={name} value={p.path} form={scopeFormId(item)} />}
+        <code className="font-mono text-xs break-all">{p.path}</code>
+      </label>
+      {p.note !== null && <span className="block text-muted-foreground">{p.note}</span>}
+      {p.conflicts.map((c) => (
+        <span key={c.taskKey} className="block">
+          <Badge variant="warning">conflict</Badge> Task {c.taskKey} is unfinished and may write{' '}
+          <code className="font-mono text-xs">{c.writable}</code>. Grant less, or replan.
+        </span>
+      ))}
+    </li>
+  );
+  return (
+    <div className="space-y-3 text-sm" data-testid="scope-request">
+      <p>
+        <Badge variant="warning">from an agent</Badge> {request.reason}
+      </p>
+      {ordinary.length > 0 && (
+        <fieldset>
+          <legend className="text-xs text-muted-foreground">Paths asked for</legend>
+          <ul className="space-y-1">{ordinary.map((p, n) => choice(p, `path.${String(n)}`))}</ul>
+        </fieldset>
+      )}
+      {sensitive.length > 0 && (
+        <fieldset className="rounded-md border p-3">
+          <legend className="font-medium">Sensitive Paths: decide each by itself</legend>
+          <ul className="space-y-2">
+            {sensitive.map((p, n) => choice(p, `sensitive.${String(n)}`))}
+          </ul>
+        </fieldset>
+      )}
+      {refused.length > 0 && (
+        <div>
+          <p className="text-xs text-muted-foreground">Can’t be granted</p>
+          <ul className="space-y-1">
+            {refused.map((p) => (
+              <li key={p.path}>
+                <code className="font-mono text-xs break-all">{p.path}</code>
+                <span className="block text-muted-foreground">{p.note}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {choosable && (
+        <p className="text-xs text-muted-foreground">
+          The boxes are used only by “{item.options.find((o) => o.id === 'approve_selected')?.label}
+          ”. To grant one exact file inside a requested glob, use the CLI (factory inbox show).
+        </p>
+      )}
+      {item.decision?.granted !== undefined && (
+        <p>
+          Granted:{' '}
+          {[
+            ...item.decision.granted.paths,
+            ...item.decision.granted.sensitivePaths.map((p) => `${p} (Sensitive Path)`),
+          ].join(', ')}
+        </p>
+      )}
     </div>
   );
 }
@@ -400,12 +485,19 @@ function ItemActions({ item, returnTo }: { item: Approval; returnTo: string }) {
   // "Request changes" (a Replan or a re-specification) is refused without the comment.
   const changes = item.options.find((o) => o.id === 'request_changes');
   const commentLabel =
-    changes === undefined
-      ? 'Comment (optional)'
-      : `Comment (optional; required with “${changes.label}”, as the ${item.kind === 'plan' ? 'planner’s ' : ''}feedback)`;
+    item.kind === 'scope_change'
+      ? 'Comment (optional; required as guidance with “Reject with guidance”)'
+      : changes === undefined
+        ? 'Comment (optional)'
+        : `Comment (optional; required with “${changes.label}”, as the ${item.kind === 'plan' ? 'planner’s ' : ''}feedback)`;
   return (
     <div className="flex flex-wrap items-end gap-4 border-t pt-4">
-      <form method="post" action={`/api/inbox/${item.id}/decide`} className="space-y-2">
+      <form
+        id={scopeFormId(item)}
+        method="post"
+        action={`/api/inbox/${item.id}/decide`}
+        className="space-y-2"
+      >
         <input type="hidden" name="expectedVersion" value={version} />
         <input type="hidden" name="subjectRef" value={item.subjectRef} />
         <input type="hidden" name="return" value={returnTo} />

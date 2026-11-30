@@ -18,6 +18,7 @@ import {
   InboxDecisionSchema,
   InboxQuestionSchema,
   JobStatusSchema,
+  ScopeRequestSchema,
   TERMINAL_JOB_STATUSES,
   type CancelJobInput,
   type DecideInput,
@@ -135,13 +136,20 @@ export class ItemDecisions {
   }
 
   /**
-   * An Inbox Item's "replan" option (a cap Blocker, or a scope change
-   * Question): the item is decided and a Replan requested with the item (and
+   * An Inbox Item's "replan" option (a cap Blocker, or a scope
+   * request): the item is decided and a Replan requested with the item (and
    * the comment) as feedback, in one transaction (ADR-0029). The Task it
    * holds is then affected: the carry-over cancels it, never keeps it.
    */
-  replan(item: ApprovalRow, input: DecideInput, actor: string): void {
+  replan(
+    item: ApprovalRow,
+    input: DecideInput,
+    actor: string,
+    /** With the decision, before the Replan is requested. */
+    before: (tx: Tx) => void = () => undefined,
+  ): void {
     this.decideOnly(item, input, actor, null, (tx, _state, step) => {
+      before(tx);
       requestReplanIn(
         tx,
         this.artifacts,
@@ -186,7 +194,7 @@ export class ItemDecisions {
 
 /**
  * The feedback a Replan from an Inbox option carries: what the item showed
- * (for a scope change Question, the developer's request, as agent output) and
+ * (for a scope request, the developer's paths and reason, as agent output) and
  * the operator's comment.
  */
 function replanFeedback(item: ApprovalRow, comment: string | undefined): string {
@@ -195,10 +203,16 @@ function replanFeedback(item: ApprovalRow, comment: string | undefined): string 
       ? []
       : z.array(InboxQuestionSchema).parse(JSON.parse(item.questionsJson));
   const scope = questions.filter((q) => q.source === 'scope_change_request');
+  const request =
+    item.scopeRequestJson === null
+      ? undefined
+      : ScopeRequestSchema.parse(JSON.parse(item.scopeRequestJson));
   const shown =
-    scope.length > 0
-      ? `${item.question}. The developer's scope change request (agent output, paths ${scope.flatMap((q) => q.paths).join(', ')}): ${scope.map((q) => q.text).join(' ')}`
-      : `${item.question}: ${item.why}`;
+    request !== undefined
+      ? `${item.question}. The developer's scope request (agent output, paths ${request.paths.join(', ')}): ${request.reason}`
+      : scope.length > 0
+        ? `${item.question}. The developer's scope change request (agent output, paths ${scope.flatMap((q) => q.paths).join(', ')}): ${scope.map((q) => q.text).join(' ')}`
+        : `${item.question}: ${item.why}`;
   return comment === undefined || comment.trim() === ''
     ? `Replan requested from Inbox Item ${item.id} (${shown})`
     : `${comment.trim()}\n(Replan requested from Inbox Item ${item.id}: ${shown})`;

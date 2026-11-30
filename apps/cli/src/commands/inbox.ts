@@ -17,7 +17,7 @@ import {
   type RebuildHeads,
 } from '@factory/domain';
 import { ApiRequestError, type RuntimeClient } from '../client.js';
-import { client } from './job.js';
+import { client, grantedText } from './job.js';
 import { EXIT_NOT_RUNNING } from './lifecycle.js';
 
 /** `factory inbox [--all]`: open items not deferred, or every item. */
@@ -70,6 +70,9 @@ export async function inboxDecide(
     amount?: number | undefined;
     /** `rebuild`: each affected Task's head, as `inbox show` printed it. */
     heads?: RebuildHeads | undefined;
+    /** `approve_selected`: the ordinary paths, and each Sensitive Path, to grant (ADR-0081). */
+    paths?: string[] | undefined;
+    sensitivePaths?: string[] | undefined;
   },
 ): Promise<number> {
   const api = client();
@@ -84,6 +87,8 @@ export async function inboxDecide(
     ...(opts.grant === undefined ? {} : { grant: opts.grant }),
     ...(opts.amount === undefined ? {} : { amount: opts.amount }),
     ...(opts.heads === undefined ? {} : { heads: opts.heads }),
+    ...(opts.paths === undefined ? {} : { paths: opts.paths }),
+    ...(opts.sensitivePaths === undefined ? {} : { sensitivePaths: opts.sensitivePaths }),
   };
   const decided = await refused(() =>
     api.json<Approval>('POST', `/v1/inbox/${encodeURIComponent(id)}/decide`, { body: input }),
@@ -149,7 +154,7 @@ export async function inboxAnswer(
   process.stdout.write(
     answered.kind === 'cleanup'
       ? `Decided ${answered.id}: the factory carries out the cleanup you chose (anything unanswered is kept)\n`
-      : `Answered ${answered.id}: a fresh Attempt of Task ${answered.taskId ?? '?'} starts with your answers\n`,
+      : `Answered ${answered.id}: a fresh Attempt of Task ${answered.taskId ?? '?'} gets your answers once nothing else it asked waits for you\n`,
   );
   writeItem(answered);
   return 0;
@@ -304,6 +309,28 @@ function rebuildLines(i: Approval): string[] {
   ];
 }
 
+/** What a `scope_change` item asks for (agent output), and how to grant it (ADR-0081). */
+function scopeLines(i: Approval): string[] {
+  if (i.scopeRequest === null) return [];
+  return [
+    `  requested under Plan ${i.scopeRequest.planArtifactId} (from an agent):`,
+    `    reason: ${i.scopeRequest.reason}`,
+    ...i.scopeRequest.paths.flatMap((p) => [
+      `    ${p.kind.padEnd(9)} ${p.path}`,
+      ...(p.note === null ? [] : [`              ${p.note}`]),
+      ...p.conflicts.map(
+        (c) =>
+          `              CONFLICT: Task ${c.taskKey} is unfinished and may write ${c.writable}. Grant less, or replan.`,
+      ),
+    ]),
+    ...(i.state === 'open' && i.options.some((o) => o.id === 'approve_selected')
+      ? [
+          `    to choose paths: factory inbox decide ${i.id} approve_selected --expect-version ${String(i.version)} [--path <path>]... [--sensitive-path <path>]...`,
+        ]
+      : []),
+  ];
+}
+
 function writeItem(i: Approval): void {
   const lines = [
     `Inbox Item ${i.id} (${i.kind})`,
@@ -340,6 +367,7 @@ function writeItem(i: Approval): void {
           ]),
         ]),
     `  why:        ${i.why}`,
+    ...scopeLines(i),
     ...rebuildLines(i),
     `  evidence:   ${i.evidence.join(', ') || '(none)'}`,
     `  expiry:     ${i.expiresPolicy} (stays pending; never auto-approves)`,
@@ -353,6 +381,9 @@ function writeItem(i: Approval): void {
     lines.push(
       `  decided:    ${i.decision.option}${i.decision.grant === undefined ? '' : ` +${String(i.decision.grant)}`}${i.decision.amount === undefined ? '' : ` ${String(i.decision.amount)}`} by ${i.decidedBy ?? '?'} at ${i.decidedAt ?? '?'}` +
         (i.decision.comment === null ? '' : `: ${i.decision.comment}`),
+      ...(i.decision.granted === undefined
+        ? []
+        : [`  granted:    ${grantedText(i.decision.granted)}`]),
       ...(i.decision.followUpJobId === undefined
         ? []
         : [

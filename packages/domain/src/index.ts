@@ -13,6 +13,7 @@ export * from './harness-account.js';
 export * from './review.js';
 export * from './rework.js';
 export * from './redaction.js';
+export * from './scope-grants.js';
 export * from './secret-scan.js';
 export * from './secret-rebuild.js';
 export * from './logs.js';

@@ -49,6 +49,7 @@ import {
   type PullRequestRecord,
   SourceIssueSchema,
   type SourceIssue,
+  type ScopeGrant,
 } from '@factory/domain';
 import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import { pullRequestsOf } from './pull-request.js';
@@ -64,6 +65,7 @@ import { requestReplanIn } from './replan.js';
 import { newId } from './ids.js';
 import { resolveProjectConfig } from './effective-config.js';
 import { endPause, pausedByRestore } from './restore-hold.js';
+import { grantsOf } from './scope-grants.js';
 import { setupRunsOfAttempts } from './setup.js';
 
 const OPERATOR = 'user:local';
@@ -357,13 +359,17 @@ export class JobService {
 
   tasks(jobId: string): Task[] {
     this.get(jobId); // 404 for an unknown Job
-    return this.db
+    const rows = this.db
       .select()
       .from(schema.tasks)
       .where(eq(schema.tasks.jobId, jobId))
       .orderBy(asc(sql`rowid`))
-      .all()
-      .map(toTask);
+      .all();
+    const grants = grantsOf(
+      this.db,
+      rows.map((row) => row.id),
+    );
+    return rows.map((row) => toTask(row, grants));
   }
 
   /** Every Attempt of the Job's Tasks, oldest first, with its verification runs and Evidence. */
@@ -420,6 +426,9 @@ export class JobService {
         foreignCommits: JSON.parse(a.foreignCommitsJson ?? '[]') as unknown,
         droppedCommits: JSON.parse(a.droppedCommitsJson ?? '[]') as unknown,
         questions: JSON.parse(a.questionsJson) as unknown,
+        scopeRequest:
+          a.scopeRequestJson === null ? null : (JSON.parse(a.scopeRequestJson) as unknown),
+        scopeExceptions: JSON.parse(a.scopeExceptionsJson) as unknown,
         findings: attemptFindings(this.db, a),
         usage: a.usageJson === null ? null : (JSON.parse(a.usageJson) as unknown),
         startedAt: a.startedAt,
@@ -594,7 +603,7 @@ function cancelOpenTasks(tx: Tx, jobId: string, reason: string | undefined): voi
   }
 }
 
-function toTask(row: typeof schema.tasks.$inferSelect): Task {
+function toTask(row: typeof schema.tasks.$inferSelect, grants: readonly ScopeGrant[]): Task {
   const definition = TaskDefinitionSchema.parse(JSON.parse(row.definitionJson));
   return {
     id: row.id,
@@ -610,6 +619,7 @@ function toTask(row: typeof schema.tasks.$inferSelect): Task {
     maxRetries: row.maxRetries,
     maxQuestions: row.maxQuestions,
     blocker: row.blockerJson === null ? null : BlockerSchema.parse(JSON.parse(row.blockerJson)),
+    scopeGrants: grants.filter((g) => g.taskId === row.id),
     planArtifactId: row.planArtifactId,
     version: row.version,
   };

@@ -380,6 +380,7 @@ function openItem(tx: Tx, standing: Standing, subjectRef: string): void {
     subjectRef,
     ...approvalText(tx, standing),
     questionsJson: null,
+    scopeRequestJson: null,
     rebuildJson: null,
     secretCommitsJson: null,
     restoreId: null,
