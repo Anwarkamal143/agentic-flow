@@ -357,6 +357,83 @@ describe('changing the Harness Account', { timeout: 150_000 }, () => {
     await completed(rt, job.id);
     for (const run of stub.invocations()) expect(run.env).not.toContain('ANTHROPIC_API_KEY');
   });
+
+  it("keeps a dollar Budget's Approval accurate as the account changes, and asks once per period while it can't be enforced", async () => {
+    const home = await initializedHome();
+    useClaudeCode(home, claudeStub().command, { billing: 'api_key' });
+    const env = { ANTHROPIC_API_KEY: API_KEY };
+    const keyed = await start(home, env);
+    const repo = await registeredRepo(keyed, { planApproval: 'required' });
+    const key = await active(keyed);
+    // Each Harness Run costs $0.42, so the third one reaches $1.
+    const set = ['budget', 'set', 'project', 'demo', 'usd', '--soft', '1'];
+    expect((await home.cli(set)).code).toBe(0);
+    const job = await createJob(keyed, repo.id);
+    await waitsFor(keyed, job.id, 'budget');
+    const budgetItems = async (rt: RunningRuntime) =>
+      (
+        await json<{ id: string; kind: string; version: number; state: string }[]>(
+          rt.request('/v1/inbox?all=true'),
+        )
+      ).filter((i) => i.kind === 'budget' && i.state === 'open');
+    const shown = async (id: string) => (await home.cli(['inbox', 'show', id])).stdout;
+    const authorize = (item: { id: string; version: number } | undefined, amount: string) =>
+      home.cli([
+        ...['inbox', 'decide', item?.id ?? '', 'authorize'],
+        ...['--expect-version', String(item?.version), '--amount', amount],
+      ]);
+    const changeTo = async (rt: RunningRuntime, ...target: string[]) => {
+      await confirm(rt, ...target);
+      await rt.stop();
+      return start(home, env);
+    };
+    const [first] = await budgetItems(keyed);
+    expect(await shown(first?.id ?? '')).toContain('There is no unlimited option');
+
+    // The limit can't be enforced now. The same item says so, and the old text can't be decided.
+    const subscribed = await changeTo(keyed, '--new', 'Subscription', '--billing', 'subscription');
+    const subscription = await active(subscribed);
+    const [changed, ...others] = await budgetItems(subscribed);
+    expect(others).toEqual([]);
+    expect(changed?.id).toBe(first?.id);
+    expect((await authorize(first, '0.5')).code, 'the version with the old text').not.toBe(0);
+    const dash = await startDashboard(home);
+    const page = text(await dash.html(`/inbox/${changed?.id ?? ''}`));
+    for (const seen of [await shown(changed?.id ?? ''), page]) {
+      expect(seen).not.toContain('no unlimited option');
+      expect(seen).not.toContain('asks again');
+      expect(seen).toContain("won't limit anything for the rest of");
+      expect(seen).toContain('only matters if this limit can be enforced again');
+      expect(seen).toContain('Other Budgets still apply');
+      expect(seen).toContain('token Budget');
+    }
+
+    // One decision is enough, though every cost is unknown from here on.
+    const decided = await authorize(changed, '0.5');
+    expect(decided.code, decided.stderr).toBe(0);
+    await resume(subscribed, job.id);
+    await waitForJob(subscribed, job.id, (j) => j.status === 'waiting_human', 30_000);
+    expect((await usage(subscribed, job.id)).runs).toHaveLength(4);
+    expect(await budgetItems(subscribed)).toEqual([]);
+
+    // Back on the key it is enforced again: the $0.5 counts, and the unknown cost since then asks.
+    const again = await changeTo(subscribed, '--to', key?.id ?? '');
+    expect(await json<unknown[]>(again.request('/v1/budgets'))).toMatchObject([
+      { added: 0.5, stops: true, unenforceable: false, used: { unknownRuns: 1 } },
+    ]);
+    const [third] = await budgetItems(again);
+    expect(third?.id).not.toBe(first?.id);
+    expect(await shown(third?.id ?? '')).toContain('There is no unlimited option');
+    const more = await authorize(third, '5');
+    expect(more.code, more.stderr).toBe(0);
+
+    // The same period on the subscription again: that was decided already.
+    const last = await changeTo(again, '--to', subscription?.id ?? '');
+    expect(await json<unknown[]>(last.request('/v1/budgets'))).toMatchObject([
+      { added: 5.5, stops: false, unenforceable: true },
+    ]);
+    expect(await budgetItems(last)).toEqual([]);
+  });
 });
 
 describe('a hand edit of config.json', { timeout: 120_000 }, () => {

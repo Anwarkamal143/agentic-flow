@@ -44,22 +44,50 @@ const MONTH_MS = 32 * 24 * 3_600_000;
 
 type BudgetRow = typeof schema.budgets.$inferSelect;
 
-const OPTIONS: readonly ApprovalOption[] = [
-  {
-    id: 'authorize',
-    label: 'Authorize more',
-    description:
-      'Add a specific amount to the soft and hard limits, for this period only. It also accepts the unknown usage so far; more unknown usage asks again. There is no unlimited option.',
-    agentProposed: false,
-  },
-  {
-    id: 'keep_paused',
-    label: 'Keep paused',
-    description:
-      'Start no new Harness Run. This item is set aside (deferred) and can still be decided.',
-    agentProposed: false,
-  },
-];
+const KEEP_PAUSED: ApprovalOption = {
+  id: 'keep_paused',
+  label: 'Keep paused',
+  description:
+    'Start no new Harness Run. This item is set aside (deferred) and can still be decided.',
+  agentProposed: false,
+};
+
+/**
+ * What a Budget's Approval asks, and what each option does. Authorizing a
+ * limit that can't be enforced turns it off for the rest of the period, so
+ * its text says that, and never that there is no unlimited option.
+ */
+function approvalText(
+  db: FactoryDb | Tx,
+  standing: Standing,
+): Pick<AnyApprovalRow, 'question' | 'why' | 'optionsJson'> {
+  const shown = show(db, standing);
+  const subject = `The Budget for ${shown.scope} ${shown.subjectName}`;
+  const authorize = (label: string, description: string): string =>
+    JSON.stringify([
+      { id: 'authorize', label, description, agentProposed: false },
+      KEEP_PAUSED,
+    ] satisfies ApprovalOption[]);
+  if (standing.enforceable) {
+    return {
+      question: `${subject} stopped new Harness Runs. Add to it?`,
+      why: describeBudget(shown),
+      optionsJson: authorize(
+        'Authorize more',
+        'Add a specific amount to the soft and hard limits, for this period only. It also accepts the unknown usage so far; more unknown usage asks again. There is no unlimited option.',
+      ),
+    };
+  }
+  const rest = shown.scope === 'job' ? 'this Job' : `${shown.period} (this period)`;
+  return {
+    question: `${subject} has a dollar limit that can't be enforced on a subscription. Go on without it?`,
+    why: `${describeBudget(shown)}. A token Budget is the limit that works on a subscription`,
+    optionsJson: authorize(
+      'Go on without this limit',
+      `While the account is on a subscription, this dollar limit then won't limit anything for the rest of ${rest}. The amount only matters if this limit can be enforced again in the same period: it is then added to the soft and hard limits. Other Budgets still apply. To limit usage on a subscription, set a token Budget.`,
+    ),
+  };
+}
 
 export function budgetTimezone(db: FactoryDb | Tx): string {
   return readFactoryLevel(db)?.config.budgets?.timezone ?? DEFAULT_BUDGET_TIMEZONE;
@@ -229,7 +257,8 @@ export function cancellingBudget(
 /**
  * Brings every Budget's warning and Approval up to date, in the transaction
  * that changed its usage, its limits, its account or its period. Each period
- * warns once. A stopped Budget has exactly one open Approval; one that no
+ * warns once. A stopped Budget has exactly one open Approval, whose text says
+ * what authorizing does now; one that no
  * longer stops, or whose period ended, has none.
  */
 export function reconcileBudgets(tx: Tx, now: number): void {
@@ -246,8 +275,10 @@ export function reconcileBudgets(tx: Tx, now: number): void {
       const reason = item.subjectRef === subjectRef ? 'no_longer_stopped' : 'period_ended';
       itemEvent(tx, item, 'approval.superseded', ACTOR, { reason });
     }
-    if (stops && !open.some((i) => i.subjectRef === subjectRef)) {
-      openItem(tx, standing, subjectRef);
+    if (stops) {
+      const item = open.find((i) => i.subjectRef === subjectRef);
+      if (item === undefined) openItem(tx, standing, subjectRef);
+      else updateItem(tx, standing, item);
     }
     if (applies && standing.verdict.warns && standing.warnedAt === null) {
       const warnedAt = new Date(now).toISOString();
@@ -282,9 +313,24 @@ function openItems(db: FactoryDb | Tx, budgetId: string): AnyApprovalRow[] {
     .filter((item) => budgetIdOf(item) === budgetId);
 }
 
+/**
+ * What authorizing does changed while the item was open (its limit can now be
+ * enforced, or no longer can): its text changes, and a decision on the version
+ * with the old text is refused. It stays deferred if it was.
+ */
+function updateItem(tx: Tx, standing: Standing, item: AnyApprovalRow): void {
+  const text = approvalText(tx, standing);
+  if (text.optionsJson === item.optionsJson) return;
+  bumpItem(tx, item, text);
+  itemEvent(tx, item, 'approval.updated', ACTOR, {
+    reason: 'enforceability_changed',
+    enforceable: standing.enforceable,
+    version: item.version + 1,
+  });
+}
+
 function openItem(tx: Tx, standing: Standing, subjectRef: string): void {
   const { row } = standing;
-  const shown = show(tx, standing);
   const item: AnyApprovalRow = {
     id: newId('apr'),
     // A Job's own item goes with the Job; the others belong to none.
@@ -293,12 +339,10 @@ function openItem(tx: Tx, standing: Standing, subjectRef: string): void {
     stageRunId: null,
     kind: KIND,
     subjectRef,
-    question: `The Budget for ${row.scope} ${shown.subjectName} stopped new Harness Runs. Add to it?`,
-    why: describeBudget(shown),
+    ...approvalText(tx, standing),
     questionsJson: null,
     rebuildJson: null,
     secretCommitsJson: null,
-    optionsJson: JSON.stringify(OPTIONS),
     recommended: null,
     evidenceJson: '[]',
     state: 'open',
@@ -398,7 +442,8 @@ export function decideBudget(
   const authorized: BudgetAuthorized = {
     added: before.authorized.added + amount,
     unknownRuns: before.used.unknownRuns,
-    unenforceable: !before.enforceable,
+    // Asked once per period, also if the limit could be enforced again in between.
+    unenforceable: before.authorized.unenforceable || !before.enforceable,
   };
   writePeriod(tx, before, {
     added: authorized.added,
