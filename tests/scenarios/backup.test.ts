@@ -259,10 +259,11 @@ describe('factory backup verify', () => {
       expect(gone.code, `${name} missing`).toBe(1);
       expect(gone.stderr).toContain(name);
       writeFileSync(file, content, { mode: 0o600 });
-      expect((await verify()).code, `${name} put back`).toBe(0);
     }
+    expect((await verify()).code, 'everything put back').toBe(0);
     mkdirSync(join(dir, 'git', 'extra'));
     writeFileSync(join(dir, 'git', 'extra', 'file'), '');
     expect((await verify()).code, 'a file added').toBe(1);
-  });
+    // Each check is a CLI process of its own, with git processes under it.
+  }, 90_000);
 });

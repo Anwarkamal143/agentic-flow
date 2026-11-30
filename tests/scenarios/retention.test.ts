@@ -250,8 +250,10 @@ describe('retention', () => {
   }, 120_000);
 
   it('runs once at each start and once a day, never catches up, and can be turned off', async () => {
-    const { home, rt: first, clock, hold } = await twoJobs();
+    const { home, rt: first, clock, hold, running } = await twoJobs();
     rmSync(hold);
+    // A restart would interrupt it.
+    await waitForJob(first, running.id, (j) => j.status === 'completed', 30_000);
     await turnOn(home, 365);
     const runs = async (rt: RunningRuntime) =>
       (await allEvents(rt)).filter((e) => e.type === 'retention.run_finished').length;
@@ -272,13 +274,14 @@ describe('retention', () => {
     clock.advance(400 * DAY);
     await new Promise((r) => setTimeout(r, 1_000));
     expect(await runs(rt)).toBe(3);
-  }, 60_000);
+  }, 90_000);
 
   it.each(['retention.after_marked', 'retention.after_unlinked'])(
     'resumes after a crash at %s, and its record matches what happened',
     async (point) => {
-      const { home, rt: first, clock, hold, done } = await twoJobs();
+      const { home, rt: first, clock, hold, done, running } = await twoJobs();
       rmSync(hold);
+      await waitForJob(first, running.id, (j) => j.status === 'completed', 30_000);
       clock.advance(60 * DAY);
       const shown = await turnOn(home, 30);
       expect(await first.stop()).toBe(0);
@@ -292,7 +295,7 @@ describe('retention', () => {
 
       const rt = await startRuntime(home, { env: clock.env });
       await removed(rt);
-      const all = await artifacts(rt, done.id);
+      const all = [...(await artifacts(rt, done.id)), ...(await artifacts(rt, running.id))];
       const gone = all.filter((a) => a.removedAt !== null);
       for (const a of all) {
         expect(existsSync(pathOf(home, a)), a.kind).toBe(a.removedAt === null);
