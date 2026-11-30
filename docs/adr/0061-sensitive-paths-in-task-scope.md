@@ -1,6 +1,6 @@
 # Sensitive Paths in every Task's scope (Phase D, #101)
 
-> **Phase E design (2026-11-29, not built):** A Scope Grant is the one exception to "forbidden beats writable" (ADR-0081).
+> **Phase E slice 4 (ADR-0102):** A Scope Grant is the one exception to "forbidden beats writable" (ADR-0081).
 
 **Status:** accepted (Phase D, #101; implements the enforcement part of ADR-0051). The choices below are routine and reversible.
 

@@ -189,7 +189,8 @@ tasks(id, job_id, repository_id, key, title, packet_json, state, priority /*low|
       base_merge_requested /*Phase C, ADR-0041*/, rebuild_approval_id? /*Phase E, ADR-0089*/, version)
 task_dependencies(task_id, depends_on_task_id)
 attempts(id, task_id, n, state, harness_id, session_ref, worktree_id,
-         base_sha, head_sha, started_at, finished_at, exit_reason, usage_json)
+         base_sha, head_sha, started_at, finished_at, exit_reason, usage_json,
+         scope_request_json?, scope_exceptions_json /*Phase E, ADR-0102*/)
 leases(resource_kind, resource_id, holder, lease_id, expires_at, heartbeat_at)
          -- PK (resource_kind, resource_id)
 worktrees(id, repository_id, path, branch, base_sha, state /*active|preserved|quarantined|removed|lost (Phase E, ADR-0098)*/,
@@ -205,9 +206,10 @@ review_findings(id, review_id, severity, fault_origin, location, problem, why,
                 recommendation, blocking)
 approvals(id, job_id, task_id?, kind, subject_ref, question, options_json, recommended,
           state, deferred, decided_by, decided_at, decision_json, expires_policy,
+          scope_request_json? /*Phase E, ADR-0102*/,
           rebuild_json?, secret_commits_json? /*Phase E, ADR-0089*/,
           restore_id? /*Phase E: part of the subject people see, ADR-0100*/, version)
-         -- kind: question | plan | spec_change | blocker | cleanup | merge [Phase C] | contract_job | issue_job [Phase D] | budget [Phase E]   (an "Inbox Item"; job_id null for issue_job, ADR-0072, and for a Project's or account's budget, ADR-0095)
+         -- kind: question | scope_change [Phase E] | plan | spec_change | blocker | cleanup | merge [Phase C] | contract_job | issue_job [Phase D] | budget [Phase E]   (an "Inbox Item"; job_id null for issue_job, ADR-0072, and for a Project's or account's budget, ADR-0095)
          --   a PR closed without merging: the `pr_closed` Blocker Approval [Phase C, ADR-0043]
          --   cleanup: questions worktrees | pull_request | remote_branch, each default keep [ADR-0043]
          -- state: open | decided | cancelled | superseded;  expires_policy: remain_pending
@@ -246,7 +248,7 @@ pr_feedback(id, job_id, pull_request_id, source, external_id, author, review_sta
          --   GitHub text; attempt_id: the Rework Attempt that carried it (ADR-0039)
 ```
 
-Added in Phase E: secret_scans, harness_accounts, account_changes, harness_runs, unrecorded_harness_runs, budgets, budget_periods, backups, restores, restored_jobs, retention, retention_runs, artifact_removals. Also `wait_json` on attempts and stage_runs (the Harness Run it starts next), and `held_by_account_change` on jobs.
+Added in Phase E: secret_scans, harness_accounts, account_changes, harness_runs, unrecorded_harness_runs, budgets, budget_periods, backups, restores, restored_jobs, retention, retention_runs, artifact_removals, scope_grants. Also `wait_json` on attempts and stage_runs (the Harness Run it starts next), and `held_by_account_change` on jobs.
 
 ```
 secret_scans(id, job_id, task_id, attempt_id?, purpose, head_sha, base_sha, remote_base_sha?,
@@ -260,7 +262,7 @@ account_changes(id, state, from_account_id, to_account_id?, to_name, harness_jso
              confirmed_at, ended_at?, failed_check?, config_written)
          -- state: pending | withdrawn | active; at most one is pending (ADR-0096)
 harness_runs(id, account_id, job_id, stage_run_id?, task_id?, attempt_id?, stage_id, role, n, state,
-             spool, pid?, stop_requested_by?, started_at, finished_at?, exit_json?,
+             spool, pid?, stop_requested_by?, hook_problem? /*ADR-0104*/, started_at, finished_at?, exit_json?,
              /* usage, null when unknown: */ usage_tag, input_tokens?, output_tokens?,
              cache_read_tokens?, cache_write_tokens?, cost_usd?, cost_tag)
          -- state: running | uncertain | finished | lost; one row per Harness Run (ADR-0092)
@@ -279,6 +281,9 @@ restored_jobs(restore_id, job_id, state, blocker_json?)
          -- state: paused | resumed | ended (ADR-0099, ADR-0100)
 retention(id, enabled_days?, enabled_at?, enabled_by?, preview_id?, preview_days?, version)
 retention_runs(id, state, days, started_at, finished_at?, files, bytes)
+scope_grants(id, job_id, task_id, plan_artifact_id, attempt_id, approval_id, paths_json,
+             sensitive_paths_json, granted_by, created_at)
+         -- only ever added to; the Plan and the Task's definition don't change (ADR-0102)
          -- state: running | finished; never while a backup is running (ADR-0101)
 artifact_removals(artifact_id, run_id, content_hash, bytes, state, removed_at?)
          -- state: removing | removed; the Artifact's own row never changes
@@ -349,7 +354,7 @@ TaskResult = {
 **The factory trusts none of it.** After the agent exits:
 1. Check that the worktree is clean apart from the result file. If not, commit the leftovers as a `wip` commit on the task branch and flag them for review (never discard them).
 2. Read the actual `head_sha` from git. Commits that are listed but missing are a protocol violation.
-3. **Path gate:** `git diff --name-only base_sha..head_sha` must be inside `writable` and outside `forbidden`. A violation fails the gate, with the offending paths attached A Task's `forbidden` includes its Repository's Sensitive Paths, frozen in the Job's per-Repository section; forbidden beats writable (ADR-0051, ADR-0061). [Phase E] A Scope Grant that names a Sensitive Path explicitly is a recorded exception (ADR-0081). The secret-scan Gate runs first, on every commit the Job adds, and again before every push and merge the factory makes (ADR-0080, ADR-0088, ADR-0090).
+3. **Path gate:** `git diff --name-only base_sha..head_sha` must be inside `writable` and outside `forbidden`. A violation fails the gate, with the offending paths attached A Task's `forbidden` includes its Repository's Sensitive Paths, frozen in the Job's per-Repository section; forbidden beats writable (ADR-0051, ADR-0061). [Phase E] A Scope Grant that names a Sensitive Path explicitly is an exception, recorded on the Attempt. The Integration Task's agent can't use its Tasks' grants (ADR-0081, ADR-0102). The secret-scan Gate runs first, on every commit the Job adds, and again before every push and merge the factory makes (ADR-0080, ADR-0088, ADR-0090).
 4. Run every `verification` command in the worktree. [Phase D] Each entry names a Repository Profile command (with validated arguments when the command accepts them), resolved from the Job's frozen Effective Configuration, never a planner-written shell command: plan validation refuses an entry that names no profile command (`plan.verification_command`, ADR-0051, ADR-0064). Only a Plan accepted before that refusal can still hold free shell; it runs as written, since a stored Plan is never re-validated. Store the exit code and the redacted output as evidence tied to `head_sha`.
 5. Missing or invalid result → the attempt is `failed` with `invalid_output`. The commits are preserved.
 
@@ -364,7 +369,7 @@ Plan Task fields [Phase B], beside those in PRODUCT_SPEC §7: `priority: low | n
 3. When the human answers (each question by option or free text, in one `answerQuestion`), the factory starts a **fresh attempt** (`cause: answer`) on the same Task Branch, with the questions and answers in `context`. It counts against `max_questions` (default 3), not `max_attempts` or `max_retries`. `resume(sessionRef, …)` stays an extension point of the Harness contract, unused in Phase B.
 4. Interactive skills are never loaded into unattended runs. The harness is started in a mode that can't prompt on stdin, and stdin is closed.
 5. Non-blocking questions under `status: done` create no Inbox Item; they are recorded on the Attempt and listed as open in the Delivery Report.
-6. A `scope_change_request` becomes the same kind of Question, showing the request, answered with guidance or "replan with this request as feedback" (a Replan; the wider scope is then approved at `plan_approval`). [Phase E] This is replaced: a scope request opens a `scope_change` Approval, and any ordinary questions a separate Question, in one transaction. Once everything required is answered, one new Attempt starts. It uses one `max_questions` round, but no Rework or Retry. Scope requests already open as Questions stay Questions and never grant paths (ADR-0081).
+6. A `scope_change_request` becomes the same kind of Question, showing the request, answered with guidance or "replan with this request as feedback" (a Replan; the wider scope is then approved at `plan_approval`). [Phase E] This is replaced: a scope request opens a `scope_change` Approval, and any ordinary questions a separate Question, in one transaction. Once everything required is answered, one new Attempt starts. It uses one `max_questions` round, but no Rework or Retry. Scope requests already open as Questions stay Questions and never grant paths (ADR-0081, ADR-0102). The decisions are `approve`, `approve_selected`, `reject` and `replan`.
 
 ### 8.1 Blocker Approvals [Phase B]
 
@@ -385,7 +390,7 @@ Every human-kind Blocker opens an Inbox Approval (kind `blocker`) with fixed opt
 | `integration_rewrite` [Phase C] | force-push with lease (pinned to the last head the factory pushed; audited; the PR is updated in place), open a new PR on `factory/<job-id>/integration-<n>` (`integration-2` the first time; the old one closed with a marked comment), cancel the Job |
 | `repository_not_writable` [Phase D] | check again (a Task the preflight blocked is readied and checked again before its first Attempt; a refused push re-queues `pull_request`), cancel the Job. Kind `infrastructure`, so the Job is `blocked`. Raised by the preflight before a Task's first Attempt (the Factory Clone not writable, or the token without push permission on GitHub) and by a push GitHub refuses for lack of permission, with the exact reason. Checking again after a Partial Completion runs the Stages from `execution` again (`attempt + 1`) for the held Repository only, in Delivery Order; what was delivered is not touched, and the next closure writes a new Delivery Report (ADR-0068) |
 | `container_resources` [Phase E] | retry now, grant this Job specific resources (audited, within the Factory ceiling and available memory), cancel the Job (ADR-0078) |
-| `hook_unconfirmed` [Phase E] | retry now, cancel the Job (ADR-0086) |
+| `hook_unconfirmed` [Phase E] | retry now (only the step whose hook couldn't be confirmed, once its old process is proven stopped: a Retry for a developer, otherwise the same review or proposal Harness Run), cancel the Job (ADR-0086, ADR-0104) |
 | `secret_found`, `secret_found_approved` [Phase E] | rebuild from a clean base (the decision names the version and every affected Task's head; offered only while nothing affected is published), cancel the Job (ADR-0089) |
 | `secret_exposed` [Phase E] | check again (scans every commit the Job's branches have on the remote now), cancel the Job. Never a rebuild: the human rotates the secret and cleans up the branch (ADR-0090) |
 | `secret_scan_failed` [Phase E] | scan again (`rescan`: no developer Harness Run), cancel the Job (ADR-0088) |
@@ -432,7 +437,7 @@ Independence means:
 | Untrusted repo setup scripts | **Refused** (needs a human override per repo) | Dockerfiles never; lifecycle scripts only if a human turns them on for the Repository (audited, frozen per Job) |
 | What we claim | "Guardrails; the agent runs as your user" | "Isolated" |
 
-The UI always shows the tier of every running attempt. [Phase E] `securityTier` is frozen per Job, lower levels can only make it stricter, and a Job that needs Tier 1 never falls back to Tier 0. Dangerous-operation policy (**always denied to agents**, with no Approval; a guardrail, ADR-0086): force-push, protected-branch writes, `git reset --hard` and `git clean` (everywhere), destructive SQL (`DROP`, `TRUNCATE`, an unscoped `DELETE`), `curl|sh`, package publishing, permission or credential changes, and production deploys.
+The UI always shows the tier of every running attempt. [Phase E] `securityTier` is frozen per Job, lower levels can only make it stricter, and a Job that needs Tier 1 never falls back to Tier 0. Dangerous-operation policy (**always denied to agents**, with no Approval; a guardrail, ADR-0086): force-push, protected-branch writes, `git reset --hard` and `git clean` (everywhere), destructive SQL (`DROP`, `TRUNCATE`, an unscoped `DELETE`), `curl|sh`, package publishing, permission or credential changes (`chmod +x` on named files is allowed), and production deploys. A hook checks each Claude Code tool call, and a Harness Run whose hook can't be confirmed is never accepted (ADR-0103, ADR-0104).
 
 ## 12. Scheduler [MVP basic; v1 fairness]
 

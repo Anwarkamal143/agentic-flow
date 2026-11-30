@@ -1,6 +1,6 @@
 # Scope Grants
 
-**Status:** accepted as a design (Phase E grilling, 2026-11-29; summary confirmed by the human directly the same day). Not built: Phase E needs its own go-ahead.
+**Status:** accepted as a design (Phase E grilling, 2026-11-29; summary confirmed by the human directly the same day). Built in slice 4 (ADR-0102).
 
 An agent may find that its Task needs a path its Plan doesn't allow, but an approved Plan never changes and an answer to a Question never grants permission. An approved `scope_change` is therefore recorded as a separate **Scope Grant**, and the Plan stays as it was.
 

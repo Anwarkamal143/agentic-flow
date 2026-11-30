@@ -186,6 +186,7 @@ stateDiagram-v2
     verifying --> blocked
     in_review --> blocked
     blocked --> ready: human decided
+    blocked --> in_review: human retries a review whose hook wasn't confirmed
     running --> ready: Retry after a confirmed crash
     integrated --> [*]
     note right of blocked
@@ -510,6 +511,7 @@ Run commands with `pnpm factory <cmd>` (or `node apps/cli/dist/main.js <cmd>`). 
 | `inbox [--all]` | List open Inbox items (`--all` includes deferred ones) |
 | `inbox show <id>` | Show an item, its version and its options |
 | `inbox decide <id> <option> --expect-version <n> [--comment <t>] [--grant <n>] [--subject <ref>]` | Decide an item |
+| `inbox decide <id> approve_selected --expect-version <n> [--path <p>]… [--sensitive-path <p>]…` | Grant a Task only the chosen paths of its scope request. Each Sensitive Path must be named by itself |
 | `inbox answer <id> --answer [<q>=]<text>… \| --file <answers.json>` | Answer a question, or a cleanup approval (`worktrees=discard`, `pull_request=close`, `remote_branch=delete`; a multi-repo job prefixes each key with the repo, as in `web.pull_request=close`) |
 | `inbox defer <id>` / `undefer <id>` | Hide an item from the default view, or show it again |
 | `logs <job>` | The redacted harness and verification output of a job's attempts |
@@ -563,7 +565,7 @@ The API is served at `http://127.0.0.1:7420/v1`, and every request needs `Author
 | Filesystem | the harness's permission flags, the worktree as the working directory, and the **post-run path gate** | only the worktree and caches mounted |
 | Environment | `env -i` plus an explicit allowlist. `GH_TOKEN`, `GITHUB_TOKEN` and `GH_CONFIG_DIR` are never passed | same |
 | Network | **not enforced** | an egress allowlist, or none |
-| Commands | tool allow-lists and hooks (defense in depth). `gh` is denied to every role | same, plus container limits |
+| Commands | tool allow-lists, and factory hooks that always deny dangerous operations (defense in depth; not tested with the real Claude Code). `gh` is denied to every role | same, plus container limits |
 | What we claim | **"Guardrails; the agent runs as your user"** | "Isolated" |
 
 > Tier 0 is **not a sandbox**. The agent runs as your OS user, and the `gh` login on disk stays readable to it.
