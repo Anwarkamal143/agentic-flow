@@ -1,6 +1,6 @@
 # Phase E, slice 4: Scope Grants and hooks
 
-**Status:** built, waiting for the human's review and merge (#152). Slice 5 doesn't start before that. The go-ahead is for slice 4 only. The agent took it from the user's `/implement #123` on 2026-11-30, after slice 3 was merged; no separate question was asked (PROGRESS, "Human decisions"). Nothing is pushed, no PR is open, and no ticket is closed.
+**Status:** built, waiting for the human's review and merge (#152). Slice 5 doesn't start before that. The go-ahead is for slice 4 only. The agent took it from the user's `/implement #123` on 2026-11-30, after slice 3 was merged; no separate question was asked (PROGRESS, "Human decisions"). PR #188 is open, pushed with the user's approval (2026-11-30). No ticket is closed.
 
 **The hooks haven't been tested with the real Claude Code.** The stand-in CLI follows Claude Code's published hooks reference, as read on 2026-11-30. That doesn't show that the real CLI runs these hooks. They are a guardrail, not isolation. A missing record may be found only after a tool has run, and in Tier 0 the records can be forged.
 
@@ -12,7 +12,7 @@ The user answered this report's first questions directly on 2026-11-30 ("treat t
 2. **Someone else's push to the Integration Branch may use every Task's grants.** ADR-0081 now has this exception. The Integration Task's agent still has only its own grants.
 3. **A secret rebuild (ADR-0089) may skip the overlap check, as a limitation of this slice.** It stays open as spec issue 59. **User story 114 isn't fully met:** its checks are made when a grant is decided, but after a rebuild, two Tasks can write the same path in parallel.
 4. **`chmod +x` on named files is the right reading.** The code allowed more than that, and is fixed (see "After the review").
-5. **Don't push or open the PR yet.** The user decides that directly.
+5. **Don't push or open the PR yet.** Once the rest was done, the user approved both directly (2026-11-30).
 
 ## What was built
 
