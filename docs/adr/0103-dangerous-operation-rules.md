@@ -16,7 +16,7 @@
   - `curl` and `wget` anywhere, and downloads run by other tools;
   - publishing packages, and deploy commands;
   - `gh`, `sudo`, and account or credential commands.
-- **File permissions.** ARCHITECTURE §11 says "permission or credential changes". Adding execute to named files (`chmod +x`, not recursive) is normal work, so it stays allowed. Any other `chmod`, and `chown` and `chgrp`, are denied.
+- **File permissions.** ARCHITECTURE §11 says "permission or credential changes". Adding execute (`chmod +x`) is normal work, so it stays allowed, but only on files named in full, in the Worktree and outside `.git` (the human confirmed this reading). Globs, variables, recursion, other options and paths that lead outside are denied, with links followed as for file tools. A quoted name with glob characters counts as a glob. Any other `chmod`, and `chown` and `chgrp`, are denied.
 - **File tools.** Writes must stay inside the Worktree, and never touch `.git`. Reads and searches can't reach known credential locations, the factory's API token, its database (with SQLite's files beside it) or its run files. A search of a directory that contains one is denied too. Links are followed, and both ways of working out `..` (before and after links) must be allowed. Case is ignored for credential locations.
 - **A denial is recorded and returned to the agent,** which can choose another way. The `harness_run.tool_denied` event has the tool, rule, program and reason, and never the command, which could hold a secret. Denials are recorded when the Harness Run ends. A denial alone never fails the Attempt.
 - **Loading.** The adapter writes a settings file for each Harness Run in its spool and passes it with `--settings`. `--setting-sources ''` still keeps Repository and user settings off.
@@ -25,10 +25,16 @@
 ## Known limitations
 
 - Protected branches are recognized by their usual names, not the Repository's own settings.
+- A relative `chmod` path is read from the Worktree's root. An earlier `cd`, even in the same command, isn't followed.
 - Only commands that name their work are found. A script file, a package script (`npm run release`), another language, an alias, or an unlisted tool isn't. File tools can't read credentials, but a Bash command can.
 - Some harmless commands are denied, such as `git config` reads, `curl` to a local server, or an unusual command that names `git` in its text.
 - Managed (administrator) settings can turn hooks off. Each Harness Run is then refused (ADR-0104).
 - A hook starts a Node process for every tool call.
+
+## Rules versions
+
+- **1:** the first rules. They were never released.
+- **2:** the code review's fixes, and `chmod +x` only on files named in the Worktree.
 
 ## Tests
 

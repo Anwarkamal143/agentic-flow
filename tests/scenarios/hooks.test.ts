@@ -187,7 +187,7 @@ describe('dangerous operations are denied through factory hooks', () => {
       ['Read', 'file.credentials'],
       ['Read', 'file.credentials'],
     ]);
-    expect(denied[0]?.payload).toMatchObject({ role: 'developer', rulesVersion: 1 });
+    expect(denied[0]?.payload).toMatchObject({ role: 'developer', rulesVersion: 2 });
     expect(JSON.stringify(all)).not.toContain(TOKEN);
     const [attempt, ...more] = (await attempts(rt, job.id)).filter((a) => a.cause !== 'merge');
     expect(more).toEqual([]);

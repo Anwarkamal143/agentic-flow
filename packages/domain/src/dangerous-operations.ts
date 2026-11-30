@@ -16,7 +16,7 @@ import {
 } from './shell-commands.js';
 
 /** Raised by every change to the rules; each decision is recorded with it. */
-export const DANGEROUS_OPERATION_RULES_VERSION = 1;
+export const DANGEROUS_OPERATION_RULES_VERSION = 2;
 
 export interface ToolDenial {
   rule: string;
@@ -50,7 +50,7 @@ export function checkToolUse(
   if (tool === 'Bash') {
     const { command } = input;
     return typeof command === 'string'
-      ? checkCommand(command)
+      ? checkCommand(command, context)
       : denial('unparsed', tool, 'This Bash call has no command to check.');
   }
   return checkFileTool(tool, input, context);
@@ -93,6 +93,24 @@ function within(path: string, dir: string): boolean {
   return dir === '/' || path === dir || path.startsWith(`${dir}/`);
 }
 
+/**
+ * What `path` can open. A program may work out `..` before or after the
+ * system follows links, so every one of these must be allowed.
+ */
+function openedPaths(path: string, context: ToolUseContext): string[] {
+  const full = absolute(path, context);
+  return [context.realPath(full), context.realPath(normalized(full))];
+}
+
+/** Why a file can't be changed: it is outside the Worktree, or it is git's own. */
+function changeProblem(path: string, context: ToolUseContext): 'outside' | 'git' | undefined {
+  const real = openedPaths(path, context).map(normalized);
+  if (real.some((p) => !within(p, context.root))) return 'outside';
+  const inGit = (p: string) =>
+    p.slice(context.root.length).toLowerCase().split('/').includes('.git');
+  return real.some(inGit) ? 'git' : undefined;
+}
+
 function checkFileTool(
   tool: string,
   input: Readonly<Record<string, unknown>>,
@@ -102,11 +120,7 @@ function checkFileTool(
     const value = input[key];
     return typeof value === 'string' && value !== '' ? value : undefined;
   };
-  // A program may work out `..` before or after the system follows links. Both must be allowed.
-  const pathsOf = (path: string) => {
-    const full = absolute(path, context);
-    return [context.realPath(full), context.realPath(normalized(full))];
-  };
+  const pathsOf = (path: string) => openedPaths(path, context);
   switch (tool) {
     case 'Write':
     case 'Edit':
@@ -114,15 +128,11 @@ function checkFileTool(
     case 'NotebookEdit': {
       const path = text('file_path') ?? text('notebook_path');
       if (path === undefined) return denial('unparsed', tool, 'This call names no file to check.');
-      const real = pathsOf(path);
-      if (real.some((p) => !within(normalized(p), context.root))) {
+      const problem = changeProblem(path, context);
+      if (problem === 'outside') {
         return denial('file.outside_worktree', tool, 'It writes outside the Worktree.');
       }
-      if (
-        real.some((p) => p.slice(context.root.length).toLowerCase().split('/').includes('.git'))
-      ) {
-        return denial('file.git', tool, "It writes git's own files.");
-      }
+      if (problem === 'git') return denial('file.git', tool, "It writes git's own files.");
       return undefined;
     }
     case 'Read':
@@ -368,9 +378,9 @@ const LISTED_NAME = new RegExp(
 class Unparsed extends Error {}
 
 /** Why a shell command is denied, or `undefined`. Pure. */
-function checkCommand(script: string): ToolDenial | undefined {
+function checkCommand(script: string, context: ToolUseContext): ToolDenial | undefined {
   try {
-    return checkScript(script, 0);
+    return checkScript(script, 0, context);
   } catch (err) {
     if (!(err instanceof ShellParseError) && !(err instanceof Unparsed)) throw err;
     const named = LISTED_NAME.exec(script)?.[1];
@@ -384,13 +394,17 @@ function checkCommand(script: string): ToolDenial | undefined {
   }
 }
 
-function checkScript(script: string, depth: number): ToolDenial | undefined {
+function checkScript(
+  script: string,
+  depth: number,
+  context: ToolUseContext,
+): ToolDenial | undefined {
   if (depth > 20) throw new ShellParseError('too deeply nested');
   // All of it is checked first: a plain denial says more than "can't be checked".
   let unparsed: Unparsed | undefined;
   for (const command of parseShell(script)) {
     try {
-      const found = checkWords(command.words, command, depth);
+      const found = checkWords(command.words, command, depth, context);
       if (found !== undefined) return found;
     } catch (err) {
       if (!(err instanceof Unparsed)) throw err;
@@ -408,6 +422,7 @@ function checkWords(
   all: readonly ShellWord[],
   command: SimpleCommand,
   depth: number,
+  context: ToolUseContext,
 ): ToolDenial | undefined {
   let words = all;
   for (;;) {
@@ -423,7 +438,7 @@ function checkWords(
   if (head.dynamic) throw new Unparsed('its program is only known when it runs');
   const program = (head.text.split('/').at(-1) ?? '').toLowerCase();
 
-  const inner = insideWrapper(program, args, command, depth);
+  const inner = insideWrapper(program, args, command, depth, context);
   if (inner !== undefined) return inner;
   if (INTERPRETERS.has(program)) {
     const source = programOf(command.pipedFrom);
@@ -436,7 +451,7 @@ function checkWords(
     return denial(always[0], program, always[1]);
   }
   if (program === 'git') return checkGit(args);
-  if (program === 'chmod') return checkChmod(args);
+  if (program === 'chmod') return checkChmod(args, context);
   const sql = Object.hasOwn(SQL_CLIENTS, program) ? SQL_CLIENTS[program] : undefined;
   if (sql !== undefined) return checkSqlClient(program, sql, args, command);
   return checkSubcommands(program, args);
@@ -464,12 +479,13 @@ function insideWrapper(
   args: readonly ShellWord[],
   command: SimpleCommand,
   depth: number,
+  context: ToolUseContext,
 ): ToolDenial | undefined {
   const script = (words: readonly ShellWord[]) => {
     if (words.some((w) => w.dynamic)) {
       throw new Unparsed(`the script \`${program}\` runs is only known when it runs`);
     }
-    return checkScript(textOf(words), depth + 1);
+    return checkScript(textOf(words), depth + 1, context);
   };
   if (program === 'eval') return script(args);
   if (program === 'git') {
@@ -477,12 +493,13 @@ function insideWrapper(
     if (verb?.text === 'submodule' && sub?.text === 'foreach') {
       return script(afterOptions(rest, []));
     }
-    if (verb?.text === 'bisect' && sub?.text === 'run') return checkWords(rest, command, depth);
+    if (verb?.text === 'bisect' && sub?.text === 'run')
+      return checkWords(rest, command, depth, context);
     return undefined;
   }
   if (program === 'python' || program === 'python3') {
     const module = args.findIndex((w) => w.text === '-m');
-    return module === -1 ? undefined : checkWords(args.slice(module + 1), command, depth);
+    return module === -1 ? undefined : checkWords(args.slice(module + 1), command, depth, context);
   }
   if (SHELLS.has(program)) return checkShellArguments(args, command, script);
   if (program === 'ssh') return script(afterOptions(args, SSH_VALUES).slice(1));
@@ -490,7 +507,12 @@ function insideWrapper(
     for (const [i, word] of args.entries()) {
       if (!/^(-exec|-execdir|-ok|-okdir|-x|-X|--exec|--exec-batch)$/.test(word.text)) continue;
       const end = args.findIndex((w, n) => n > i && (w.text === ';' || w.text === '+'));
-      const found = checkWords(args.slice(i + 1, end === -1 ? undefined : end), command, depth);
+      const found = checkWords(
+        args.slice(i + 1, end === -1 ? undefined : end),
+        command,
+        depth,
+        context,
+      );
       if (found !== undefined) return found;
     }
     return undefined;
@@ -506,7 +528,7 @@ function insideWrapper(
       return SHELLS.has(name) || Object.hasOwn(WRAPPERS, name) || LISTED.includes(name);
     };
     const start = args.findIndex((w, i) => i > 0 && known(w));
-    return start === -1 ? undefined : checkWords(args.slice(start), command, depth + 1);
+    return start === -1 ? undefined : checkWords(args.slice(start), command, depth + 1, context);
   }
   const runs = Object.hasOwn(RUNNERS, program) ? RUNNERS[program] : undefined;
   if (runs !== undefined) {
@@ -515,7 +537,7 @@ function insideWrapper(
     const found = program === 'npm' ? callOption(rest, script) : undefined;
     if (found !== undefined) return found;
     const from = program === 'corepack' ? [verb, ...rest] : afterOptions(rest, []);
-    return checkWords(from, command, depth);
+    return checkWords(from, command, depth, context);
   }
   if (!Object.hasOwn(WRAPPERS, program)) return undefined;
   const values = WRAPPERS[program] ?? [];
@@ -537,7 +559,7 @@ function insideWrapper(
   // xargs adds words from its input, so the last of them is unknown.
   if (program === 'xargs') rest = [...rest, { text: '', dynamic: true }];
   if (rest.length === 1 && program === 'xargs') return undefined;
-  return checkWords(rest, command, depth);
+  return checkWords(rest, command, depth, context);
 }
 
 /** The script of `npx -c` or `npm exec --call`. */
@@ -683,17 +705,31 @@ function leavesForProtected(args: readonly ShellWord[]): boolean {
   return named.length === 1 && PROTECTED.test(named[0]?.text ?? '');
 }
 
-/** Adding execute to named files is normal work; any other mode change is denied. */
-function checkChmod(args: readonly ShellWord[]): ToolDenial | undefined {
-  const [mode] = args;
-  const recursive = args.some((w) => /^-[a-zA-Z]*R|^--recursive/.test(w.text));
-  if (mode !== undefined && !recursive && /^[ugoa]*\+x$/.test(mode.text) && !mode.dynamic) {
+/**
+ * Adding execute to named files in the Worktree is normal work. Any other mode
+ * change is denied, and so is any file the shell or the system would choose.
+ */
+function checkChmod(args: readonly ShellWord[], context: ToolUseContext): ToolDenial | undefined {
+  const [mode, ...rest] = args;
+  // Only options that don't change which files are changed, or how.
+  const files = rest.filter((w) => w.dynamic || !/^(?:--|-[vfc]+)$/.test(w.text));
+  const named = (w: ShellWord) =>
+    !w.dynamic &&
+    // Quotes aren't kept, so a name with glob characters counts as a glob. `~name` is a home.
+    !/^-|^~|[*?[\]{}]/.test(w.text) &&
+    changeProblem(w.text, context) === undefined;
+  if (
+    mode?.dynamic === false &&
+    /^[ugoa]*\+x$/.test(mode.text) &&
+    files.length > 0 &&
+    files.every(named)
+  ) {
     return undefined;
   }
   return denial(
     'access.change',
     'chmod',
-    'It changes file permissions. Only adding execute (`chmod +x <file>`) is allowed.',
+    'It changes file permissions. Only adding execute to files in the Worktree, each named in full, is allowed (`chmod +x scripts/run.sh`): no globs, variables or recursion.',
   );
 }
 

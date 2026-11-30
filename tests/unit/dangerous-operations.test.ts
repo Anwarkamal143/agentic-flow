@@ -112,6 +112,44 @@ describe('what stays allowed', () => {
   });
 });
 
+describe('chmod +x', () => {
+  it.each([
+    'chmod +x scripts/run.sh',
+    'chmod u+x a.sh ./b.sh',
+    'chmod +x -v -- scripts/run.sh',
+    'chmod +x /work/scripts/run.sh',
+    'chmod +x "scripts/my script.sh"',
+    `sh -c 'chmod +x scripts/run.sh'`,
+  ])('is allowed on files named in the Worktree: %s', (command) => {
+    expect(rule(command)).toBeUndefined();
+  });
+
+  it.each([
+    'chmod +x *',
+    'chmod +x scripts/*.sh',
+    'chmod +x scripts/run.sh tool?',
+    'chmod +x {a,b}.sh',
+    'chmod +x "$F"',
+    'chmod +x scripts/run.sh $MORE',
+    'chmod +x dir/$F',
+    'chmod +x $(git ls-files)',
+    'chmod +x',
+    'chmod +x --reference=other a.sh',
+    'git ls-files | xargs chmod +x',
+    'find . -name a -exec chmod +x {} \\;',
+    'chmod +x /etc/foo',
+    'chmod +x ../other/run.sh',
+    'chmod +x scripts/run.sh /etc/foo',
+    'chmod +x ~/bin/tool',
+    'chmod +x ~root/tool',
+    'chmod +x out/tool',
+    'chmod +x .git/hooks/pre-commit',
+    `sh -c 'chmod +x /etc/foo'`,
+  ])('is denied on anything else: %s', (command) => {
+    expect(rule(command)).toBe('access.change');
+  });
+});
+
 describe('compound commands and wrappers', () => {
   it.each([
     'cd src && git push',

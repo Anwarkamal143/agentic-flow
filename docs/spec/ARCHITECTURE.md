@@ -437,7 +437,7 @@ Independence means:
 | Untrusted repo setup scripts | **Refused** (needs a human override per repo) | Dockerfiles never; lifecycle scripts only if a human turns them on for the Repository (audited, frozen per Job) |
 | What we claim | "Guardrails; the agent runs as your user" | "Isolated" |
 
-The UI always shows the tier of every running attempt. [Phase E] `securityTier` is frozen per Job, lower levels can only make it stricter, and a Job that needs Tier 1 never falls back to Tier 0. Dangerous-operation policy (**always denied to agents**, with no Approval; a guardrail, ADR-0086): force-push, protected-branch writes, `git reset --hard` and `git clean` (everywhere), destructive SQL (`DROP`, `TRUNCATE`, an unscoped `DELETE`), `curl|sh`, package publishing, permission or credential changes (`chmod +x` on named files is allowed), and production deploys. A hook checks each Claude Code tool call, and a Harness Run whose hook can't be confirmed is never accepted (ADR-0103, ADR-0104).
+The UI always shows the tier of every running attempt. [Phase E] `securityTier` is frozen per Job, lower levels can only make it stricter, and a Job that needs Tier 1 never falls back to Tier 0. Dangerous-operation policy (**always denied to agents**, with no Approval; a guardrail, ADR-0086): force-push, protected-branch writes, `git reset --hard` and `git clean` (everywhere), destructive SQL (`DROP`, `TRUNCATE`, an unscoped `DELETE`), `curl|sh`, package publishing, permission or credential changes (only `chmod +x` on files named in the Worktree is allowed), and production deploys. A hook checks each Claude Code tool call, and a Harness Run whose hook can't be confirmed is never accepted (ADR-0103, ADR-0104).
 
 ## 12. Scheduler [MVP basic; v1 fairness]
 
