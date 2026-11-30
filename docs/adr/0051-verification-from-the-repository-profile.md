@@ -1,6 +1,6 @@
 # Verification commands come from the Repository Profile
 
-> **Phase E design (2026-11-29, not built):** Widening a Sensitive Path through `scope_change` is designed in ADR-0081.
+> **Phase E slice 4:** A human can grant a Sensitive Path through `scope_change` (ADR-0081, ADR-0102).
 
 **Status:** accepted (Phase D design grilling, Q11, Q12, Q20, Q21, Q32, Q35; resolves spec issue 44; confirmed by the human 2026-11-17).
 

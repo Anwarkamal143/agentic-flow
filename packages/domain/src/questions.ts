@@ -18,11 +18,15 @@ import type { Blocker } from './rework.js';
 export const InboxQuestionSchema = z.object({
   /**
    * `q1`, `q2`, … in the Task Result's order; `scope` for a scope change
-   * request; `worktrees`, `pull_request`, `remote_branch` on a cleanup item,
+   * request from before Scope Grants; `worktrees`, `pull_request`, `remote_branch` on a cleanup item,
    * `<repo>.<question>` when its Job has several Repositories (ADR-0069).
    */
   id: z.string(),
-  /** `clarification`: a proposal Stage's question for a human (ADR-0071). */
+  /**
+   * `clarification`: a proposal Stage's question for a human (ADR-0071).
+   * `scope_change_request`: one from before Scope Grants. It stays a Question
+   * and grants nothing (ADR-0081).
+   */
   source: z.enum(['question', 'scope_change_request', 'cleanup', 'clarification']),
   text: z.string(),
   /** The agent's proposed answers; a human may also answer in free text. */
@@ -109,11 +113,12 @@ export function questionProtocolIssues(result: TaskResult): RuleIssue[] {
 }
 
 /**
- * The Task Result's questions as the factory keeps them: every question in
- * order (`q1`…), then the scope change request (`scope`), each agent-proposed.
+ * The Task Result's questions as the factory keeps them, in order (`q1`…),
+ * each agent-proposed. A scope request is none of them: it opens its own
+ * Approval (ADR-0081).
  */
 export function inboxQuestionsOf(result: TaskResult): InboxQuestion[] {
-  const questions: InboxQuestion[] = (result.questions ?? []).map((q, i) => {
+  return (result.questions ?? []).map((q, i) => {
     const options = q.options ?? [];
     return {
       id: `q${String(i + 1)}`,
@@ -127,20 +132,6 @@ export function inboxQuestionsOf(result: TaskResult): InboxQuestion[] {
       paths: [],
     };
   });
-  const scope = result.scopeChangeRequest;
-  if (scope !== undefined) {
-    questions.push({
-      id: 'scope',
-      source: 'scope_change_request',
-      text: `The developer asks to change paths outside its scope (${scope.paths.join(', ') || 'none named'}): ${scope.reason}. The scope never changes mid-Plan: answer with guidance that works within it.`,
-      options: [],
-      recommended: null,
-      blocking: true,
-      agentProposed: true,
-      paths: scope.paths,
-    });
-  }
-  return questions;
 }
 
 export interface AnswerRefusal {

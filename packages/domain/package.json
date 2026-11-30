@@ -11,6 +11,10 @@
     "./event-log": {
       "types": "./dist/event-log.d.ts",
       "default": "./dist/event-log.js"
+    },
+    "./dangerous-operations": {
+      "types": "./dist/dangerous-operations.d.ts",
+      "default": "./dist/dangerous-operations.js"
     }
   },
   "dependencies": {

@@ -4,8 +4,14 @@
  * Run's output and events are redacted before the runtime reads them. The
  * stores redact again on write; this keeps secrets out of memory too.
  */
-import type { Redactor } from '@factory/domain';
-import type { AgentHarness, HarnessEvent, HarnessRun, HarnessStartInput } from './index.js';
+import { redactJson, type Redactor } from '@factory/domain';
+import type {
+  HookReport,
+  AgentHarness,
+  HarnessEvent,
+  HarnessRun,
+  HarnessStartInput,
+} from './index.js';
 
 export function redactingHarness(inner: AgentHarness, redact: Redactor): AgentHarness {
   const wrap = (run: HarnessRun): HarnessRun => ({
@@ -14,7 +20,11 @@ export function redactingHarness(inner: AgentHarness, redact: Redactor): AgentHa
     ...(run.pid === undefined ? {} : { pid: run.pid }),
     ...(run.process === undefined ? {} : { process: run.process }),
     events: redactEvents(run.events, redact),
-    result: run.result.then((r) => ({ ...r, output: redact(r.output) })),
+    result: run.result.then((r) => ({
+      ...r,
+      output: redact(r.output),
+      ...(r.hooks === undefined ? {} : { hooks: redactJson(r.hooks, redact) as HookReport }),
+    })),
     cancel: () => run.cancel(),
   });
   const input = (i: HarnessStartInput): HarnessStartInput => ({ ...i, prompt: redact(i.prompt) });
@@ -49,6 +59,7 @@ async function* redactEvents(
   for await (const e of events) {
     if (e.kind === 'text') yield { kind: 'text', text: redact(e.text) };
     else if (e.kind === 'progress') yield { kind: 'progress', message: redact(e.message) };
+    else if (e.kind === 'hook_unconfirmed') yield { ...e, problem: redact(e.problem) };
     else yield e;
   }
 }

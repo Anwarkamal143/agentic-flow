@@ -15,6 +15,8 @@ import { isAbsolute } from 'node:path';
 import {
   API_KEY_EXPOSURE,
   factoryGlobalConcurrency,
+  HOOK_GUARDRAIL_NOTE,
+  HOOK_UNTESTED_NOTE,
   staleBootstrapKeys,
   type Billing,
   type FactoryLevel,
@@ -182,11 +184,14 @@ export async function runDoctor(
       claude.status = 'failed';
       claude.fix = `${probe.problems.join('; ')}. Update Claude Code (\`claude update\`) or pin a version the factory supports.`;
     }
-    if (probe.unverifiedFlags.length > 0) {
-      claude.notes = [
-        `${probe.unverifiedFlags.join(', ')} not listed in --help, so not verified; a Run the CLI rejects it for fails with the CLI's reason`,
-      ];
-    }
+    claude.notes = [
+      ...(probe.unverifiedFlags.length === 0
+        ? []
+        : [
+            `${probe.unverifiedFlags.join(', ')} not listed in --help, so not verified; a Run the CLI rejects it for fails with the CLI's reason`,
+          ]),
+      `hooks: ${HOOK_GUARDRAIL_NOTE}. ${HOOK_UNTESTED_NOTE}`,
+    ];
     credentials.push({
       id: 'claude_login',
       name: 'Claude Code login',

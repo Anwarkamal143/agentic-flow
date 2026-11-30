@@ -327,54 +327,6 @@ describe('a developer that asks pauses durably, and an answer continues the Task
     expect(await inbox(again)).toEqual([]);
   });
 
-  it('a scope change request becomes the same kind of Question, answered with guidance; the globs never change', async () => {
-    const scopeAsk = {
-      steps: [],
-      result: {
-        status: 'needs_decision',
-        summary: 'I need package.json.',
-        commits: [],
-        criteria: [],
-        scopeChangeRequest: { paths: ['package.json'], reason: 'add a test script' },
-      },
-    };
-    const { rt, repo } = await runtimeWith([scopeAsk, validTaskResponse()]);
-
-    const job = await startJob(rt, repo.id);
-    expect(job.status).toBe('waiting_human');
-    const question = await onlyQuestion(rt);
-    expect(question.questions).toEqual([
-      expect.objectContaining({
-        id: 'scope',
-        source: 'scope_change_request',
-        blocking: true,
-        paths: ['package.json'],
-        agentProposed: true,
-      }),
-    ]);
-
-    const res = await post(rt, `/v1/inbox/${question.id}/answer`, {
-      expectedVersion: question.version,
-      subjectRef: question.subjectRef,
-      answers: [{ questionId: 'scope', text: 'Leave package.json alone; use the grep check.' }],
-    });
-    expect(res.status, await res.clone().text()).toBe(200);
-
-    const done = await waitForJob(rt, job.id, settled, 30_000);
-    expect(done.status).toBe('completed');
-    const [first, second] = await attempts(rt, job.id);
-    expect(second?.cause).toBe('answer');
-    expect(second?.packet.scope).toEqual(first?.packet.scope);
-    expect(second?.packet.scope.writable).not.toContain('package.json');
-    expect(second?.packet.context.answers).toEqual([
-      expect.objectContaining({
-        questionId: 'scope',
-        source: 'scope_change_request',
-        answer: 'Leave package.json alone; use the grep check.',
-      }),
-    ]);
-  });
-
   it('a question item is answered, never decided, and a refused answer changes nothing', async () => {
     const { rt, repo } = await runtimeWith([asks()]);
     const job = await startJob(rt, repo.id);

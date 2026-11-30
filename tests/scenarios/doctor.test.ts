@@ -21,7 +21,7 @@ const TOOLS = {
   ),
   // Lists every flag the Claude Code adapter passes, so it counts as usable (ADR-0013); no login.
   claude: versionTool(
-    '2.1.4 (Claude Code)',
+    '2.1.332 (Claude Code)',
     `if [ "$1" = "--help" ]; then\n  printf '%s\\n' ${CLAUDE_CODE_FLAGS.map((f) => `'  ${f} <value>'`).join(' ')}\n  exit 0\nfi\nexit 1`,
   ),
 };
@@ -37,7 +37,7 @@ describe('factory doctor', () => {
     expect(res.stdout).toMatch(/Node\.js +22\.14\.0/);
     expect(res.stdout).toMatch(/git +2\.47\.1/);
     expect(res.stdout).toMatch(/GitHub CLI +2\.63\.2/);
-    expect(res.stdout).toMatch(/Claude Code +2\.1\.4/);
+    expect(res.stdout).toMatch(/Claude Code +2\.1\.332/);
   });
 
   it('reports a tool missing from PATH and still exits cleanly', async () => {

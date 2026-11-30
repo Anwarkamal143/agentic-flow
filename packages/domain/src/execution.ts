@@ -12,6 +12,12 @@ import { AttemptFindingSchema } from './findings.js';
 import { RiskSchema, RuleIssueSchema, TaskRoleSchema } from './proposals.js';
 import { AnsweredQuestionSchema, InboxQuestionSchema } from './questions.js';
 import { GrantGuidanceSchema } from './blocker-approvals.js';
+import {
+  GrantedPathsSchema,
+  ScopeDecisionSchema,
+  ScopeExceptionSchema,
+  ScopeRequestSchema,
+} from './scope-grants.js';
 import { PullRequestStateSchema } from './pull-request.js';
 import { PrFeedbackEntrySchema } from './pr-feedback.js';
 import { BlockerReasonSchema } from './rework.js';
@@ -68,7 +74,8 @@ export const TASK_TRANSITIONS: Readonly<Record<TaskState, readonly TaskState[]>>
   // `→ changes_requested`: feedback on the open PR sends the approved Integration Task back
   // for Rework on the Integration Branch (#60, ADR-0039); the runtime allows it for that Task only.
   approved: ['integrated', 'changes_requested', 'pending', 'ready', 'cancelled'],
-  blocked: ['ready', 'pending', 'cancelled'],
+  // `→ in_review`: a human retries only a review whose hook couldn't be confirmed (ADR-0104).
+  blocked: ['ready', 'in_review', 'pending', 'cancelled'],
   integrated: [],
   failed: [],
   cancelled: [],
@@ -129,6 +136,8 @@ export type AttemptState = z.infer<typeof AttemptStateSchema>;
  * `account_unavailable` (its login or credit): the developer Harness Run met
  * that limit, and its work is kept (state `interrupted`, ADR-0094).
  * `budget_stopped`: the same, after a Budget's hard limit stopped it (ADR-0095).
+ * `hook_unconfirmed`: the developer Harness Run's hook couldn't be confirmed, so
+ * nothing it said is accepted. Its work is kept, and a human decides (ADR-0104).
  */
 export const AttemptExitReasonSchema = z.enum([
   'completed',
@@ -149,6 +158,7 @@ export const AttemptExitReasonSchema = z.enum([
   'rate_limited',
   'account_unavailable',
   'budget_stopped',
+  'hook_unconfirmed',
 ]);
 export type AttemptExitReason = z.infer<typeof AttemptExitReasonSchema>;
 
@@ -324,9 +334,10 @@ export const TaskPacketSchema = z.object({
    * refused at plan validation, so every entry's `command` names a profile
    * command; only a Task of a Plan accepted before #104 may still carry free
    * shell, its `run` then the same string. `4` (#105): `context.upstream`,
-   * the approved Tasks of other Repositories it depends on.
+   * the approved Tasks of other Repositories it depends on. `5` (#147):
+   * `scope.granted` and `context.scopeDecisions`.
    */
-  packetVersion: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
+  packetVersion: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4), z.literal(5)]),
   job: z.object({ id: z.string(), title: z.string(), objective: z.string() }),
   task: z.object({
     id: z.string(),
@@ -348,6 +359,11 @@ export const TaskPacketSchema = z.object({
     writable: z.array(z.string()),
     forbidden: z.array(z.string()),
     readHints: z.array(z.string()),
+    /**
+     * What this Task's Scope Grants add (ADR-0081). `writable` and `forbidden`
+     * stay the Plan's. Packets before version 5 have none.
+     */
+    granted: GrantedPathsSchema.default({ paths: [], sensitivePaths: [] }),
   }),
   acceptance: z.array(z.object({ code: z.string(), text: z.string(), mandatory: z.boolean() })),
   verification: z.array(
@@ -377,6 +393,8 @@ export const TaskPacketSchema = z.object({
      * answer (ADR-0023). Guidance only: an answer never changes the scope.
      */
     answers: z.array(AnsweredQuestionSchema).default([]),
+    /** Every scope request an earlier Attempt of the Task made, as a human decided it (ADR-0081). */
+    scopeDecisions: z.array(ScopeDecisionSchema).default([]),
     /**
      * Guidance a human gave with a grant of more Attempts (ADR-0026), every
      * grant so far on the Task. Guidance only: it never changes the scope.
@@ -625,6 +643,10 @@ export const AttemptSchema = z.object({
    * open under `done`.
    */
   questions: z.array(InboxQuestionSchema),
+  /** The paths its Task Result asked for (agent output, redacted): never a permission by itself. */
+  scopeRequest: ScopeRequestSchema.nullable(),
+  /** The Sensitive Paths the path Gate let through, each with its Scope Grant (ADR-0081). */
+  scopeExceptions: z.array(ScopeExceptionSchema),
   /** The Findings raised against it, by the factory's Gates and by its review. */
   findings: z.array(AttemptFindingSchema),
   usage: UsageSchema.nullable(),

@@ -10,6 +10,7 @@
  */
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { CLAUDE_CODE_FLAGS } from '@factory/harness';
 import { describe, expect, it } from 'vitest';
 import { json, post } from '../support/api.js';
 import { startDashboard, type RunningDashboard } from '../support/dashboard.js';
@@ -24,16 +25,18 @@ import {
 } from '../support/factory.js';
 
 /** Claude Code with every flag the adapter needs (ADR-0013); `auth` is the `auth status` body. */
-function claudeCode(auth: string): string {
+function claudeCode(auth: string, version = '2.1.332'): string {
   return versionTool(
-    '2.1.4 (Claude Code)',
-    `if [ "$1" = "--help" ]; then\n  printf '  %s <value>\\n' --print --output-format --verbose --session-id --permission-mode --permission-prompts --tools --allowed-tools --disallowed-tools --setting-sources --strict-mcp-config --disable-slash-commands --model\n  exit 0\nfi\nif [ "$1" = "auth" ]; then\n${auth}\nfi\nexit 1`,
+    `${version} (Claude Code)`,
+    `if [ "$1" = "--help" ]; then\n  printf '  %s <value>\\n' ${CLAUDE_CODE_FLAGS.join(' ')}\n  exit 0\nfi\nif [ "$1" = "auth" ]; then\n${auth}\nfi\nexit 1`,
   );
 }
 const LOGGED_IN = claudeCode('exit 0');
 const LOGGED_OUT = claudeCode('exit 1');
 /** `claude auth status` killed before an exit code: the login can't be detected safely. */
 const LOGIN_UNDETECTABLE = claudeCode('kill -9 $$');
+/** Every flag and a login, but a hook that fails would let its tool call go ahead (ADR-0103). */
+const TOO_OLD = claudeCode('exit 0', '2.1.294');
 /** Found on PATH, but `--version` prints no version: not usable. */
 const BROKEN_CLAUDE = 'exit 1';
 
@@ -145,7 +148,7 @@ describe('the onboarding wizard', () => {
     expect(basics).toContain('Basics');
     expect(basics).toContain(rt.home.dir);
     expect((await next(dash, rt, 'basics')).location).toBe('/setup/harnesses');
-    expect(text(await dash.html('/setup/harnesses'))).toContain('Claude Code 2.1.4');
+    expect(text(await dash.html('/setup/harnesses'))).toContain('Claude Code 2.1.332');
     expect((await next(dash, rt, 'harnesses')).location).toBe('/setup/github');
     const github = text(await dash.html('/setup/github'));
     expect(github).toContain('GitHub is optional');
@@ -357,6 +360,23 @@ describe('the onboarding wizard', () => {
     expect(text(finish.body)).toContain("setup can't finish while a mandatory check fails");
     expect(text(finish.body)).toContain('Claude Code');
     expect(await onboarding(rt)).toMatchObject({ lastCompleted: 'concurrency', finished: false });
+  });
+
+  it('can’t finish with a Claude Code whose hooks fail open, and finishes with the next version', async () => {
+    const steps = ['basics', 'harnesses', 'github', 'project', 'preset', 'concurrency'];
+    const old = await runtimeWith(TOO_OLD);
+    await registerRepository(old);
+    await completeSteps(old, steps);
+    const dash = await startDashboard(old.home);
+    expect(await dash.html('/setup/verification')).toMatch(/<button[^>]* disabled=""[^>]*>Finish/);
+    expect(await cli(old, ['doctor'])).toContain('2.1.295 or later');
+    expect(await onboarding(old)).toMatchObject({ finished: false });
+
+    // Only the version differs.
+    expect(await old.stop()).toBe(0);
+    const rt = await runtimeWith(claudeCode('exit 0', '2.1.295'), old.home);
+    expect((await next(dash, rt, 'verification')).location).toBe('/setup');
+    expect(await onboarding(rt)).toMatchObject({ finished: true });
   });
 
   it('finishes with a warning when the login cannot be detected safely', async () => {

@@ -35,6 +35,10 @@ export interface StubInvocation {
   /** The prompt the Run read on stdin. */
   prompt: string;
   child?: number;
+  /** Set for a tool call's line instead: why its hooks denied it, or `null`. */
+  event?: 'tool';
+  tool?: string;
+  denied?: string | null;
 }
 
 export interface ClaudeStub {
@@ -42,6 +46,8 @@ export interface ClaudeStub {
   readonly command: string;
   readonly dir: string;
   invocations(): StubInvocation[];
+  /** Each tool call, and why its hooks denied it (`null`: it ran). */
+  toolCalls(): { role: string; n: number; tool: string; denied: string | null }[];
 }
 
 /** The valid Fake script's responses, by the Role each Stage asks for. */
@@ -82,16 +88,21 @@ export function claudeStub(scenario: StubScenario = {}): ClaudeStub {
     `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(STUB)} ${JSON.stringify(scenarioPath)} "$@"\n`,
   );
   chmodSync(command, 0o755);
+  const lines = () =>
+    existsSync(record)
+      ? readFileSync(record, 'utf8')
+          .split('\n')
+          .filter((l) => l !== '')
+          .map((l) => JSON.parse(l) as StubInvocation)
+      : [];
   return {
     command,
     dir,
-    invocations: () =>
-      existsSync(record)
-        ? readFileSync(record, 'utf8')
-            .split('\n')
-            .filter((l) => l !== '')
-            .map((l) => JSON.parse(l) as StubInvocation)
-        : [],
+    invocations: () => lines().filter((l) => l.event === undefined),
+    toolCalls: () =>
+      lines()
+        .filter((l) => l.event === 'tool')
+        .map((l) => ({ role: l.role, n: l.n, tool: l.tool ?? '', denied: l.denied ?? null })),
   };
 }
 

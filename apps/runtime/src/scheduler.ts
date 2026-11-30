@@ -40,9 +40,10 @@ import { and, eq, inArray } from 'drizzle-orm';
 import { z } from 'zod';
 import { claimNextProposalStage, resumeProposalSlot } from './claim.js';
 import type { ArtifactStore } from './artifacts.js';
-import { changeJob, readJobState, stepTask, type JobState } from './engine.js';
+import { changeJob, changeJobIn, readJobState, stepTask, type JobState } from './engine.js';
 import { parseWait, releasePlace, stagePlace } from './harness-admission.js';
-import type { HarnessRuns } from './harness-runs.js';
+import { unheldHook, type HarnessRuns, type HookExit } from './harness-runs.js';
+import { holdStage } from './hook-holds.js';
 import { newId } from './ids.js';
 import { PassLoop } from './pass-loop.js';
 import {
@@ -157,12 +158,28 @@ export class StageScheduler {
         ),
       )
       .all()
-      .map((r) => r.id);
+      .map((r) => r.id)
+      .filter((id) => !this.holdUnheld(id));
     // A resumed Stage keeps its Job in flight: its Project slot passes to this runtime.
     for (const id of this.orphans) {
       resumeProposalSlot(this.opts.db, this.stageRun(id).jobId, this.opts.holder);
     }
     this.loop.start();
+  }
+
+  /** Whether a crash came between an unconfirmed hook and its Stage's wait. It waits now. */
+  private holdUnheld(stageRunId: string): boolean {
+    const unheld = unheldHook(this.opts.db, { stageRunId });
+    const run = this.stageRun(stageRunId);
+    if (unheld === undefined) return false;
+    this.opts.db.transaction(
+      (tx) => {
+        this.hold(tx, run, unheld.exit, unheld.wait);
+      },
+      { behavior: 'immediate' },
+    );
+    this.opts.onCommit();
+    return true;
   }
 
   /** Asks for a scheduling pass soon. Call after committing a state change. */
@@ -437,6 +454,14 @@ export class StageScheduler {
           respec,
         ),
       record: (tx, result, judged) => {
+        if (result.exit.kind === 'hook_unconfirmed') {
+          // Held with its end, so no crash can come before it. Not if its Job was cancelled.
+          const { exit } = result;
+          if (this.stageRun(run.id).state !== 'running') return { outcome: 'hook_unconfirmed' };
+          const wait: HarnessWaitState = { role: stage.role, run: input.n, rejected };
+          this.hold(tx, run, exit, wait);
+          return { outcome: 'hook_unconfirmed' };
+        }
         if (outsideExitReason(result.exit) !== undefined) {
           // Saved with its end, so a crash now still repeats only this Harness Run.
           const wait: HarnessWaitState = { role: stage.role, run: input.n, rejected };
@@ -455,6 +480,15 @@ export class StageScheduler {
     if (outsideExitReason(result.exit) === undefined) return outcome;
     const reasons = this.opts.harnessRuns.waitReasons({ jobId: run.jobId, stageRunId: run.id });
     return { kind: 'waiting', reasons };
+  }
+
+  /** Its Harness Run's hook couldn't be confirmed: a human decides (ADR-0104). */
+  private hold(tx: Tx, run: StageRunRow, exit: HookExit, wait: HarnessWaitState): void {
+    const op = { jobId: run.jobId, expectedVersion: 'current' as const, actor: ACTOR };
+    changeJobIn(tx, op, (inner, state, step) => {
+      const current = requireStageRun(state, run.id, 'running');
+      holdStage(inner, step, { run: current, exit, wait, actor: ACTOR });
+    });
   }
 
   /** The Stage's next Harness Run can't start yet: it is queued again, at that Harness Run (ADR-0093). */

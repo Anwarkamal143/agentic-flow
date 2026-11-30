@@ -2,6 +2,7 @@ import type {
   GitHubState,
   AcceptanceCriterion,
   Approval,
+  GrantedPaths,
   Artifact,
   Attempt,
   DeliveryReport,
@@ -526,6 +527,9 @@ function writePlan(criteria: AcceptanceCriterion[], tasks: Task[]): void {
             : ''),
         `    writable:  ${t.scope.writable.join(', ')}`,
         `    forbidden: ${t.scope.forbidden.join(', ') || '(none)'}`,
+        ...t.scopeGrants.map(
+          (g) => `    granted:   ${grantedText(g)} (by ${g.grantedBy}, ${g.approvalId})`,
+        ),
         `    verify:    ${t.verification.map((v) => `${v.key}: ${[v.command, ...(v.args ?? [])].join(' ')}`).join('; ')}`,
       );
       if (t.dependsOn.length > 0) lines.push(`    after:     ${t.dependsOn.join(', ')}`);
@@ -538,6 +542,13 @@ function writePlan(criteria: AcceptanceCriterion[], tasks: Task[]): void {
     }
   }
   if (lines.length > 0) process.stdout.write(lines.join('\n') + '\n');
+}
+
+/** A Scope Grant's paths, the Sensitive ones marked. */
+export function grantedText(granted: GrantedPaths): string {
+  return [...granted.paths, ...granted.sensitivePaths.map((p) => `${p} (Sensitive Path)`)].join(
+    ', ',
+  );
 }
 
 /** Usage with its honest tags: `usage 1200 in / 80 out tokens (actual), cost unknown/subscription`. */
@@ -598,6 +609,11 @@ function writeAttempts(
     for (const c of a.droppedCommits) {
       lines.push(
         `    dropped:   ${c.sha.slice(0, 12)} by ${oneLine(c.author)}: ${oneLine(c.subject)} (an adopted rewrite dropped it)`,
+      );
+    }
+    for (const e of a.scopeExceptions) {
+      lines.push(
+        `    exception: ${e.path} is a Sensitive Path (${e.forbiddenBy}), allowed by Scope Grant ${e.grantId}`,
       );
     }
     for (const r of a.setupRuns) {

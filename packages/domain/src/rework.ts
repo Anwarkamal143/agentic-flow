@@ -6,6 +6,7 @@ import picomatch from 'picomatch';
 import { z } from 'zod';
 import type { AttemptCause, AttemptExitReason } from './execution.js';
 import type { FaultOrigin } from './findings.js';
+import { grantOf, type ScopeException, type ScopeGrantRules } from './scope-grants.js';
 
 // ---- The path-scope Gate (ARCHITECTURE §7 step 3) -------------------------------
 
@@ -29,12 +30,15 @@ export interface PathScopeViolation {
  * Checks every changed path against the Task's scope: it must match a
  * `writable` glob and no `forbidden` glob. A path that is both is reported as
  * forbidden only. Globs match the whole path, case-sensitively, and match
- * dotfiles like any other path. Pure.
+ * dotfiles like any other path. A Scope Grant adds its own paths; only one
+ * that names a Sensitive Path exactly lets it past `forbidden`, and each such
+ * exception is returned (ADR-0081). Pure.
  */
-export function checkPathScope(
+export function evaluatePathScope(
   changes: readonly PathChange[],
   scope: { writable: readonly string[]; forbidden: readonly string[] },
-): PathScopeViolation[] {
+  rules: ScopeGrantRules = { grants: [], sensitive: [] },
+): { violations: PathScopeViolation[]; exceptions: ScopeException[] } {
   const matcher = (glob: string) => ({ glob, test: picomatch(glob, { dot: true }) });
   const writable = scope.writable.map(matcher);
   const forbidden = scope.forbidden.map(matcher);
@@ -43,10 +47,23 @@ export function checkPathScope(
   const paths = [...byPath.keys()].sort();
   const describe = (path: string) => [...new Set(byPath.get(path))].join(', ');
 
+  const exceptions: ScopeException[] = [];
+  const forbiddenHits: { path: string; glob: string }[] = [];
+  const outside: string[] = [];
+  for (const path of paths) {
+    const forbiddenBy = forbidden.find((m) => m.test(path))?.glob;
+    if (forbiddenBy === undefined && writable.some((m) => m.test(path))) continue;
+    const grant = grantOf(path, rules);
+    if (grant?.sensitive !== undefined) {
+      exceptions.push({ path, forbiddenBy: grant.sensitive, grantId: grant.grantId });
+    } else if (forbiddenBy !== undefined) {
+      forbiddenHits.push({ path, glob: forbiddenBy });
+    } else if (grant === undefined) {
+      outside.push(path);
+    }
+  }
+
   const violations: PathScopeViolation[] = [];
-  const forbiddenHits = paths
-    .map((path) => ({ path, glob: forbidden.find((m) => m.test(path))?.glob }))
-    .filter((h): h is { path: string; glob: string } => h.glob !== undefined);
   if (forbiddenHits.length > 0) {
     violations.push({
       rule: 'scope.forbidden',
@@ -56,9 +73,6 @@ export function checkPathScope(
         .join(', ')}`,
     });
   }
-  const outside = paths.filter(
-    (path) => !forbiddenHits.some((h) => h.path === path) && !writable.some((m) => m.test(path)),
-  );
   if (outside.length > 0) {
     violations.push({
       rule: 'scope.outside_writable',
@@ -68,7 +82,7 @@ export function checkPathScope(
         .join(', ')}`,
     });
   }
-  return violations;
+  return { violations, exceptions };
 }
 
 // ---- Blockers and Rework routing (ARCHITECTURE §4.3, §4.6) ------------------------
@@ -176,6 +190,11 @@ export const BlockerReasonSchema = z.enum([
   'secret_exposed',
   /** The secret scan couldn't finish, so nothing passes it (ADR-0088). */
   'secret_scan_failed',
+  /**
+   * A Harness Run's hook couldn't be confirmed, so nothing it said is accepted
+   * (ADR-0104). Held by its Task, or by a proposal Stage's Stage Run.
+   */
+  'hook_unconfirmed',
 ]);
 
 /**

@@ -185,6 +185,8 @@ Commands:
   inbox decide <id> <option> --expect-version <n> [--subject <ref>] [--comment <text>] [--grant <n>]
                [--amount <n>]   (a Budget's authorize only: how many more tokens or dollars)
                [--head <task>=<sha|none>]...   (rebuild only: every head 'inbox show' lists)
+               [--path <path>]... [--sensitive-path <path>]...   (approve_selected only, for a scope
+                                  request; each Sensitive Path must be named by itself)
                                   Decide an item (a stale version or subject is refused)
   inbox answer <id> (--answer [<q>=]<text>... | --file <answers.json>) [--expect-version <n>]
                                   Answer a Question (an option or free text per question);
@@ -801,6 +803,8 @@ function inbox(argv: string[]): Promise<number> | number {
       grant: { type: 'string' },
       amount: { type: 'string' },
       head: { type: 'string', multiple: true },
+      path: { type: 'string', multiple: true },
+      'sensitive-path': { type: 'string', multiple: true },
       answer: { type: 'string', multiple: true },
       file: { type: 'string' },
     },
@@ -870,6 +874,8 @@ function inbox(argv: string[]): Promise<number> | number {
       );
       return inboxDecide(id, option, {
         heads: values.head === undefined ? undefined : heads,
+        paths: values.path,
+        sensitivePaths: values['sensitive-path'],
         expectVersion: version,
         subject: values.subject,
         comment: values.comment,

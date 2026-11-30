@@ -29,7 +29,7 @@ const TOOLS = {
   git: versionTool('git version 2.47.1'),
   gh: versionTool('gh version 2.63.2'),
   claude: versionTool(
-    '2.1.4 (Claude Code)',
+    '2.1.332 (Claude Code)',
     `if [ "$1" = "--help" ]; then\n  printf '%s\\n' ${CLAUDE_CODE_FLAGS.map((f) => `'  ${f} <value>'`).join(' ')}\n  exit 0\nfi\nexit 1`,
   ),
 };

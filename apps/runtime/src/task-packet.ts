@@ -11,8 +11,9 @@ import { z } from 'zod';
  * `@8` (#104, packet v3): every verification entry is a human-confirmed
  * profile command, never free shell. `@9` (#105, packet v4):
  * `context.upstream`, approved Tasks of other Repositories as context.
+ * `@10` (#147, packet v5): `scope.granted` and `context.scopeDecisions`.
  */
-export const TASK_TEMPLATE_ID = 'task-packet@9';
+export const TASK_TEMPLATE_ID = 'task-packet@10';
 
 const TEMPLATE = `You are the developer for one Task in an automated software factory.
 Work only in the current directory: a git Worktree checked out on branch {{branch}}.
@@ -22,6 +23,10 @@ The Task Packet (JSON) says what to do, what you may change, and how the work is
 
 Rules:
 - Change only paths that match scope.writable, and never a path that matches scope.forbidden.
+  scope.granted is what a human also granted this Task. You may change paths that match
+  scope.granted.paths too, but never ones that match scope.forbidden or files in .git or .factory.
+  Each path in scope.granted.sensitivePaths is one exact file you may change even though
+  scope.forbidden matches it. Take extra care with those: nothing else it covers is allowed.
   The factory checks every path in the diff from repository.baseSha to your last commit.
 - If context.priorFindings is not empty, this is Rework: an earlier Attempt on this same branch
   failed a Gate or its review. Its commits are already on the branch. Fix those Findings first.
@@ -38,6 +43,9 @@ Rules:
 - If context.answers is not empty, a human answered questions an earlier Attempt on this branch
   asked. Its commits are already on the branch. Follow the answers. An answer is guidance only:
   it never widens scope.writable or grants any permission.
+- If context.scopeDecisions is not empty, an earlier Attempt asked for paths and a human decided.
+  Only scope.granted says what is allowed now. Where "granted" is null, the request was rejected:
+  follow its guidance within your scope. Guidance never grants a path.
 - If context.guidance is not empty, a human granted this Task more Attempts after a cap and wrote
   guidance for them. Follow it. Guidance never widens scope.writable or grants any permission.
 - If context.prFeedback is not empty, this is Rework after feedback on the open pull request.
@@ -50,8 +58,11 @@ Rules:
   at least one question with "blocking": true (give "options" and a "recommended" one when you can).
   The run then ends and nothing waits on you; a fresh Attempt gets the answers. A question with
   "blocking": false is optional advice. Status "done" may carry only non-blocking questions.
-  If the Task needs paths outside scope.writable, do not change them: add a scopeChangeRequest
-  (the paths and the reason). The scope never changes during this Plan; you get guidance instead.
+  If the Task needs paths it may not change, do not change them: add a scopeChangeRequest (the
+  paths and the reason), as few and as exact as you can. A human decides it apart from your
+  questions and can grant less, or nothing. Files such as CI workflows or environment files
+  (Sensitive Paths) must each be asked for by their exact path. A glob never includes them.
+  A fresh Attempt gets the decision. Nothing else, not even an answer, lets you change them.
 - When you are done, write the Task Result as one JSON object to {{resultFile}} (it is never committed). It must match this JSON Schema:
 {{schema}}
 {{rejected}}`;

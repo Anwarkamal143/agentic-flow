@@ -26,6 +26,13 @@ export const HarnessExitSchema = z.discriminatedUnion('kind', [
     stoppedBy: z.literal('budget').optional(),
   }),
   z.object({ kind: z.literal('timed_out'), afterMs: z.number() }),
+  z.object({
+    /** Its hook couldn't be confirmed, so it was stopped or refused, even at exit 0 (ADR-0104). */
+    kind: z.literal('hook_unconfirmed'),
+    problem: z.string(),
+    /** Whether its process is proven stopped. */
+    stopped: z.boolean(),
+  }),
 ]);
 export type HarnessExit = z.infer<typeof HarnessExitSchema>;
 
@@ -36,6 +43,7 @@ export function describeHarnessExit(exit: HarnessExit): string {
     return `exited with code ${String(exit.code)}${why}`;
   }
   if (exit.kind === 'timed_out') return `timed out after ${String(exit.afterMs)} ms`;
+  if (exit.kind === 'hook_unconfirmed') return `was not accepted: ${exit.problem}`;
   return exit.stoppedBy === undefined ? 'was cancelled' : "was stopped by a Budget's hard limit";
 }
 

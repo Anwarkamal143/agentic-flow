@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { TaskCancelReasonSchema, TaskStateSchema } from './execution.js';
 import { BlockerSchema } from './rework.js';
 import { TaskKindSchema } from './integration.js';
+import { ScopeGrantSchema } from './scope-grants.js';
 import {
   RiskSchema,
   TaskRoleSchema,
@@ -99,6 +100,8 @@ export const TaskSchema = TaskDefinitionSchema.extend({
   maxQuestions: z.number().int().nonnegative(),
   /** Why a `blocked` Task can't go on, and what would clear it. */
   blocker: BlockerSchema.nullable(),
+  /** What humans granted it beyond `scope`, oldest first (ADR-0081). `scope` stays the Plan's. */
+  scopeGrants: z.array(ScopeGrantSchema),
   /** The Plan Artifact it was taken from; for the Integration Task, the Plan whose Tasks it integrates. */
   planArtifactId: z.string(),
   version: z.number().int(),

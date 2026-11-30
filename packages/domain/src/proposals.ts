@@ -641,7 +641,7 @@ function overlapIssues(plan: PlanProposal, ctx: PlanContext): RuleIssue[] {
  * prefix (`**\/*.md`) overlaps everything. Conservative: `src/*.ts` and
  * `src/*.css` overlap.
  */
-function globsOverlap(a: string, b: string): boolean {
+export function globsOverlap(a: string, b: string): boolean {
   const pa = staticSegments(a);
   const pb = staticSegments(b);
   const n = Math.min(pa.length, pb.length);

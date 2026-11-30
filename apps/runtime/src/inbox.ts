@@ -11,7 +11,6 @@ import {
   ApprovalOptionSchema,
   ApprovalSchema,
   AuditEntrySchema,
-  BlockerSchema,
   checkAnswers,
   InboxQuestionSchema,
   checkPlanChangeRequest,
@@ -49,13 +48,12 @@ import { and, asc, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { ArtifactStore } from './artifacts.js';
 import { BlockerDecisions, type BlockerGitHub } from './blocker-decisions.js';
-import { requeueExecution } from './blocker-effects.js';
 import { continueAfterAnswers } from './clarification.js';
 import { applyCleanupDecision, checkCleanupAnswersOf } from './cleanup.js';
 import { approveMerge } from './merge-approval.js';
 import { requestPullRequestChanges } from './pr-feedback.js';
 import { currentSpec } from './criteria.js';
-import { changeJob, stepTask, type StageRunStepper } from './engine.js';
+import { changeJob, type StageRunStepper } from './engine.js';
 import { ApiFailure } from './errors.js';
 import type { SecretScanDeps } from './secret-scan.js';
 import {
@@ -76,7 +74,9 @@ import { startContractJob, type CreateJobIn } from './contract-job.js';
 import { decideIssueJob, intakeOfItem } from './issue-intake.js';
 import { latestArtifact, openPlanItem, queueNextStage, startReplan } from './plan-approval.js';
 import { cancelPlanTasks, persistPlanTasks, planContextOf, repositoriesOf } from './plans.js';
+import { applyScopeDecision, scopeRequestView } from './scope-changes.js';
 import { applySpecChangeDecision } from './spec-route.js';
+import { continueOnceDecided, supersedeItemsOf } from './waiting-decisions.js';
 import { refusePaused } from './restore-hold.js';
 
 type Decider = (
@@ -177,6 +177,12 @@ export class InboxService {
     if (kind !== 'budget' && input.amount !== undefined) {
       throw new ApiFailure(400, 'invalid_amount', `a ${kind} item takes no amount`);
     }
+    if (
+      kind !== 'scope_change' &&
+      (input.paths !== undefined || input.sensitivePaths !== undefined)
+    ) {
+      throw new ApiFailure(400, 'paths_not_taken', `a ${kind} item takes no paths`);
+    }
     if (kind === 'budget') {
       this.db.transaction(
         (tx) => {
@@ -220,6 +226,39 @@ export class InboxService {
     return this.get(item.id);
   }
 
+  /**
+   * A `scope_change` item (ADR-0081): a grant or a rejection is a decision its
+   * Task may still wait on others for. A Replan closes the Attempt's Question too.
+   */
+  private decideScopeChange(item: ApprovalRow, input: DecideInput, actor: string): Approval {
+    if (input.option === 'replan') {
+      if (input.paths !== undefined || input.sensitivePaths !== undefined) {
+        throw new ApiFailure(400, 'paths_not_taken', 'a Replan takes no paths: it grants none');
+      }
+      this.decisions.replan(item, input, actor, (tx) => {
+        supersedeItemsOf(tx, { jobId: item.jobId, actor }, item.subjectRef);
+      });
+      return this.get(item.id);
+    }
+    changeJob(
+      this.db,
+      { jobId: item.jobId, expectedVersion: 'current', actor },
+      (tx, state, step) => {
+        const row = requireItem(tx, item.id);
+        refuseUnless(row, { actor, ...input });
+        const granted = applyScopeDecision(tx, this.artifacts, row, input, actor);
+        markDecided(tx, row, actor, {
+          option: input.option,
+          comment: input.comment ?? null,
+          ...(granted === null ? {} : { granted }),
+        });
+        continueOnceDecided(tx, state, step, row, actor);
+      },
+    );
+    this.onCommit();
+    return this.get(item.id);
+  }
+
   /** How each kind of item of a Job is decided (`issue_job` and `budget` need none: see `decide`). */
   private readonly deciders: Readonly<
     Record<Exclude<ApprovalKind, 'issue_job' | 'budget'>, Decider>
@@ -239,6 +278,7 @@ export class InboxService {
         'a question item is answered, not decided: POST /v1/inbox/:id/answer (factory inbox answer)',
       );
     },
+    scope_change: (item, input, actor) => this.decideScopeChange(item, input, actor),
     plan: (item, input, actor) => {
       this.decisions.decideOnly(item, input, actor, null, (tx, _state, step, row) => {
         if (input.option === 'request_changes') refuseReplanUnless(tx, row.jobId, input.comment);
@@ -332,8 +372,8 @@ export class InboxService {
    * open `question` item (an offered option or free text) in one transaction.
    * A `cleanup` item's questions are answered here too (ADR-0043): only the
    * decision is recorded, and the cleanup worker carries it out.
-   * The item is decided, its Task goes `blocked → ready` and `execution`
-   * queued again, so a fresh Attempt (`cause: answer`) starts on the same Task
+   * The item is decided. Once nothing else its Attempt asked is left to decide,
+   * its Task goes `blocked → ready` and `execution` queued again, so a fresh Attempt (`cause: answer`) starts on the same Task
    * Branch with the answers in its packet. The answers are guidance only:
    * nothing here changes a scope, a cap or a policy.
    */
@@ -388,24 +428,7 @@ export class InboxService {
           continueAfterAnswers(state, step, { itemId: id, stageRunId: row.stageRunId, actor }, tx);
           return;
         }
-        const task =
-          row.taskId === null
-            ? undefined
-            : tx.select().from(schema.tasks).where(eq(schema.tasks.id, row.taskId)).get();
-        const blocker =
-          task?.blockerJson == null ? undefined : BlockerSchema.parse(JSON.parse(task.blockerJson));
-        if (
-          task?.state !== 'blocked' ||
-          blocker?.reason !== 'awaiting_human' ||
-          blocker.attemptId !== row.subjectRef
-        ) {
-          throw new Error(`question item ${id} holds no Task waiting for its answer`);
-        }
-        stepTask(tx, { jobId: row.jobId, actor }, task, 'ready', {
-          reason: 'answered',
-          payload: { approvalId: id, answeredAttemptId: row.subjectRef },
-        });
-        requeueExecution(tx, state, step, `Question ${id} answered by ${actor}`, task);
+        continueOnceDecided(tx, state, step, row, actor);
       },
     );
     this.onCommit();
@@ -735,6 +758,10 @@ export class InboxService {
       why: row.why,
       options: ApprovalOptionSchema.array().parse(JSON.parse(row.optionsJson)),
       recommended: row.recommended,
+      scopeRequest:
+        row.scopeRequestJson === null
+          ? null
+          : scopeRequestView(this.db, this.artifacts, jobBound(row)),
       rebuild: row.rebuildJson === null ? null : (JSON.parse(row.rebuildJson) as unknown),
       evidence: JSON.parse(row.evidenceJson) as unknown,
       state: row.state,

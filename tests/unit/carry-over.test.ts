@@ -42,7 +42,12 @@ function entry(key: string, dependsOn: string[] = [], extra: Partial<PlanTaskPro
 function task(
   key: string,
   state: TaskState,
-  opts: { dependsOn?: string[]; approvalHolds?: boolean; resolvedByReplan?: boolean } = {},
+  opts: {
+    dependsOn?: string[];
+    approvalHolds?: boolean;
+    resolvedByReplan?: boolean;
+    granted?: string[];
+  } = {},
 ): CarryOverTask {
   return {
     id: `tsk_${key}`,
@@ -51,6 +56,7 @@ function task(
     entry: entry(key, opts.dependsOn ?? []),
     approvalHolds: opts.approvalHolds ?? state === 'approved',
     resolvedByReplan: opts.resolvedByReplan ?? false,
+    granted: opts.granted ?? [],
   };
 }
 
@@ -110,6 +116,28 @@ describe('decideCarryOver', () => {
     const plan = decideCarryOver([task('a', 'blocked', { resolvedByReplan: true })], [entry('a')]);
     expect(plan.cancelled).toEqual([{ key: 'a', taskId: 'tsk_a', why: 'resolved_by_replan' }]);
     expect(plan.created).toEqual([{ key: 'a', state: 'ready', replaces: 'tsk_a' }]);
+  });
+
+  it('cancels an unfinished Task granted a path that a parallel Task of the new Plan may write', () => {
+    const granted = ['docs/b.md'];
+    const carriedKeys = (state: TaskState, b: PlanTaskProposal) =>
+      decideCarryOver([task('a', state, { granted })], [entry('a'), b]).carried.map((c) => c.key);
+    expect(carriedKeys('ready', entry('b'))).toEqual([]);
+    // Ordered, approved, or writing something else: it keeps its grant.
+    expect(carriedKeys('ready', entry('b', ['a']))).toEqual(['a']);
+    expect(carriedKeys('approved', entry('b'))).toEqual(['a']);
+    expect(carriedKeys('ready', entry('c'))).toEqual(['a']);
+    // b was approved, but what it depends on changed, so it runs again.
+    const again = decideCarryOver(
+      [
+        task('a', 'ready', { granted }),
+        task('base', 'approved'),
+        task('b', 'approved', { dependsOn: ['base'] }),
+      ],
+      [entry('a'), entry('base', [], { title: 'Changed' }), entry('b', ['base'])],
+    );
+    expect(again.carried).toEqual([]);
+    expect(again.cancelled).toContainEqual({ key: 'a', taskId: 'tsk_a', why: 'grant_overlap' });
   });
 
   it('cancels an unfinished Task the new Plan drops', () => {

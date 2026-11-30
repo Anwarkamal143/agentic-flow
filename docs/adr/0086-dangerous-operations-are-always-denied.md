@@ -1,6 +1,6 @@
 # Dangerous operations are always denied to agents
 
-**Status:** accepted as a design (Phase E grilling, 2026-11-29; summary confirmed by the human directly the same day). Not built: Phase E needs its own go-ahead.
+**Status:** accepted as a design (Phase E grilling, 2026-11-29; summary confirmed by the human directly the same day). Built in slice 4 (ADR-0103, ADR-0104), but not tested with the real Claude Code.
 
 ARCHITECTURE §11 said a dangerous operation "needs approval or is denied". An unattended Harness Run can't wait for an Approval, and command matching can be bypassed, so an approval would grant more than it appears to. Agents are always denied these operations, in both tiers, with no Approval that overrides it. Factory actions a human already approves, such as `integration_rewrite`, don't change.
 

@@ -14,6 +14,7 @@ import {
   InboxDecisionSchema,
   PlanTaskProposalSchema,
   ReplanRequestContentSchema,
+  ScopeRequestSchema,
   TASK_PRIORITY_WEIGHT,
   TaskDefinitionSchema,
   TaskStateSchema,
@@ -32,6 +33,7 @@ import { stepTask } from './engine.js';
 import { cancelIntegrationTasks } from './integration.js';
 import { newId } from './ids.js';
 import { frozenRepositoryConfig } from './repositories.js';
+import { grantsOf } from './scope-grants.js';
 
 export interface JobRepository {
   id: string;
@@ -175,7 +177,7 @@ export function persistPlanTasks(
 
   // The Integration Task is not part of any Plan: never carried over, cancelled instead (ADR-0034).
   cancelIntegrationTasks(tx, op, (taskId) => {
-    cancelTaskItems(tx, op, taskId);
+    cancelTaskItems(tx, op, taskId, { replan: true });
   });
   const current = tx
     .select()
@@ -194,6 +196,12 @@ export function persistPlanTasks(
     if (entry === undefined) throw new Error(`Plan ${row.planArtifactId} has no Task ${row.key}`);
     return normalized(entry);
   };
+  const grants = grantsOf(
+    tx,
+    current.map((row) => row.id),
+  );
+  const granted = (id: string) =>
+    grants.filter((g) => g.taskId === id).flatMap((g) => [...g.paths, ...g.sensitivePaths]);
   const decision = decideCarryOver(
     current.map((row) => ({
       id: row.id,
@@ -202,6 +210,7 @@ export function persistPlanTasks(
       entry: entryOf(row),
       approvalHolds: row.state === 'approved' && approvalHolds(tx, row.id),
       resolvedByReplan: row.state === 'blocked' && resolvedByReplan(tx, row),
+      granted: granted(row.id),
     })),
     plan.tasks.map(normalized),
   );
@@ -217,7 +226,7 @@ export function persistPlanTasks(
       cancelReason: 'replan',
       payload: { why: c.why, planArtifactId: ctx.artifactId },
     });
-    cancelTaskItems(tx, op, c.taskId);
+    cancelTaskItems(tx, op, c.taskId, { replan: true });
   }
   const ids = new Map<string, string>();
   for (const c of decision.carried) {
@@ -241,6 +250,7 @@ export function persistPlanTasks(
         replacedPlanArtifactId: row.planArtifactId,
       },
     });
+    moveScopeItems(tx, op, row.id, ctx.artifactId);
     if (c.to !== c.from) {
       const moved = tx.select().from(schema.tasks).where(eq(schema.tasks.id, row.id)).get();
       if (moved === undefined) throw new Error(`no Task ${row.id}`);
@@ -394,11 +404,61 @@ function resolvedByReplan(tx: Tx, row: TaskRow): boolean {
     );
 }
 
-/** Cancels a cancelled Task's open Inbox Items (its Question or Blocker Approval). */
+/**
+ * A Task carried over unchanged keeps its open scope request, under the new
+ * Plan and with a new version: a decision made on the old Plan is refused.
+ */
+function moveScopeItems(
+  tx: Tx,
+  op: { jobId: string; actor: string },
+  taskId: string,
+  planArtifactId: string,
+): void {
+  const open = tx
+    .select()
+    .from(schema.approvals)
+    .where(
+      and(
+        eq(schema.approvals.taskId, taskId),
+        eq(schema.approvals.kind, 'scope_change'),
+        eq(schema.approvals.state, 'open'),
+      ),
+    )
+    .all();
+  for (const row of open) {
+    const request = ScopeRequestSchema.parse(JSON.parse(row.scopeRequestJson ?? 'null'));
+    tx.update(schema.approvals)
+      .set({
+        scopeRequestJson: JSON.stringify({ ...request, planArtifactId }),
+        version: sql`${schema.approvals.version} + 1`,
+      })
+      .where(and(eq(schema.approvals.id, row.id), eq(schema.approvals.version, row.version)))
+      .run();
+    appendEvent(tx, {
+      entityKind: 'approval',
+      entityId: row.id,
+      jobId: op.jobId,
+      type: 'approval.updated',
+      actor: op.actor,
+      payload: {
+        kind: row.kind,
+        reason: 'task_carried_over',
+        planArtifactId,
+        replacedPlanArtifactId: request.planArtifactId,
+      },
+    });
+  }
+}
+
+/**
+ * Closes a cancelled Task's open Inbox Items. A Replan supersedes what its
+ * developer asked (ADR-0081); everything else is cancelled.
+ */
 export function cancelTaskItems(
   tx: Tx,
   op: { jobId: string; actor: string },
   taskId: string,
+  opts: { replan: boolean } = { replan: false },
 ): void {
   const open = tx
     .select()
@@ -406,17 +466,22 @@ export function cancelTaskItems(
     .where(and(eq(schema.approvals.taskId, taskId), eq(schema.approvals.state, 'open')))
     .all();
   for (const row of open) {
+    const state =
+      opts.replan && ['question', 'scope_change'].includes(row.kind) ? 'superseded' : 'cancelled';
     tx.update(schema.approvals)
-      .set({ state: 'cancelled', version: sql`${schema.approvals.version} + 1` })
+      .set({ state, version: sql`${schema.approvals.version} + 1` })
       .where(and(eq(schema.approvals.id, row.id), eq(schema.approvals.version, row.version)))
       .run();
     appendEvent(tx, {
       entityKind: 'approval',
       entityId: row.id,
       jobId: op.jobId,
-      type: 'approval.cancelled',
+      type: `approval.${state}`,
       actor: op.actor,
-      payload: { kind: row.kind, reason: 'task_cancelled', taskId },
+      payload: {
+        ...{ kind: row.kind, taskId },
+        reason: state === 'superseded' ? 'replan' : 'task_cancelled',
+      },
     });
   }
 }

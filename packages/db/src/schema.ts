@@ -405,6 +405,14 @@ export const attempts = sqliteTable(
      * output, redacted on write like every binding, ADR-0011).
      */
     questionsJson: text('questions_json').notNull().default('[]'),
+    /**
+     * The paths its Task Result asked for (`ScopeRequest`, agent output, redacted). Kept at
+     * the question cap, never asked for again (ADR-0081). Null when it asked for none, and
+     * for an Attempt from before Scope Grants, whose request is a question.
+     */
+    scopeRequestJson: text('scope_request_json'),
+    /** JSON array of `ScopeException`: the Sensitive Paths the path Gate let through, and why. */
+    scopeExceptionsJson: text('scope_exceptions_json').notNull().default('[]'),
     startedAt: text('started_at').notNull(),
     finishedAt: text('finished_at'),
     exitReason: text('exit_reason'),
@@ -682,13 +690,15 @@ export const approvals = sqliteTable(
     taskId: text('task_id').references(() => tasks.id),
     /** The Stage Run it holds, when it holds one (`plan_approval` for a plan). */
     stageRunId: text('stage_run_id').references(() => stageRuns.id),
-    /** `question | plan | spec_change | blocker | cleanup | merge | contract_job | issue_job | budget`. */
+    /** `question | scope_change | plan | spec_change | blocker | cleanup | merge | contract_job | issue_job | budget`. */
     kind: text('kind').notNull(),
     subjectRef: text('subject_ref').notNull(),
     question: text('question').notNull(),
     why: text('why').notNull(),
     /** JSON array of `InboxQuestion`: a `question` item's (agent-proposed, redacted) or a `cleanup` item's (the factory's, ADR-0043); null otherwise. */
     questionsJson: text('questions_json'),
+    /** A `scope_change` item's request (`ScopeRequest`, agent output, redacted; ADR-0081); null otherwise. */
+    scopeRequestJson: text('scope_request_json'),
     /** What its `rebuild` option would undo (`RebuildPreview`, ADR-0089); null when it offers none. */
     rebuildJson: text('rebuild_json'),
     /**
@@ -716,6 +726,45 @@ export const approvals = sqliteTable(
     version: integer('version').notNull(),
   },
   (t) => [index('approvals_job').on(t.jobId), index('approvals_state').on(t.state)],
+);
+
+/**
+ * Scope Grants (ADR-0081): the paths a human let one Task write beyond its
+ * Plan, one row per decision. Never updated or deleted. A Replan that replaces
+ * the Task leaves its grants on the old one.
+ */
+export const scopeGrants = sqliteTable(
+  'scope_grants',
+  {
+    id: text('id').primaryKey(),
+    jobId: text('job_id')
+      .notNull()
+      .references(() => jobs.id),
+    taskId: text('task_id')
+      .notNull()
+      .references(() => tasks.id),
+    /** The Plan it was granted under. */
+    planArtifactId: text('plan_artifact_id')
+      .notNull()
+      .references(() => artifacts.id),
+    /** The Attempt whose request it answers. */
+    attemptId: text('attempt_id')
+      .notNull()
+      .references(() => attempts.id),
+    approvalId: text('approval_id')
+      .notNull()
+      .references(() => approvals.id),
+    /** JSON array of the ordinary paths. */
+    pathsJson: text('paths_json').notNull(),
+    /** JSON array of the Sensitive Paths, each one exact path chosen by itself. */
+    sensitivePathsJson: text('sensitive_paths_json').notNull(),
+    grantedBy: text('granted_by').notNull(),
+    createdAt: text('created_at').notNull(),
+  },
+  (t) => [
+    index('scope_grants_task').on(t.taskId),
+    uniqueIndex('scope_grants_approval').on(t.approvalId),
+  ],
 );
 
 /**
@@ -1004,6 +1053,10 @@ export const harnessRuns = sqliteTable(
     spool: text('spool').notNull(),
     /** The Budget whose hard limit asked to stop it (ADR-0095), saved before it is stopped. */
     stopRequestedBy: text('stop_requested_by'),
+    /** Why its hook can't be confirmed (ADR-0104), saved before it is stopped. Its output is never accepted. */
+    hookProblem: text('hook_problem'),
+    /** A human was asked about `hook_problem`, so it never holds its owner again. */
+    hookHeld: integer('hook_held', { mode: 'boolean' }).notNull().default(false),
     /** Its process group, once it started; null when it isn't a process. */
     pid: integer('pid'),
     startedAt: text('started_at').notNull(),

@@ -17,8 +17,9 @@ import {
   type ApprovalKind,
   type ExpiresPolicy,
   type InboxQuestion,
+  type QuestionAnswer,
 } from '@factory/domain';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { z } from 'zod';
 import { newId } from './ids.js';
 import { latestStageRunOfTask } from './task-stage.js';
@@ -47,7 +48,6 @@ export function openQuestionItem(
   const id = newId('apr');
   const kind: ApprovalKind = 'question';
   const expiresPolicy: ExpiresPolicy = 'remain_pending';
-  const scope = input.questions.some((q) => q.source === 'scope_change_request');
   tx.insert(schema.approvals)
     .values({
       id,
@@ -59,12 +59,16 @@ export function openQuestionItem(
       question: questionItemTitle(input.taskKey, input.questions),
       questionsJson: JSON.stringify(input.questions),
       why:
-        `The developer of Task ${input.taskKey} ended its Attempt with needs_decision${scope ? ' and a scope change request' : ''}. ` +
+        `The developer of Task ${input.taskKey} ended its Attempt with needs_decision. ` +
         'The Task waits with no process alive; your answers start a fresh Attempt on the same Task Branch. ' +
         'The questions and their options are proposed by an agent, and an answer never widens the scope or grants a permission.',
-      // A scope change can only be granted by a Replan (the new Plan is approved under the
-      // validator), never by an answer (ADR-0023, ADR-0029).
-      optionsJson: JSON.stringify(scope ? [...QUESTION_OPTIONS, REPLAN_OPTION] : QUESTION_OPTIONS),
+      // A scope request is its own Approval (ADR-0081). One kept from before that stays a
+      // question, with its Replan option, and its answer still grants nothing.
+      optionsJson: JSON.stringify(
+        input.questions.some((q) => q.source === 'scope_change_request')
+          ? [...QUESTION_OPTIONS, REPLAN_OPTION]
+          : QUESTION_OPTIONS,
+      ),
       recommended: null,
       evidenceJson: JSON.stringify(input.evidence),
       state: 'open',
@@ -96,7 +100,7 @@ export function openQuestionItem(
 /**
  * The answered questions the next Attempt after `previous` carries: those the
  * Attempts before it carried, plus `previous`'s own when its Question was
- * answered.
+ * answered, or (all optional) closed without an answer.
  */
 export function answersAfter(
   tx: Tx,
@@ -110,12 +114,53 @@ export function answersAfter(
       and(
         eq(schema.approvals.kind, 'question'),
         eq(schema.approvals.subjectRef, previous.id),
-        eq(schema.approvals.state, 'decided'),
+        inArray(schema.approvals.state, ['decided', 'superseded']),
       ),
     )
     .get();
-  if (item?.decisionJson == null || item.questionsJson === null) return carried;
-  const decision = InboxDecisionSchema.parse(JSON.parse(item.decisionJson));
+  if (item?.questionsJson == null) return carried;
   const questions = z.array(InboxQuestionSchema).parse(JSON.parse(item.questionsJson));
-  return [...carried, ...answeredQuestions(previous.n, questions, decision.answers ?? [])];
+  return [...carried, ...answeredQuestions(previous.n, questions, answersOf(item))];
+}
+
+/** The answers an item was decided with; none while it isn't decided. */
+function answersOf(item: { decisionJson: string | null }): QuestionAnswer[] {
+  if (item.decisionJson === null) return [];
+  return InboxDecisionSchema.parse(JSON.parse(item.decisionJson)).answers ?? [];
+}
+
+/**
+ * What a Replan is told about the answers a human already gave to an Attempt
+ * that still waits (ADR-0081): guidance for the planner, never a permission.
+ */
+export function answeredSoFar(tx: Tx, attemptId: string): string[] {
+  const items = tx
+    .select()
+    .from(schema.approvals)
+    .where(
+      and(
+        eq(schema.approvals.kind, 'question'),
+        eq(schema.approvals.subjectRef, attemptId),
+        eq(schema.approvals.state, 'decided'),
+      ),
+    )
+    .all();
+  return items.flatMap((item) => {
+    const questions = z.array(InboxQuestionSchema).parse(JSON.parse(item.questionsJson ?? '[]'));
+    return answersOf(item).map((a) => {
+      const question = questions.find((q) => q.id === a.questionId);
+      return `The developer asked (agent output): ${question?.text ?? a.questionId}\nThe human answered: ${a.option ?? a.text ?? ''}`;
+    });
+  });
+}
+
+/** What clears an `awaiting_human` Blocker: the items to decide. */
+export function decideAction(items: readonly { id: string; kind: string }[]): string {
+  return items
+    .map((i) =>
+      i.kind === 'question'
+        ? `answer Inbox Item ${i.id} (factory inbox answer ${i.id})`
+        : `decide Inbox Item ${i.id} (factory inbox show ${i.id})`,
+    )
+    .join(', and ');
 }

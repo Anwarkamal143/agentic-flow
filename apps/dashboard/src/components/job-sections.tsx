@@ -14,6 +14,7 @@ import type {
   SecretScan,
   Task,
 } from '@factory/domain';
+import Link from 'next/link';
 import {
   describeSecretMatch,
   describeHarnessWait,
@@ -505,6 +506,21 @@ function TaskCard({
           <Field label="Writable">
             <code className="font-mono text-xs">{task.scope.writable.join(' ')}</code>
           </Field>
+          {task.scopeGrants.length > 0 && (
+            <Field label="Granted beyond the Plan">
+              {task.scopeGrants.map((g) => (
+                <span key={g.id} className="block" data-testid="scope-grant">
+                  <code className="font-mono text-xs break-all">
+                    {[...g.paths, ...g.sensitivePaths].join(' ')}
+                  </code>
+                  {g.sensitivePaths.length > 0 && ' (includes a Sensitive Path)'} by {g.grantedBy},{' '}
+                  <Link href={`/inbox/${g.approvalId}`} className="underline underline-offset-4">
+                    decision
+                  </Link>
+                </span>
+              ))}
+            </Field>
+          )}
           <Field label="Attempts">
             {attempts.length} (Rework cap {task.maxAttempts}, Retries {task.maxRetries})
           </Field>
@@ -576,6 +592,19 @@ function AttemptPanel({ attempt: a, reviews }: { attempt: Attempt; reviews: Revi
             {a.protocolViolations.map((v, i) => (
               <li key={i}>
                 <code className="font-mono text-xs">{v.rule}</code> {v.message}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {a.scopeExceptions.length > 0 && (
+        <div className="text-sm">
+          <p className="font-medium">Sensitive Paths the path Gate allowed</p>
+          <ul className="list-disc pl-5">
+            {a.scopeExceptions.map((e) => (
+              <li key={e.path}>
+                <code className="font-mono text-xs">{e.path}</code> (matches {e.forbiddenBy}), by
+                Scope Grant <code className="font-mono text-xs">{e.grantId}</code>
               </li>
             ))}
           </ul>

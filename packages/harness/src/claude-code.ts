@@ -14,6 +14,11 @@
  *   never prompted for. No settings file is loaded (`--setting-sources ''`), so
  *   neither the Repository's `.claude/` nor the operator's own settings can
  *   widen the policy; no MCP server and no skill is loaded either.
+ * - **Hooks.** `--settings` names a file the factory writes for each Harness
+ *   Run, with its one hook (ADR-0103). Each tool call must have the hook's
+ *   decision, or the Harness Run is stopped and not accepted (ADR-0104). A
+ *   guardrail: the check may come after a tool has run, and in Tier 0 the
+ *   records can be forged. Not tested with the real Claude Code.
  * - **Session.** The adapter picks the Session id (`--session-id`, a UUID), so
  *   it is known, and recorded, before the process starts.
  * - **Prompt.** Given on stdin (a file in the spool), never on the command
@@ -47,6 +52,7 @@
 import { execFile } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { accessSync, closeSync, constants, openSync, readSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
 import {
   harnessRunCost,
@@ -58,6 +64,13 @@ import {
   type ToolPolicy,
 } from '@factory/domain';
 import { z } from 'zod';
+import {
+  checkHooks,
+  CLAUDE_CODE_HOOKS_VERSION,
+  HookTracker,
+  prepareHooks,
+  supportsHooks,
+} from './claude-hooks.js';
 import {
   attachGuarded,
   guardrailEnv,
@@ -89,6 +102,7 @@ export const CLAUDE_CODE_FLAGS: readonly string[] = [
   '--allowed-tools',
   '--disallowed-tools',
   '--setting-sources',
+  '--settings',
   '--strict-mcp-config',
   '--disable-slash-commands',
   '--model',
@@ -152,13 +166,20 @@ export async function probeClaudeCode(
     missingFlags,
     unverifiedFlags: CLAUDE_CODE_UNLISTED_FLAGS.filter((f) => !listed(f)),
     loggedIn: auth.ok ? true : auth.reason.startsWith('exited') ? false : null,
-    problems: help.ok
-      ? missingFlags.length === 0
+    problems: [
+      ...(supportsHooks(parsed[0])
         ? []
         : [
-            `Claude Code ${parsed[0]} does not list ${missingFlags.join(', ')} in --help; the adapter needs ${missingFlags.length === 1 ? 'it' : 'them'}`,
-          ]
-      : [`\`${path} --help\` ${help.reason}`],
+            `Claude Code ${parsed[0]} would let a tool call go ahead when the factory's hook fails; the factory needs ${CLAUDE_CODE_HOOKS_VERSION} or later`,
+          ]),
+      ...(!help.ok
+        ? [`\`${path} --help\` ${help.reason}`]
+        : missingFlags.length === 0
+          ? []
+          : [
+              `Claude Code ${parsed[0]} does not list ${missingFlags.join(', ')} in --help; the adapter needs ${missingFlags.length === 1 ? 'it' : 'them'}`,
+            ]),
+    ],
   };
 }
 
@@ -192,6 +213,8 @@ export interface ClaudeCodeOptions {
   billing?: ClaudeCodeBilling;
   /** Prices for cost estimates under `api_key` billing. */
   prices?: PriceTable;
+  /** Files the hook lets no agent read, such as the factory's API token. */
+  protectedPaths?: readonly string[];
 }
 
 export type ClaudeCodeBilling = { kind: 'subscription' } | { kind: 'api_key'; apiKey: string };
@@ -200,6 +223,8 @@ export type ClaudeCodeBilling = { kind: 'subscription' } | { kind: 'api_key'; ap
 export function claudeCodeArgs(input: {
   sessionRef: string;
   policy: ToolPolicy;
+  /** The factory's settings file, with its hook. */
+  settings: string;
   maxTurns?: number;
   model?: string;
 }): string[] {
@@ -213,6 +238,8 @@ export function claudeCodeArgs(input: {
     input.sessionRef,
     '--setting-sources',
     '',
+    '--settings',
+    input.settings,
     '--strict-mcp-config',
     '--disable-slash-commands',
     '--permission-mode',
@@ -228,8 +255,9 @@ export function claudeCodeArgs(input: {
   ];
 }
 
-/** What a Harness Run's re-attach needs: its Session. */
-const TokenSchema = z.object({ sessionRef: z.string() });
+/** What a Harness Run's re-attach needs. One from before hooks has no `hooks`, so nothing confirms it. */
+const TokenSchema = z.object({ sessionRef: z.string(), hooks: z.string().optional() });
+type Token = z.infer<typeof TokenSchema>;
 
 export class ClaudeCodeHarness implements AgentHarness {
   readonly id = 'claude-code';
@@ -259,10 +287,16 @@ export class ClaudeCodeHarness implements AgentHarness {
       return Promise.reject(new Error(`\`${this.opts.command}\` was not found on PATH`));
     }
     const sessionRef = randomUUID();
+    const { settings, value } = prepareHooks(input.spool, {
+      cwd: input.cwd,
+      home: input.env['HOME'] ?? homedir(),
+      protectedPaths: this.opts.protectedPaths ?? [],
+    });
     const proc = spawnGuarded({
       command,
       args: claudeCodeArgs({
         sessionRef,
+        settings,
         policy: input.policy,
         ...(input.limits.maxTurns === undefined ? {} : { maxTurns: input.limits.maxTurns }),
         ...(this.opts.model === undefined ? {} : { model: this.opts.model }),
@@ -275,7 +309,13 @@ export class ClaudeCodeHarness implements AgentHarness {
       input: input.prompt,
     });
     return Promise.resolve(
-      claudeRun(proc, sessionRef, input.spool, input.limits.wallClockMs, this.costing()),
+      claudeRun(
+        proc,
+        { sessionRef, hooks: value },
+        input.spool,
+        input.limits.wallClockMs,
+        this.costing(),
+      ),
     );
   }
 
@@ -292,7 +332,7 @@ export class ClaudeCodeHarness implements AgentHarness {
 
   /** A Harness Run started by an earlier runtime: watched to its end, never started again. */
   reattach(input: HarnessReattachInput): Promise<HarnessRun | undefined> {
-    const { sessionRef } = TokenSchema.parse(JSON.parse(input.token));
+    const token = TokenSchema.parse(JSON.parse(input.token));
     const proc = attachGuarded({
       spool: input.spool,
       startedAt: input.startedAt,
@@ -300,26 +340,31 @@ export class ClaudeCodeHarness implements AgentHarness {
     });
     if (proc === undefined) return Promise.resolve(undefined);
     return Promise.resolve(
-      claudeRun(proc, sessionRef, input.spool, input.limits.wallClockMs, this.costing()),
+      claudeRun(proc, token, input.spool, input.limits.wallClockMs, this.costing()),
     );
   }
 }
 
 function claudeRun(
   proc: GuardedProcess,
-  sessionRef: string,
+  token: Token,
   spool: string,
   wallClockMs: number,
   costing: Costing,
 ): HarnessRun {
-  const result = proc.exit.then((e) => rawResult(e, wallClockMs, costing));
+  const { sessionRef, hooks } = token;
+  const expected = hooks === undefined ? undefined : { value: hooks, sessionRef };
+  const result = proc.exit.then((e) => ({
+    ...rawResult(e, wallClockMs, costing),
+    hooks: checkHooks(spool, expected),
+  }));
   return {
     executionId: `claude_${randomBytes(8).toString('hex')}`,
     sessionRef,
     ...(proc.pid === undefined
       ? {}
-      : { pid: proc.pid, process: { pid: proc.pid, token: JSON.stringify({ sessionRef }) } }),
-    events: tailEvents(join(spool, 'output'), result),
+      : { pid: proc.pid, process: { pid: proc.pid, token: JSON.stringify(token) } }),
+    events: tailEvents(join(spool, 'output'), result, new HookTracker(spool, expected)),
     result,
     cancel: () => proc.cancel().then(() => undefined),
   };
@@ -701,13 +746,18 @@ function eventsOf(line: string): HarnessEvent[] {
  * The Harness Run's events, read from its output file as it grows, until the Harness Run has
  * ended and the file is read to its end.
  */
-async function* tailEvents(path: string, ended: Promise<unknown>): AsyncGenerator<HarnessEvent> {
+async function* tailEvents(
+  path: string,
+  ended: Promise<unknown>,
+  hooks: HookTracker,
+): AsyncGenerator<HarnessEvent> {
   const state = { ended: false };
   void ended.then(() => {
     state.ended = true;
   });
   let offset = 0;
   let pending = '';
+  let reported = false;
   for (;;) {
     const finished = state.ended;
     const chunk = readFrom(path, offset);
@@ -715,7 +765,14 @@ async function* tailEvents(path: string, ended: Promise<unknown>): AsyncGenerato
     pending += chunk.toString('utf8');
     const lines = pending.split('\n');
     pending = lines.pop() ?? '';
-    for (const line of lines) yield* eventsOf(line);
+    for (const line of lines) {
+      yield* eventsOf(line);
+      // Once a tool has run, its decision must be there. The end checks everything again.
+      const problem = hooks.read(line) && !reported ? hooks.problem('running') : undefined;
+      if (problem === undefined) continue;
+      reported = true;
+      yield { kind: 'hook_unconfirmed', problem };
+    }
     if (finished) {
       if (pending !== '') yield* eventsOf(pending);
       return;
