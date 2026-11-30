@@ -10,8 +10,10 @@
  * 2. the file is deleted;
  * 3. the Artifacts are `removed`, each with its event.
  *
- * At a start, what a crash left `removing` is settled: the file goes, unless
- * something needs it now. Then its marks go instead.
+ * If it is cut short (a crash, or a file that can't be deleted), what is left
+ * `removing` is settled by what happened to its file: gone means removed, and
+ * still there means kept. Settling never deletes anything. A later run checks
+ * a kept file like any other.
  */
 import { lstatSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -91,6 +93,7 @@ export function beginRetentionRun(
         ...{ finishedAt: null, files: 0, bytes: 0 },
       };
       tx.insert(schema.retentionRuns).values(run).run();
+      retentionEvent(tx, 'retention.run_started', ACTOR, { runId: run.id, days: run.days });
       return run;
     },
     { behavior: 'immediate' },
@@ -136,7 +139,10 @@ export function turnRetentionOff(tx: Tx, actor: string, reason: string): void {
   if (row.enabledDays === null && row.previewId === null) return;
   const off = { enabledDays: null, enabledAt: null, enabledBy: null };
   writeRow(tx, row, { ...off, previewId: null, previewDays: null });
-  if (row.enabledDays === null) return;
+  if (row.enabledDays === null) {
+    retentionEvent(tx, 'retention.preview_dropped', actor, { previewId: row.previewId, reason });
+    return;
+  }
   const auditId = recordAudit(tx, {
     ...{ actor, action: 'retention.disabled', target: ROW_ID },
     ...{ before: { enabledDays: row.enabledDays }, after: { enabledDays: null, reason } },
@@ -182,7 +188,7 @@ export class RetentionService {
   }
 
   /** What this period would delete now. Only the newest preview can be turned on. */
-  preview(days: number): RetentionPreview {
+  preview(days: number, actor: string): RetentionPreview {
     const contents = this.contents(this.deps.db, days);
     const jobs = new Map<string, RetentionPreview['jobs'][number]>();
     for (const content of contents) {
@@ -202,6 +208,8 @@ export class RetentionService {
     this.deps.db.transaction(
       (tx) => {
         writeRow(tx, readRow(tx), { previewId: preview.id, previewDays: days });
+        const { id, files, bytes } = preview;
+        retentionEvent(tx, 'retention.previewed', actor, { previewId: id, days, files, bytes });
       },
       { behavior: 'immediate' },
     );
@@ -248,25 +256,34 @@ export class RetentionService {
     return this.show();
   }
 
-  /** At start, before anything reads an Artifact: settles what a crash left half deleted. */
-  recover(): void {
-    const { db } = this.deps;
-    const { artifactRemovals } = schema;
-    const left = db
-      .select({ removal: artifactRemovals, artifact: schema.artifacts })
-      .from(artifactRemovals)
-      .innerJoin(schema.artifacts, eq(schema.artifacts.id, artifactRemovals.artifactId))
-      .where(eq(artifactRemovals.state, 'removing'))
-      .all();
-    for (const path of new Set(left.map((l) => l.artifact.path))) {
-      const marked = left.filter((l) => l.artifact.path === path).map((l) => l.artifact);
-      // Another Artifact can have been stored with the same content since.
-      if (unremoved(db, path).length > 0) this.unmark(marked);
-      else this.deleteMarked(path, marked);
+  /**
+   * Settles every mark left `removing`, and ends a run left behind unless it
+   * can go on. At start, before anything reads an Artifact, and after a run
+   * that was cut short. A problem is only logged: it never stops a start.
+   */
+  settle(): void {
+    const { db, log } = this.deps;
+    try {
+      const { artifactRemovals } = schema;
+      const left = db
+        .select({ artifact: schema.artifacts })
+        .from(artifactRemovals)
+        .innerJoin(schema.artifacts, eq(schema.artifacts.id, artifactRemovals.artifactId))
+        .where(eq(artifactRemovals.state, 'removing'))
+        .all()
+        .map((l) => l.artifact);
+      for (const path of new Set(left.map((a) => a.path))) {
+        const marked = left.filter((a) => a.path === path);
+        if (this.fileAt(path) === undefined) this.recordRemoved(marked);
+        else this.unmark(marked);
+      }
+      const run = runningRun(db);
+      if (run !== undefined && run.days !== readRow(db).enabledDays) {
+        finishRetentionRun(db, run.id, this.now());
+      }
+    } catch (err) {
+      log(`retention could not be settled: ${err instanceof Error ? err.message : String(err)}`);
     }
-    const run = runningRun(db);
-    const enabled = readRow(db).enabledDays;
-    if (run !== undefined && run.days !== enabled) finishRetentionRun(db, run.id, this.now());
   }
 
   /** Runs once now, if it is on, and then once a day. */
@@ -308,13 +325,19 @@ export class RetentionService {
       log(`retention did not run (${run}); it runs again in a day, or at the next start`);
       return;
     }
-    for (const { path } of this.contents(db, run.days)) {
-      if (this.closedNow()) return; // the next start goes on with this run
-      this.remove(run, path);
-      await immediate();
+    try {
+      for (const { path } of this.contents(db, run.days)) {
+        if (this.closedNow()) return; // the next start goes on with this run
+        this.remove(run, path);
+        await immediate();
+      }
+    } catch (err) {
+      log(`retention stopped early: ${err instanceof Error ? err.message : String(err)}`);
+      this.settle();
     }
     if (this.closedNow()) return;
-    finishRetentionRun(db, run.id, this.now());
+    // Whatever happened, a run that stays open would refuse every backup.
+    if (runningRun(db)?.id === run.id) finishRetentionRun(db, run.id, this.now());
     this.deps.onCommit();
   }
 
@@ -337,32 +360,42 @@ export class RetentionService {
             })),
           )
           .run();
+        for (const a of content.artifacts) {
+          artifactEvent(tx, a, 'artifact.removing', { contentHash: a.contentHash, runId: run.id });
+        }
         return content.artifacts;
       },
       { behavior: 'immediate' },
     );
     if (marked.length === 0) return;
     this.crash('retention.after_marked');
-    this.deleteMarked(path, marked);
+    if (!CONTENT_PATH.test(path)) throw new Error(`${path} is not an Artifact's content`);
+    try {
+      rmSync(join(this.deps.homeRoot, path));
+    } catch (err) {
+      this.deps.log(
+        `retention could not delete ${path}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    this.crash('retention.after_unlinked');
+    // What happened to the file decides, not what was tried.
+    if (this.fileAt(path) === undefined) this.recordRemoved(marked);
+    else this.unmark(marked);
   }
 
-  private deleteMarked(path: string, marked: readonly ArtifactRow[]): void {
-    if (!CONTENT_PATH.test(path)) throw new Error(`${path} is not an Artifact's content`);
-    rmSync(join(this.deps.homeRoot, path), { force: true });
-    this.crash('retention.after_unlinked');
+  private recordRemoved(marked: readonly ArtifactRow[]): void {
     const removedAt = this.now();
     this.deps.db.transaction(
       (tx) => {
-        const ids = marked.map((a) => a.id);
-        tx.update(schema.artifactRemovals)
-          .set({ state: 'removed', removedAt })
-          .where(inArray(schema.artifactRemovals.artifactId, ids))
-          .run();
         for (const a of marked) {
-          appendEvent(tx, {
-            ...{ entityKind: 'artifact', entityId: a.id, jobId: a.jobId, actor: ACTOR },
-            ...{ type: 'artifact.removed', payload: { contentHash: a.contentHash, removedAt } },
-          });
+          const updated = tx
+            .update(schema.artifactRemovals)
+            .set({ state: 'removed', removedAt })
+            .where(stillRemoving(a.id))
+            .run();
+          if (updated.changes !== 1) throw new Error(`Artifact ${a.id} is not being removed`);
+          const { contentHash } = a;
+          artifactEvent(tx, a, 'artifact.removed', { contentHash, removedAt });
         }
       },
       { behavior: 'immediate' },
@@ -373,19 +406,20 @@ export class RetentionService {
   private unmark(marked: readonly ArtifactRow[]): void {
     this.deps.db.transaction(
       (tx) => {
-        const ids = marked.map((a) => a.id);
-        tx.delete(schema.artifactRemovals)
-          .where(inArray(schema.artifactRemovals.artifactId, ids))
-          .run();
         for (const a of marked) {
-          appendEvent(tx, {
-            ...{ entityKind: 'artifact', entityId: a.id, jobId: a.jobId, actor: ACTOR },
-            ...{ type: 'artifact.kept', payload: { contentHash: a.contentHash } },
-          });
+          const deleted = tx.delete(schema.artifactRemovals).where(stillRemoving(a.id)).run();
+          if (deleted.changes !== 1) throw new Error(`Artifact ${a.id} is not being removed`);
+          artifactEvent(tx, a, 'artifact.kept', { contentHash: a.contentHash });
         }
       },
       { behavior: 'immediate' },
     );
+    this.deps.onCommit();
+  }
+
+  /** What is at the content's path, if anything. */
+  private fileAt(path: string): { size: number; isFile(): boolean } | undefined {
+    return lstatSync(join(this.deps.homeRoot, path), { throwIfNoEntry: false });
   }
 
   /**
@@ -419,7 +453,7 @@ export class RetentionService {
       const [first] = rows;
       if (first === undefined || !CONTENT_PATH.test(path)) return [];
       if (this.deps.artifacts.isUnrecorded(first.contentHash) || !rows.every(allowed)) return [];
-      const file = lstatSync(join(this.deps.homeRoot, path), { throwIfNoEntry: false });
+      const file = this.fileAt(path);
       if (file?.isFile() !== true) return [];
       return [{ path, contentHash: first.contentHash, bytes: file.size, artifacts: rows }];
     });
@@ -544,6 +578,25 @@ function writeRow(tx: Tx, row: RetentionRow, values: Partial<RetentionRow>): voi
     .values(next)
     .onConflictDoUpdate({ target: schema.retention.id, set: next })
     .run();
+}
+
+function stillRemoving(artifactId: string) {
+  return and(
+    eq(schema.artifactRemovals.artifactId, artifactId),
+    eq(schema.artifactRemovals.state, 'removing'),
+  );
+}
+
+function artifactEvent(
+  tx: Tx,
+  artifact: ArtifactRow,
+  type: string,
+  payload: Record<string, unknown>,
+): void {
+  appendEvent(tx, {
+    ...{ entityKind: 'artifact', entityId: artifact.id, jobId: artifact.jobId },
+    ...{ type, actor: ACTOR, payload },
+  });
 }
 
 function retentionEvent(

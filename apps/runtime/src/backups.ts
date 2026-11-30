@@ -19,6 +19,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { setImmediate as immediate } from 'node:timers/promises';
 import {
   BACKUP_FORMAT,
+  ClaimedDirectory,
   hashFile,
   isInside,
   realTarget,
@@ -49,6 +50,7 @@ import { bundleClone, git, pauseRefDeletion } from '@factory/git';
 import { FactoryConfigSchema, type FactoryHome } from '@factory/home';
 import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import { renderContent, sha256 } from './artifacts.js';
+import type { Clock } from './clock.js';
 import type { CrashPoint } from './closure.js';
 import { ApiFailure } from './errors.js';
 import { newId } from './ids.js';
@@ -66,6 +68,8 @@ export interface BackupDeps {
   /** The factory's version. */
   version: string;
   redact: Redactor;
+  /** When the copy was made decides which Budget periods a restore affects (ADR-0091). */
+  clock: Clock;
   crashAt: CrashPoint | undefined;
   onCommit: () => void;
   log: (message: string) => void;
@@ -77,6 +81,8 @@ class BackupFailed extends Error {}
 export class BackupService {
   private readonly stopping = new AbortController();
   private inFlight: Promise<void> | undefined;
+  /** The running backup's directory, once it is its alone. */
+  private claimed: ClaimedDirectory | undefined;
 
   constructor(private readonly deps: BackupDeps) {}
 
@@ -161,12 +167,10 @@ export class BackupService {
           ? err.message
           : String(err);
       this.deps.log(`backup ${row.id} failed: ${reason}`);
-      // It was empty before, so everything in it is this backup's.
-      for (const part of [...PARTS, MANIFEST_FILE, `${MANIFEST_FILE}.new`]) {
-        await rm(join(row.directory, part), { recursive: true, force: true });
-      }
+      await this.claimed?.undo([...PARTS, MANIFEST_FILE, `${MANIFEST_FILE}.new`]);
       this.end(row.id, { state: 'failed', error: this.deps.redact(reason) });
     } finally {
+      this.claimed = undefined;
       await rm(work, { recursive: true, force: true });
     }
   }
@@ -175,12 +179,12 @@ export class BackupService {
     const { database, home, workspaceRoot, redact, version } = this.deps;
     await mkdir(work, { recursive: true, mode: 0o700 });
     const copy = join(work, 'factory.db');
-    const createdAt = new Date().toISOString();
+    const createdAt = new Date(this.deps.clock.now()).toISOString();
     database.snapshotTo(copy);
     await redactSnapshot(copy, redact, () => this.breathe());
 
-    await mkdir(row.directory, { recursive: true, mode: 0o700 });
-    await chmod(row.directory, 0o700);
+    // Nobody else may write to it, and a failure undoes only this backup's files.
+    this.claimed = await ClaimedDirectory.claim(row.directory);
     const files: Manifest['files'] = [];
     const add = async (path: string) => {
       files.push({ path, ...(await hashFile(join(row.directory, path))) });
@@ -239,6 +243,7 @@ export class BackupService {
     // Renamed into place, so a manifest is never half-written.
     const final = join(row.directory, MANIFEST_FILE);
     await writeFileSynced(`${final}.new`, sealManifest(manifest));
+    await this.claimed.complete();
     await rename(`${final}.new`, final);
     return { files: files.length, bytes: files.reduce((sum, f) => sum + f.bytes, 0) };
   }

@@ -227,7 +227,7 @@ export function createApp(deps: AppDeps): Hono {
   app.get('/v1/retention/audit', (c) => c.json(deps.retention.audit()));
   app.post('/v1/retention/preview', async (c) => {
     const { days } = await parseBody(c, PreviewRetentionInputSchema);
-    return c.json(deps.retention.preview(days));
+    return c.json(deps.retention.preview(days, OPERATOR));
   });
   app.post('/v1/retention/enable', async (c) => {
     const input = await parseBody(c, EnableRetentionInputSchema);

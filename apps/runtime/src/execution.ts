@@ -197,6 +197,7 @@ import {
   releaseAttemptTokens,
   requireWorktree,
   taskWorktree,
+  pinInterruptedHead,
 } from './worktree.js';
 import { mergesAgain } from './restore-resume.js';
 
@@ -3130,6 +3131,7 @@ export class TaskScheduler {
     const attempt = requireAttempt(db, attemptId);
     const worktree = requireWorktree(db, attempt.worktreeId);
     const head = existsSync(worktree.path) ? await resolveCommit(worktree.path, 'HEAD') : undefined;
+    await pinInterruptedHead(worktree.path, attemptId, head, this.opts.log);
     const task = db.select().from(schema.tasks).where(eq(schema.tasks.id, attempt.taskId)).get();
     if (task === undefined) return;
     changeJob(

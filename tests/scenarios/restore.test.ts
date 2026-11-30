@@ -266,6 +266,26 @@ describe('factory restore', () => {
     expect((await fresh.cli(['restore', backup])).code).toBe(1);
   });
 
+  it('two restores into one home at once: exactly one wins, and the other deletes none of its files', async () => {
+    const home = await initializedHome();
+    useFakeHarness(home, VALID_SCRIPT);
+    const rt = await startRuntime(home);
+    await registeredRepo(rt);
+    const backup = await makeBackup(home);
+    expect(await rt.stop()).toBe(0);
+    const target = emptyHome();
+    const results = await Promise.all(
+      [1, 2, 3].map(() =>
+        target.cli(['restore', backup, '--workspace-root', target.workspaceRoot]),
+      ),
+    );
+    expect(results.map((r) => r.code).sort()).toEqual([0, 1, 1]);
+    const copy = await startRuntime(target);
+    expect(await json(copy.request('/v1/restore'))).toMatchObject({ state: 'held' });
+    const [repo] = await json<[{ clonePath: string }]>(copy.request('/v1/repositories'));
+    expect(git(repo.clonePath, ['status', '--porcelain'])).toBe('');
+  });
+
   it("never starts on a backup's database that was only copied into a home", async () => {
     const home = await initializedHome();
     const rt = await startRuntime(home);

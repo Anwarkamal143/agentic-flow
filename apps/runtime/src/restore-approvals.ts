@@ -8,20 +8,29 @@
  * decision can be used, and no old Merge Gate result counts.
  */
 import { appendEvent, schema, type Tx } from '@factory/db';
-import { InboxDecisionSchema, mergeItemOptions, type ApprovalKind } from '@factory/domain';
-import { and, eq, inArray, isNull, ne } from 'drizzle-orm';
+import {
+  BlockerSchema,
+  InboxDecisionSchema,
+  IntegrationRewriteRouteSchema,
+  mergeItemOptions,
+  type ApprovalKind,
+} from '@factory/domain';
+import { and, asc, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import { openCleanupItem, pendingCleanups } from './cleanup.js';
 import { changeJobIn, readJobState, type JobState, type StageRunStepper } from './engine.js';
 import { newId } from './ids.js';
 import { bumpItem, type AnyApprovalRow } from './inbox-items.js';
 import { approvedMergeItem, mergePolicyOf, openMergeApproval } from './merge-approval.js';
-import { decidedRewrite } from './pull-request.js';
 import { addStageRun, latestStageRun } from './replan.js';
 import { pausedByRestore } from './restore-hold.js';
 
 const ACTOR = 'system:restore';
+type PullRequestRow = typeof schema.pullRequests.$inferSelect;
+
 /** The Stages whose decisions reach GitHub. */
 const DELIVERY = ['pull_request', 'merge_approval', 'merge'];
+/** How a human can decide to publish a rewritten Integration Branch. */
+const REWRITES: readonly string[] = IntegrationRewriteRouteSchema.options;
 const EXTERNAL_KINDS: readonly ApprovalKind[] = ['merge', 'cleanup', 'blocker'];
 
 /** Ends every unfinished Approval of an external action, in the release's transaction. */
@@ -76,22 +85,14 @@ function restartDelivery(
     .all();
   // Read before the approvals are ended, which is what makes them count.
   const approved = prs.flatMap((pr) => approvedMergeItem(tx, pr) ?? []);
-  tx.update(schema.pullRequests)
-    .set({ gateJson: null, gateEvaluatedAt: null })
-    .where(
-      inArray(
-        schema.pullRequests.id,
-        prs.map((pr) => pr.id),
-      ),
-    )
-    .run();
+  for (const pr of prs) clearGate(tx, pr, restoreId);
 
   const stages = new Map(state.stageRuns.map((r) => [r.id, r.stageId]));
   const merge = latestStageRun(state, 'merge');
   const merging =
     merge !== undefined && ['queued', 'running', 'waiting_human'].includes(merge.state);
   const options = JSON.stringify(mergeItemOptions(mergePolicyOf(tx, state), null));
-  for (const item of openExternalItems(tx, jobId, stages)) {
+  for (const item of openExternalItems(tx, { jobId, stages, restoreId })) {
     cancel(tx, item, restoreId);
     // One the merge held goes with it: the whole merge is approved again below.
     if (merging && item.stageRunId === merge.id) continue;
@@ -112,57 +113,51 @@ function restartDelivery(
     for (const item of approved) reopen(tx, item, restoreId, { optionsJson: options });
   }
 
-  // `pull_request` asks again by itself once no decided item says how to publish a rewrite.
-  if (latestStageRun(state, 'pull_request')?.state === 'queued') {
-    for (const pr of prs) {
-      for (const task of integrationTasks(tx, jobId, pr.repositoryId)) {
-        const rewrite = pr.taskId === task.id ? undefined : decidedRewrite(tx, task.id);
-        if (rewrite !== undefined) cancel(tx, requireItem(tx, rewrite.approvalId), restoreId);
-      }
-    }
+  // One whose pull request isn't this Task's yet wasn't published, whatever `pull_request` is
+  // doing. With none decided, it asks again by itself.
+  for (const task of integrationTasks(tx, jobId)) {
+    if (prs.some((pr) => pr.repositoryId === task.repositoryId && pr.taskId === task.id)) continue;
+    for (const item of decidedWith(tx, task.id, REWRITES)) cancel(tx, item, restoreId);
   }
+  askAgainToPush(tx, { state, step, restoreId });
   forgetAdoptedRewrites(tx, jobId, restoreId);
 }
 
 /** The Job's open `merge` items, and the Blocker Approvals its delivery or an Integration Task holds. */
 function openExternalItems(
   tx: Tx,
-  jobId: string,
-  stages: ReadonlyMap<string, string>,
+  input: { jobId: string; stages: ReadonlyMap<string, string>; restoreId: string },
 ): AnyApprovalRow[] {
+  const { jobId, stages, restoreId } = input;
   const integration = new Set(integrationTasks(tx, jobId).map((t) => t.id));
-  return tx
-    .select()
-    .from(schema.approvals)
-    .where(
-      and(
-        eq(schema.approvals.jobId, jobId),
-        eq(schema.approvals.state, 'open'),
-        inArray(schema.approvals.kind, ['merge', 'blocker']),
-        // The restore's own items are new already.
-        ne(schema.approvals.requestedBy, ACTOR),
-      ),
-    )
-    .all()
-    .filter(
-      (i) =>
-        i.kind === 'merge' ||
-        DELIVERY.includes(stages.get(i.stageRunId ?? '') ?? '') ||
-        integration.has(i.taskId ?? ''),
-    );
+  return (
+    tx
+      .select()
+      .from(schema.approvals)
+      .where(
+        and(
+          eq(schema.approvals.jobId, jobId),
+          eq(schema.approvals.state, 'open'),
+          inArray(schema.approvals.kind, ['merge', 'blocker']),
+        ),
+      )
+      .all()
+      // This restore's own are new already. An earlier one's are old, like any other.
+      .filter((i) => i.restoreId !== restoreId)
+      .filter(
+        (i) =>
+          i.kind === 'merge' ||
+          DELIVERY.includes(stages.get(i.stageRunId ?? '') ?? '') ||
+          integration.has(i.taskId ?? ''),
+      )
+  );
 }
 
-function integrationTasks(tx: Tx, jobId: string, repositoryId?: string) {
+function integrationTasks(tx: Tx, jobId: string) {
   return tx
     .select()
     .from(schema.tasks)
-    .where(
-      and(
-        eq(schema.tasks.jobId, jobId),
-        eq(schema.tasks.kind, 'integration'),
-        repositoryId === undefined ? undefined : eq(schema.tasks.repositoryId, repositoryId),
-      ),
-    )
+    .where(and(eq(schema.tasks.jobId, jobId), eq(schema.tasks.kind, 'integration')))
     .all();
 }
 
@@ -178,25 +173,71 @@ function forgetAdoptedRewrites(tx: Tx, jobId: string, restoreId: string): void {
       ...{ entityKind: 'task', entityId: task.id, jobId, type: 'task.rewrite_approval_dropped' },
       ...{ actor: ACTOR, payload: { restoreId, rewriteSha: task.foreignRewriteApprovedSha } },
     });
-    const adopted = tx
-      .select()
-      .from(schema.approvals)
-      .where(
-        and(
-          eq(schema.approvals.taskId, task.id),
-          eq(schema.approvals.kind, 'blocker'),
-          eq(schema.approvals.state, 'decided'),
-        ),
-      )
-      .all()
-      .filter(
-        (i) =>
-          i.decisionJson !== null &&
-          InboxDecisionSchema.parse(JSON.parse(i.decisionJson)).option === 'adopt_rewrite',
-      )
-      .at(-1);
+    const adopted = decidedWith(tx, task.id, ['adopt_rewrite']).at(-1);
     if (adopted !== undefined) cancel(tx, adopted, restoreId);
   }
+}
+
+/**
+ * A retry a human decided on `pull_request`'s Blocker, which would push once the
+ * Job is resumed: the Stage goes back to its Blocker, and it is asked again.
+ */
+function askAgainToPush(
+  tx: Tx,
+  ctx: { state: JobState; step: StageRunStepper; restoreId: string },
+): void {
+  const { state, step, restoreId } = ctx;
+  const run = latestStageRun(state, 'pull_request');
+  if (run?.state !== 'queued' || run.blockerJson === null) return;
+  const blocker = BlockerSchema.parse(JSON.parse(run.blockerJson));
+  const item = decidedWith(tx, blocker.taskId, ['retry_check', 'rescan'])
+    .filter((i) => i.stageRunId === run.id)
+    .at(-1);
+  if (item === undefined) return;
+  cancel(tx, item, restoreId);
+  const reason = 'the factory was restored: trying the push again needs a new Approval';
+  step(run, 'running', { reason });
+  const running = readJobState(tx, state.job.id).stageRuns.find((r) => r.id === run.id);
+  if (running === undefined) throw new Error(`no Stage Run ${run.id}`);
+  const back = blocker.reason === 'repository_not_writable' ? 'blocked' : 'waiting_human';
+  step(running, back, { reason, blocker });
+  reopen(tx, item, restoreId, {});
+}
+
+/** The Task's Blocker Approvals decided with one of these options, oldest first. */
+function decidedWith(tx: Tx, taskId: string, options: readonly string[]): AnyApprovalRow[] {
+  return tx
+    .select()
+    .from(schema.approvals)
+    .where(
+      and(
+        eq(schema.approvals.taskId, taskId),
+        eq(schema.approvals.kind, 'blocker'),
+        eq(schema.approvals.state, 'decided'),
+      ),
+    )
+    .orderBy(asc(sql`rowid`))
+    .all()
+    .filter(
+      (i) =>
+        i.decisionJson !== null &&
+        options.includes(InboxDecisionSchema.parse(JSON.parse(i.decisionJson)).option),
+    );
+}
+
+/** No old Merge Gate result counts: GitHub is read again first. */
+function clearGate(tx: Tx, pr: PullRequestRow, restoreId: string): void {
+  if (pr.gateJson === null) return;
+  const updated = tx
+    .update(schema.pullRequests)
+    .set({ gateJson: null, gateEvaluatedAt: null, version: pr.version + 1 })
+    .where(and(eq(schema.pullRequests.id, pr.id), eq(schema.pullRequests.version, pr.version)))
+    .run();
+  if (updated.changes !== 1) throw new Error(`pull request ${pr.id} changed during the release`);
+  appendEvent(tx, {
+    ...{ entityKind: 'pull_request', entityId: pr.id, jobId: pr.jobId },
+    ...{ type: 'merge_gate.cleared', actor: ACTOR, payload: { restoreId } },
+  });
 }
 
 /** Ends an item. Who decided it, when and how stay on it. */
@@ -257,14 +298,8 @@ function markReplacements(
         eq(schema.approvals.jobId, jobId),
         eq(schema.approvals.state, 'open'),
         inArray(schema.approvals.kind, kinds),
-        isNull(schema.approvals.restoreId),
+        or(isNull(schema.approvals.restoreId), ne(schema.approvals.restoreId, restoreId)),
       ),
     )
     .run();
-}
-
-function requireItem(tx: Tx, id: string): AnyApprovalRow {
-  const item = tx.select().from(schema.approvals).where(eq(schema.approvals.id, id)).get();
-  if (item === undefined) throw new Error(`no Inbox Item ${id}`);
-  return item;
 }

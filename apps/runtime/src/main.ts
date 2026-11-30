@@ -361,6 +361,7 @@ const backups = new BackupService({
   workspaceRoot: config.workspaceRoot,
   version,
   redact,
+  clock,
   crashAt,
   onCommit: () => {
     notify();
@@ -379,7 +380,7 @@ const retention = new RetentionService({
   },
   log,
 });
-if (!held) retention.recover();
+if (!held) retention.settle();
 
 /** A cancel a crash cut short opens its cleanup item now (ADR-0027). */
 if (!held) openMissingCleanupItems(database.db);

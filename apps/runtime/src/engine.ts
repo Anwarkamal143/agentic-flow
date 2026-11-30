@@ -42,7 +42,7 @@ export interface JobOperation {
   /** The Job version the caller saw, or `current` for the factory's own decisions. */
   expectedVersion: number | 'current';
   actor: string;
-  /** The only changes allowed to a Job a restore paused (ADR-0099): the restore itself, its resume, its cancel. */
+  /** The only changes allowed to a Job a restore paused (ADR-0099): the restore itself, its resume, its cancel, and an account change's hold. */
   whilePaused?: true;
 }
 

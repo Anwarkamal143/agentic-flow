@@ -5,8 +5,8 @@
  * once a day. A crash during a deletion is resumed. A deleted file is shown as
  * removed by retention.
  */
-import { existsSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, existsSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   createJob,
@@ -131,7 +131,6 @@ describe('retention', () => {
     const backup = await makeBackup(home);
     const backedUp = filesUnder(backup);
     const [{ clonePath }] = await json<[{ clonePath: string }]>(first.request('/v1/repositories'));
-    const refs = git(clonePath, ['for-each-ref']);
 
     // Never on by default, however old, also after a restart.
     expect(await retention(first)).toMatchObject({ enabledDays: null, lastRun: null });
@@ -163,6 +162,8 @@ describe('retention', () => {
     expect(await retention(rt)).toMatchObject({ enabledDays: 30, enabledBy: 'user:local' });
     expect(contents(home)).toEqual(expect.arrayContaining(before)); // not before its time
 
+    // After the restart, which pins the interrupted Attempt's head.
+    const refs = git(clonePath, ['for-each-ref']);
     clock.advance(DAY);
     await removed(rt);
     expect((await retention(rt)).lastRun).toMatchObject({ files: shown.files, days: 30 });
@@ -274,6 +275,45 @@ describe('retention', () => {
     clock.advance(400 * DAY);
     await new Promise((r) => setTimeout(r, 1_000));
     expect(await runs(rt)).toBe(3);
+  }, 90_000);
+
+  it('a file that can not be deleted is kept, recorded as kept, and never blocks a backup or a start', async () => {
+    const { home, rt, clock, hold, done, running } = await twoJobs();
+    rmSync(hold);
+    await waitForJob(rt, running.id, (j) => j.status === 'completed', 30_000);
+    clock.advance(60 * DAY);
+    await turnOn(home, 30);
+    const stored = contents(home);
+    const dirs = [...new Set(stored.map((f) => dirname(f)))];
+    const writable = (mode: number) => {
+      for (const dir of dirs) chmodSync(dir, mode);
+    };
+    writable(0o500);
+    try {
+      clock.advance(DAY);
+      await waitFor(
+        async () => (await retention(rt)).lastRun?.state === 'finished',
+        15_000,
+        `the run to finish\n${rt.output()}`,
+      );
+    } finally {
+      writable(0o700);
+    }
+    expect((await retention(rt)).lastRun).toMatchObject({ files: 0 });
+    expect(contents(home)).toEqual(stored);
+    expect((await artifacts(rt, done.id)).every((a) => a.removedAt === null)).toBe(true);
+    const kept = (await allEvents(rt)).filter((e) => e.type === 'artifact.kept');
+    expect(kept.length).toBeGreaterThan(0);
+    const backup = await makeBackup(home);
+    expect((await home.cli(['backup', 'verify', backup])).code).toBe(0);
+
+    // Off means off, also for what could not be deleted before.
+    expect((await home.cli(['retention', 'disable'])).code).toBe(0);
+    expect(await rt.stop()).toBe(0);
+    const again = await startRuntime(home, { env: clock.env });
+    await new Promise((r) => setTimeout(r, 1_000));
+    expect(contents(home)).toEqual(stored);
+    expect((await retention(again)).enabledDays).toBeNull();
   }, 90_000);
 
   it.each(['retention.after_marked', 'retention.after_unlinked'])(

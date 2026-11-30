@@ -24,7 +24,7 @@ import {
   type Blocker,
 } from '@factory/domain';
 import { readRestoreRecord, type FactoryHome, type RestoreRecord } from '@factory/home';
-import { and, eq, inArray, isNotNull, notInArray, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, isNull, notInArray, sql } from 'drizzle-orm';
 import type { Clock } from './clock.js';
 import {
   changeJobIn,
@@ -51,16 +51,22 @@ export interface TakeoverOptions {
 /**
  * Takes over a restored database at its first start. `held`: the factory is in
  * Restore Hold. `refused`: it is a backup's database, but not in a home that
- * `factory restore` made from that backup.
+ * `factory restore` made from that backup, or such a home without its database.
  */
 export function takeOverRestore(
   opts: TakeoverOptions,
 ): { kind: 'normal' } | { kind: 'held' } | { kind: 'refused'; problem: string } {
   const { db, home } = opts;
   const restore = unreleasedRestore(db);
+  const record = readRestoreRecord(home);
+  if (record !== undefined && !hasRestore(db, record.backupId)) {
+    return {
+      kind: 'refused',
+      problem: `this home was restored from backup ${record.backupId}, but ${home.dbPath} is not its database. Restore it again into an empty directory`,
+    };
+  }
   if (restore === undefined) return { kind: 'normal' };
   if (restore.state !== 'snapshot') return { kind: 'held' };
-  const record = readRestoreRecord(home);
   if (record?.backupId !== restore.id) {
     return {
       kind: 'refused',
@@ -74,6 +80,13 @@ export function takeOverRestore(
     { behavior: 'immediate' },
   );
   return { kind: 'held' };
+}
+
+/** Whether the database is, or was made from, that backup's. */
+function hasRestore(db: FactoryDb, backupId: string): boolean {
+  const { restores } = schema;
+  const row = db.select({ id: restores.id }).from(restores).where(eq(restores.id, backupId)).get();
+  return row !== undefined;
 }
 
 function takeOver(tx: Tx, opts: TakeoverOptions, restore: RestoreRow, record: RestoreRecord): void {
@@ -149,11 +162,30 @@ function takeOver(tx: Tx, opts: TakeoverOptions, restore: RestoreRow, record: Re
   // Permission to delete is never inherited: it needs a new preview here.
   turnRetentionOff(tx, ACTOR, 'restored from a backup');
 
-  // Its own row was still running when its database was copied.
-  tx.update(schema.backups)
+  // The items opened above are this restore's own: they aren't replaced at its release.
+  tx.update(schema.approvals)
+    .set({ restoreId: restore.id })
+    .where(
+      and(
+        eq(schema.approvals.requestedBy, ACTOR),
+        eq(schema.approvals.state, 'open'),
+        isNull(schema.approvals.restoreId),
+      ),
+    )
+    .run();
+
+  // Its own row was still running when its database was copied. What it ended with isn't known here.
+  const own = tx
+    .update(schema.backups)
     .set({ state: 'succeeded' })
     .where(and(eq(schema.backups.id, restore.id), eq(schema.backups.state, 'running')))
     .run();
+  if (own.changes === 1) {
+    appendEvent(tx, {
+      ...{ entityKind: 'backup', entityId: restore.id, type: 'backup.succeeded', actor: ACTOR },
+      payload: { restored: true },
+    });
+  }
   const updated = tx
     .update(schema.restores)
     .set({ state: 'held', startedAt: now, version: sql`${schema.restores.version} + 1` })

@@ -4,6 +4,7 @@
  * never parsed, so neither attributes nor the content itself can hide a file.
  */
 import { spawn } from 'node:child_process';
+import { assertGitAllowed } from './limits.js';
 
 export interface AddedFile {
   path: string;
@@ -154,6 +155,7 @@ async function readObjects(repo: string, ids: readonly string[]): Promise<Map<st
 
 function run(repo: string, args: readonly string[], input = ''): Promise<Buffer> {
   return new Promise((resolve, reject) => {
+    assertGitAllowed(args);
     const child = spawn('git', ['-C', repo, ...CONFIG, ...args], {
       env: { PATH: process.env['PATH'], ...ENV },
       stdio: ['pipe', 'pipe', 'pipe'],

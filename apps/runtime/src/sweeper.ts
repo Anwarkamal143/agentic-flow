@@ -25,7 +25,7 @@ import { leaseExpiry, releaseClaim, setLeaseTtlForTests } from './claim.js';
 import { changeJob, stepAttempt, stepTask, stepWorktree } from './engine.js';
 import { parseProcess, settleExecution } from './execution.js';
 import { stopIfAlive, worktreeStatus } from './recovery.js';
-import { releaseAttemptTokens, requireWorktree } from './worktree.js';
+import { pinInterruptedHead, releaseAttemptTokens, requireWorktree } from './worktree.js';
 
 const ACTOR = 'system:sweeper';
 const IN_PROGRESS = ['running', 'verifying', 'in_review'];
@@ -210,6 +210,7 @@ async function sweepAttempt(
     `sweeper: the lease of Attempt ${attemptId} expired at ${expiresAt} (${state}, process ${process}, Worktree ${worktree}): ${decision.kind}`,
   );
   const head = worktree === 'unknown' ? undefined : await resolveCommit(worktreeRow.path, 'HEAD');
+  await pinInterruptedHead(worktreeRow.path, attemptId, head, opts.log);
 
   changeJob(
     db,

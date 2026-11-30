@@ -6,7 +6,7 @@
  * written last, so a restore that was cut short can't be started.
  */
 import { existsSync, readdirSync } from 'node:fs';
-import { chmod, copyFile, mkdir, readFile, rm } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { KNOWN_MIGRATIONS, openSnapshot, schema } from '@factory/db';
 import { restoreClone } from '@factory/git';
@@ -18,9 +18,14 @@ import {
   writeRestoreRecord,
   type FactoryHome,
 } from '@factory/home';
-import { isInside, realTarget } from './files.js';
+import { ClaimedDirectory, DirectoryTaken, isInside, realTarget } from './files.js';
 import type { Manifest } from './manifest.js';
 import { verifyBackup } from './verify.js';
+
+/** What a restore makes in the home. */
+const HOME_ENTRIES = [
+  ...['artifacts', 'logs', 'run', 'factory.db', 'restore.json', 'config.json', 'token'],
+];
 
 /** Why nothing was restored, in words the operator reads. */
 export class RestoreRefused extends Error {}
@@ -57,20 +62,19 @@ export async function restoreBackup(input: {
       `a newer version of the factory made this backup (${manifest.versions.factory}): restore it with that one`,
     );
   }
-  const made = [home.root, workspaceRoot].map((dir) => ({ dir, existed: existsSync(dir) }));
+  const claimed: { dir: ClaimedDirectory; entries: string[] }[] = [];
   try {
+    // The home first: the workspace root can be inside it.
+    claimed.push({ dir: await ClaimedDirectory.claim(home.root), entries: HOME_ENTRIES });
+    claimed.push({ dir: await ClaimedDirectory.claim(workspaceRoot), entries: ['clones'] });
     await write({ backup, home, workspaceRoot, manifest });
+    for (const { dir } of claimed) await dir.complete();
+    // Last, so a restore that was cut short can't be started.
+    createToken(home);
   } catch (err) {
-    // Both were empty, so everything in them is this restore's.
-    for (const { dir, existed } of made) {
-      if (!existed) await rm(dir, { recursive: true, force: true });
-      else {
-        for (const entry of readdirSync(dir)) {
-          await rm(join(dir, entry), { recursive: true, force: true });
-        }
-      }
-    }
-    throw err;
+    // Only what this restore made, and only in the directories it claimed.
+    for (const { dir, entries } of claimed.reverse()) await dir.undo(entries);
+    throw err instanceof DirectoryTaken ? new RestoreRefused(err.message) : err;
   }
   return { manifest, workspaceRoot };
 }
@@ -83,7 +87,6 @@ async function write(input: {
 }): Promise<void> {
   const { backup, home, workspaceRoot, manifest } = input;
   ensureHomeDirs(home);
-  await mkdir(workspaceRoot, { recursive: true, mode: 0o700 });
   for (const { path } of manifest.files.filter((f) => f.path.startsWith('artifacts/'))) {
     const target = join(home.root, path);
     await mkdir(dirname(target), { recursive: true, mode: 0o700 });
@@ -116,7 +119,6 @@ async function write(input: {
     clones,
   });
   writeConfig(home, { ...FactoryConfigSchema.parse(config), workspaceRoot });
-  createToken(home);
 }
 
 function repositoriesOf(backup: string) {

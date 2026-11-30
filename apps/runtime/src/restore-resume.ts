@@ -66,6 +66,10 @@ export class RestoredJobs {
   ): Promise<ResumedWorktree[]> {
     const { db } = this.deps;
     const { job } = readJobState(db, jobId);
+    const paused = pausedByRestore(db, jobId);
+    if (paused === null) {
+      throw new ApiFailure(409, 'job_not_held', `Job ${jobId} is not paused`);
+    }
     if (job.version !== expectedVersion) {
       throw new ApiFailure(
         409,
@@ -87,7 +91,8 @@ export class RestoredJobs {
     const made: (LostWorktree & Pick<ResumedWorktree, 'kept'>)[] = [];
     for (const lost of lostWorktrees(db, jobId)) {
       const { worktree, clonePath, commit } = lost;
-      const keptRef = `refs/factory/unrecorded/${worktree.id}`;
+      // One for each restore: a Worktree can be lost again, with other commits.
+      const keptRef = `refs/factory/unrecorded/${paused.restoreId}/${worktree.id}`;
       const kept = await recreateWorktree({
         ...{ repo: clonePath, path: worktree.path, branch: worktree.branch, sha: commit, keptRef },
       });

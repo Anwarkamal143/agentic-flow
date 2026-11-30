@@ -447,6 +447,36 @@ describe('resuming a restored Job', () => {
     expect(readFileSync(clock.path, 'utf8')).toBe('3600000\n');
   }, 90_000);
 
+  it('an account change still applies while a restored Job is paused, and the factory starts', async () => {
+    const home = await initializedHome();
+    useFakeHarness(home, VALID_SCRIPT);
+    const original = await startRuntime(home);
+    const repo = await registeredRepo(original, { planApproval: 'required' });
+    const job = await createJob(original, repo.id);
+    await waitForJob(original, job.id, waitsForHuman, 20_000);
+    const backup = await makeBackup(home);
+    expect(await original.stop()).toBe(0);
+
+    const rt = await releasedCopy(backup);
+    const change = ['account', 'change', '--new', 'Second login'];
+    const seen = await rt.home.cli([...change, '--json']);
+    const { preview } = JSON.parse(seen.stdout) as { preview: string };
+    const confirmed = await rt.home.cli([...change, '--confirm', preview]);
+    expect(confirmed.code, confirmed.stderr).toBe(0);
+    expect(await rt.stop()).toBe(0);
+
+    const after = await startRuntime(rt.home);
+    const accounts = await json<{ name: string; active: boolean }[]>(
+      after.request('/v1/harness-accounts'),
+    );
+    expect(accounts.find((a) => a.active)?.name).toBe('Second login');
+    expect((await jobOf(after, job.id)).pausedByRestore).not.toBeNull();
+    // Each is a decision of its own: the restore's pause first, then the change's hold.
+    await resume(after, job.id);
+    expect((await jobOf(after, job.id)).pausedByRestore).toBeNull();
+    expect(await resume(after, job.id)).toMatch(/Harness Account active now/);
+  }, 60_000);
+
   it('never carries out a cleanup decided before the backup, and asks again', async () => {
     const gh = await fakeGitHub();
     const original = await githubFactory(gh, VALID_SCRIPT);

@@ -26,7 +26,7 @@ import {
   type RunningRuntime,
 } from '../support/factory.js';
 import { filesUnder } from '../support/files.js';
-import { killGroupsOnFinish, waitFor } from '../support/processes.js';
+import { factoryGroups, killGroup, killGroupsOnFinish, waitFor } from '../support/processes.js';
 import { scriptWith, VALID_SCRIPT, validTaskResponse } from '../support/scripts.js';
 
 interface BackupBody {
@@ -174,6 +174,37 @@ describe('factory backup create', () => {
     expect(page).toContain('No backup has succeeded');
     expect(page).toContain('data-testid="backup-failed"');
     expect(page).toContain(sha);
+  });
+
+  it('keeps the commit of an Attempt a crash interrupted, even once its Retry rewrote the work', async () => {
+    const home = await initializedHome();
+    const started = join(tempDir(), 'started');
+    const interrupted = validTaskResponse();
+    interrupted.steps.push({ run: `git rev-parse HEAD > ${started}; sleep 60` });
+    const rewrite = validTaskResponse();
+    rewrite.steps.unshift({ run: 'git reset -q --hard HEAD~1' });
+    useFakeHarness(home, scriptWith({}, { 'add-sum': [interrupted, rewrite] }));
+    const first = await startRuntime(home);
+    killGroupsOnFinish(first);
+    const repo = await registeredRepo(first);
+    const job = await createJob(first, repo.id);
+    await waitFor(
+      () => existsSync(started) && readFileSync(started, 'utf8').length > 40,
+      20_000,
+      'the first Attempt',
+    );
+    const sha = readFileSync(started, 'utf8').trim();
+    await first.kill();
+    for (const group of factoryGroups(home.dir)) killGroup(group);
+
+    const rt = await startRuntime(home);
+    killGroupsOnFinish(rt);
+    await waitForJob(rt, job.id, (j) => j.status === 'completed', 30_000);
+    const attempts = await json<AttemptBody[]>(rt.request(`/v1/jobs/${job.id}/attempts`));
+    expect(attempts[0]).toMatchObject({ state: 'interrupted', headSha: sha });
+    pruneUnreachable(await cloneOf(rt));
+    const made = await home.cli(['backup', 'create', join(tempDir(), 'backup')]);
+    expect(made.code, made.stderr).toBe(0);
   });
 
   it('fails when an Artifact it needs is missing or changed', async () => {

@@ -11,6 +11,7 @@ import { execFile } from 'node:child_process';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { GitError } from './index.js';
+import { assertGitAllowed } from './limits.js';
 
 /** Where a needed commit that no ref reaches is kept, in the bundle and in a restored clone. */
 export const KEPT_COMMIT_PREFIX = 'refs/factory/kept/';
@@ -212,6 +213,7 @@ function run(
 ): Promise<string> {
   const args = ['-C', repo, ...CONFIG, ...command];
   return new Promise((resolve, reject) => {
+    assertGitAllowed(args);
     const child = execFile(
       'git',
       args,
