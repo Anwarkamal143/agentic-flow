@@ -20,6 +20,7 @@ import {
   AccountChangeStateSchema,
   BackupSchema,
   RestoreSchema,
+  RetentionSchema,
   BudgetSchema,
   HarnessAccountSchema,
   JobUsageSchema,
@@ -67,6 +68,7 @@ import {
   type AccountChangeState,
   type Backup,
   type Restore,
+  type Retention,
   type Budget,
   type HarnessAccount,
   type JobUsage,
@@ -171,6 +173,11 @@ export function budgets(): Promise<Budget[]> {
 /** The restore this factory was made by (ADR-0098); null when it wasn't restored. */
 export function restore(): Promise<Restore | null> {
   return get('/v1/restore', RestoreSchema.nullable());
+}
+
+/** Retention's period and last run (ADR-0101). */
+export function retention(): Promise<Retention> {
+  return get('/v1/retention', RetentionSchema);
 }
 
 /** Every backup the factory made or tried to, newest first (ADR-0097). */
@@ -296,7 +303,7 @@ export function repositories(): Promise<Repository[]> {
 export async function artifact(id: string): Promise<{ artifact: Artifact; content: unknown }> {
   const base = `/v1/artifacts/${encodeURIComponent(id)}`;
   const meta = await get(base, ArtifactSchema);
-  const content = await get(`${base}/content`, z.unknown());
+  const content = meta.removedAt === null ? await get(`${base}/content`, z.unknown()) : undefined;
   return { artifact: meta, content };
 }
 

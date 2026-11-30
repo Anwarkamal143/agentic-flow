@@ -126,7 +126,7 @@ export class RestoreService {
           'that is not the report of the newest checks since the runtime started. Check again (factory hold check), review the new report, and release on that one',
         );
       }
-      supersedeExternalApprovals(tx, this.deps.db, row.id);
+      supersedeExternalApprovals(tx, row.id);
       const values = { state: 'released', releasedAt: now, releasedBy: actor };
       this.record(tx, row, actor, {
         action: 'restore.released',

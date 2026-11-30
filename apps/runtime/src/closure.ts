@@ -27,6 +27,8 @@ export const CRASH_POINTS = [
   'closure.after_report',
   'rebuild.after_worktree',
   'rebuild.after_merge',
+  'retention.after_marked',
+  'retention.after_unlinked',
   'secret_scan.after_published',
   'pull_request.after_create',
   'pull_request.after_comment',
@@ -41,7 +43,9 @@ export interface ClosureDeps {
    * Test-only fault injection: the runtime kills itself (SIGKILL) at this
    * point. Unset in normal use. `account_change.after_activate`: the account
    * changed, but `config.json` isn't written yet (ADR-0096).
-   * `backup.before_manifest`: only a backup's manifest is missing (ADR-0097). `budget.after_stop_requested`: a Budget's
+   * `backup.before_manifest`: only a backup's manifest is missing (ADR-0097).
+   * `retention.after_marked` and `retention.after_unlinked`: retention marked a content it
+   * deletes, or has just deleted it (ADR-0101). `budget.after_stop_requested`: a Budget's
    * hard limit asked to stop a Harness Run, which still runs (ADR-0095).
    * `closure.after_report`: once the Delivery
    * Report is recorded. `rebuild.after_worktree` and `rebuild.after_merge`:

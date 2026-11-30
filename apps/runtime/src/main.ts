@@ -74,6 +74,7 @@ import { enterRestoreHold, holdReason, refuseGitHub } from './restore-hold.js';
 import { takeOverRestore } from './restore-takeover.js';
 import { RestoredJobs } from './restore-resume.js';
 import { RestoreService } from './restores.js';
+import { RetentionService } from './retention.js';
 import { applyLeaseKnobs, parseLeaseKnobs } from './sweeper.js';
 
 const ACTOR = 'system:runtime';
@@ -367,6 +368,18 @@ const backups = new BackupService({
   log,
 });
 backups.recover();
+const retention = new RetentionService({
+  db: database.db,
+  clock,
+  homeRoot: home.root,
+  artifacts,
+  crashAt,
+  onCommit: () => {
+    notify();
+  },
+  log,
+});
+if (!held) retention.recover();
 
 /** A cancel a crash cut short opens its cleanup item now (ADR-0027). */
 if (!held) openMissingCleanupItems(database.db);
@@ -582,6 +595,7 @@ const app = createApp({
     accountChange: accountChanges.state(),
     github: { pause: githubPause.state() },
     backups: backups.state(),
+    retention: retention.show(),
     restore: restores.current(),
     onboarding: onboarding.show(),
   }),
@@ -589,6 +603,7 @@ const app = createApp({
   accounts,
   accountChanges,
   backups,
+  retention,
   restores,
   restoredJobs,
   holdReason: () => holdReason(database.db),
@@ -659,6 +674,7 @@ const server = serve({ fetch: app.fetch, hostname: RUNTIME_HOST, port: requested
     poller.start();
     intake.start();
     merger.start();
+    retention.start();
   }
   writeRuntimeRecord(home, {
     pid: process.pid,
@@ -700,6 +716,7 @@ function shutdown(reason: string): void {
     intake.close(),
     merger.close(),
     backups.close(),
+    retention.close(),
   ]);
   server.close(() => {
     void stopped.then(() => {

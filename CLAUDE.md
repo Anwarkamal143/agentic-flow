@@ -77,6 +77,7 @@ pnpm factory <cmd> # run the built CLI: init | start | status | stop | doctor | 
                    #   | restore <backup> [--workspace-root <dir>]   (makes FACTORY_HOME, which must be empty; it starts in Restore Hold)
                    #   | hold show | hold confirm-original-stopped --expect-version <n> | hold check | hold release --report <id> --expect-version <n>
                    #   (a restored factory: then restart it, and resume or cancel each unfinished Job)
+                   #   | retention show | retention preview [--days <n>] | retention enable --preview <id> --days <n> | retention disable   (off until then)
                    #   | budget list | budget set <job|project|account> <id|name> <tokens|usd> [--warn|--soft|--hard <n|off>] [--cancel-on-hard true|false] [--expect-version <n>]
                    #   a Budget's Inbox Item: inbox decide <id> authorize --expect-version <n> --amount <n>   (or keep_paused)
                    #   | config export | config import <file> [--apply --expect-version <n>]   (YAML of every level by name; diff first, then one audited apply)

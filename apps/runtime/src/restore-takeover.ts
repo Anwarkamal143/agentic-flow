@@ -35,6 +35,7 @@ import {
   type StageRunStepper,
 } from './engine.js';
 import { settleExecution } from './keep-going.js';
+import { turnRetentionOff } from './retention.js';
 import { endPause, unreleasedRestore, type RestoreRow } from './restore-hold.js';
 import { latestStageRunOfTask } from './task-stage.js';
 
@@ -144,6 +145,9 @@ function takeOver(tx: Tx, opts: TakeoverOptions, restore: RestoreRow, record: Re
       ...{ actor: ACTOR, payload: { restoreId: restore.id } },
     });
   }
+
+  // Permission to delete is never inherited: it needs a new preview here.
+  turnRetentionOff(tx, ACTOR, 'restored from a backup');
 
   // Its own row was still running when its database was copied.
   tx.update(schema.backups)

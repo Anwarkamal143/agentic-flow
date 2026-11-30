@@ -35,6 +35,7 @@ import {
   redactSnapshot,
   schema,
   type DatabaseHandle,
+  type FactoryDb,
   type Snapshot,
 } from '@factory/db';
 import {
@@ -46,7 +47,7 @@ import {
 } from '@factory/domain';
 import { bundleClone, git, pauseRefDeletion } from '@factory/git';
 import { FactoryConfigSchema, type FactoryHome } from '@factory/home';
-import { and, desc, eq, sql } from 'drizzle-orm';
+import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import { renderContent, sha256 } from './artifacts.js';
 import type { CrashPoint } from './closure.js';
 import { ApiFailure } from './errors.js';
@@ -136,24 +137,7 @@ export class BackupService {
       files: null,
       bytes: null,
     };
-    this.deps.database.db.transaction(
-      (tx) => {
-        const running = tx
-          .select({ id: schema.backups.id })
-          .from(schema.backups)
-          .where(eq(schema.backups.state, 'running'))
-          .get();
-        if (running !== undefined) {
-          throw new ApiFailure(409, 'backup_running', `backup ${running.id} is still running`);
-        }
-        tx.insert(schema.backups).values(row).run();
-        appendEvent(tx, {
-          ...{ entityKind: 'backup', entityId: row.id, type: 'backup.started', actor },
-          payload: { directory: target },
-        });
-      },
-      { behavior: 'immediate' },
-    );
+    beginBackup(this.deps.database.db, row);
     this.deps.onCommit();
     this.inFlight = this.run(row);
     return toBackup(row);
@@ -269,6 +253,9 @@ export class BackupService {
     const rows = snapshot.db
       .selectDistinct({ path: artifacts.path, contentHash: artifacts.contentHash })
       .from(artifacts)
+      // What retention deleted isn't needed, and the copy says it is gone.
+      .leftJoin(schema.artifactRemovals, eq(schema.artifactRemovals.artifactId, artifacts.id))
+      .where(isNull(schema.artifactRemovals.artifactId))
       .all();
     const written = new Set<string>();
     for (const { path, contentHash } of rows) {
@@ -418,6 +405,44 @@ export class BackupService {
     this.throwIfStopping();
     await immediate();
   }
+}
+
+/**
+ * Records a running backup, in one transaction that no retention run can start
+ * in between. Refused while another backup or a retention run is running.
+ * Exported for the integration tier, which races it against retention.
+ */
+export function beginBackup(db: FactoryDb, row: BackupRow): void {
+  db.transaction(
+    (tx) => {
+      const running = tx
+        .select({ id: schema.backups.id })
+        .from(schema.backups)
+        .where(eq(schema.backups.state, 'running'))
+        .get();
+      if (running !== undefined) {
+        throw new ApiFailure(409, 'backup_running', `backup ${running.id} is still running`);
+      }
+      const retention = tx
+        .select({ id: schema.retentionRuns.id })
+        .from(schema.retentionRuns)
+        .where(eq(schema.retentionRuns.state, 'running'))
+        .get();
+      if (retention !== undefined) {
+        throw new ApiFailure(
+          409,
+          'retention_running',
+          'retention is deleting files right now: try again once it has finished',
+        );
+      }
+      tx.insert(schema.backups).values(row).run();
+      appendEvent(tx, {
+        ...{ entityKind: 'backup', entityId: row.id, type: 'backup.started' },
+        ...{ actor: row.requestedBy, payload: { directory: row.directory } },
+      });
+    },
+    { behavior: 'immediate' },
+  );
 }
 
 /** Waits until a written file is on disk. */

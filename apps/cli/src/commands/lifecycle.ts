@@ -12,6 +12,7 @@ import {
 import {
   API_KEY_BILLING_NOTE,
   type BackupsState,
+  type Retention,
   type Restore,
   type Billing,
   type GitHubState,
@@ -19,6 +20,7 @@ import {
   describeAccountChangeState,
   describeAccountPause,
   describeBackups,
+  describeRetention,
   describeRestore,
   type AccountChangeState,
   type AccountPause,
@@ -42,6 +44,7 @@ interface StatusBody {
   account?: { name: string; pause: AccountPause | null } | null;
   github: GitHubState;
   backups: BackupsState;
+  retention: Retention;
   restore: Restore | null;
   onboarding: Pick<Onboarding, 'steps' | 'lastCompleted' | 'next' | 'finished'>;
 }
@@ -139,6 +142,7 @@ export async function status(opts: { json: boolean }): Promise<number> {
       (change === undefined ? '' : `  account change: ${change}\n`) +
       `  github:         ${describePause(body.github)}\n` +
       `  backup:         ${describeBackups(body.backups)}\n` +
+      `  retention:      ${describeRetention(body.retention)}\n` +
       `  setup:          ${describeOnboarding(body.onboarding)}\n`,
   );
   return 0;

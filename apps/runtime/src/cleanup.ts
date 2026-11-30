@@ -226,7 +226,7 @@ export function openMissingCleanupItems(db: FactoryDb): number {
 }
 
 /** Decided items with something to carry out and no `cleanup.completed`. */
-export function pendingCleanups(db: FactoryDb): ApprovalRow[] {
+export function pendingCleanups(db: FactoryDb | Tx): ApprovalRow[] {
   return db
     .select()
     .from(schema.approvals)
@@ -662,7 +662,7 @@ export class CleanupWorker {
 /** A decided item's effect on each Repository of its Job (by id): only that Repository's answers. */
 type ChoicesOf = (repositoryId: string) => CleanupChoices;
 
-function choicesOf(db: FactoryDb, row: ApprovalRow): ChoicesOf {
+function choicesOf(db: FactoryDb | Tx, row: ApprovalRow): ChoicesOf {
   if (row.decisionJson === null) throw new Error(`cleanup item ${row.id} has no decision`);
   const decision = InboxDecisionSchema.parse(JSON.parse(row.decisionJson));
   const prefixes = answerPrefixes(db, row);

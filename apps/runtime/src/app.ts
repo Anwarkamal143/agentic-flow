@@ -31,6 +31,9 @@ import {
   type AccountChangeState,
   type AccountPause,
   type BackupsState,
+  type Retention,
+  EnableRetentionInputSchema,
+  PreviewRetentionInputSchema,
   type Restore,
   ConfirmOriginalStoppedInputSchema,
   ReleaseRestoreInputSchema,
@@ -69,6 +72,7 @@ import type { OnboardingService } from './onboarding.js';
 import { refusedInHold } from './restore-hold.js';
 import type { RestoredJobs } from './restore-resume.js';
 import type { RestoreService } from './restores.js';
+import type { RetentionService } from './retention.js';
 import type { RepositoryService } from './repositories.js';
 
 export interface RuntimeStatus {
@@ -99,6 +103,8 @@ export interface RuntimeStatus {
   github: GitHubState;
   /** The running backup, and the newest that succeeded and failed (ADR-0097). */
   backups: BackupsState;
+  /** Retention's period and last run (ADR-0101). */
+  retention: Retention;
   /** The restore it was made by, with its Restore Hold (ADR-0098); null when it wasn't restored. */
   restore: Restore | null;
   /** The onboarding wizard's progress (ADR-0074). */
@@ -131,6 +137,8 @@ export interface AppDeps {
   accountChanges: AccountChangeService;
   /** Backups of the running factory (ADR-0097). */
   backups: BackupService;
+  /** Deleting old, non-essential files, once a human turned it on (ADR-0101). */
+  retention: RetentionService;
   /** The restore this factory was made by, if any, and its hold (ADR-0099). */
   restores: RestoreService;
   /** Resumes the Jobs a restore paused (ADR-0100). */
@@ -214,6 +222,18 @@ export function createApp(deps: AppDeps): Hono {
     return c.json(deps.accountChanges.confirm(input, OPERATOR));
   });
   app.post('/v1/account-changes/withdraw', (c) => c.json(deps.accountChanges.withdraw(OPERATOR)));
+
+  app.get('/v1/retention', (c) => c.json(deps.retention.show()));
+  app.get('/v1/retention/audit', (c) => c.json(deps.retention.audit()));
+  app.post('/v1/retention/preview', async (c) => {
+    const { days } = await parseBody(c, PreviewRetentionInputSchema);
+    return c.json(deps.retention.preview(days));
+  });
+  app.post('/v1/retention/enable', async (c) => {
+    const input = await parseBody(c, EnableRetentionInputSchema);
+    return c.json(deps.retention.enable(input, OPERATOR));
+  });
+  app.post('/v1/retention/disable', (c) => c.json(deps.retention.disable(OPERATOR)));
 
   app.get('/v1/restore', (c) => c.json(deps.restores.current()));
   app.get('/v1/restore/audit', (c) => c.json(deps.restores.audit()));

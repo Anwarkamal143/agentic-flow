@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openSnapshot, schema } from '@factory/db';
 import { checkBundle } from '@factory/git';
-import { eq } from 'drizzle-orm';
+import { eq, isNull } from 'drizzle-orm';
 import { entriesUnder, hashFile } from './files.js';
 import { MANIFEST_FILE, readManifest, type Manifest } from './manifest.js';
 import { neededCommits } from './needed-commits.js';
@@ -75,6 +75,11 @@ function databaseProblems(dir: string, manifest: Manifest): string[] {
     for (const { path } of db
       .select({ path: schema.artifacts.path })
       .from(schema.artifacts)
+      .leftJoin(
+        schema.artifactRemovals,
+        eq(schema.artifactRemovals.artifactId, schema.artifacts.id),
+      )
+      .where(isNull(schema.artifactRemovals.artifactId))
       .all()) {
       if (!listed.has(path)) problems.push(`Artifact content ${path} is missing`);
     }

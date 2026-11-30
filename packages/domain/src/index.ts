@@ -59,3 +59,4 @@ export * from './artifacts.js';
 export * from './events.js';
 export * from './backup.js';
 export * from './restore.js';
+export * from './retention.js';

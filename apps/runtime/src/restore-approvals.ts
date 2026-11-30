@@ -7,7 +7,7 @@
  * decision gets a new item, with another id, version and subject. No old
  * decision can be used, and no old Merge Gate result counts.
  */
-import { appendEvent, schema, type FactoryDb, type Tx } from '@factory/db';
+import { appendEvent, schema, type Tx } from '@factory/db';
 import { InboxDecisionSchema, mergeItemOptions, type ApprovalKind } from '@factory/domain';
 import { and, eq, inArray, isNull, ne } from 'drizzle-orm';
 import { openCleanupItem, pendingCleanups } from './cleanup.js';
@@ -25,8 +25,8 @@ const DELIVERY = ['pull_request', 'merge_approval', 'merge'];
 const EXTERNAL_KINDS: readonly ApprovalKind[] = ['merge', 'cleanup', 'blocker'];
 
 /** Ends every unfinished Approval of an external action, in the release's transaction. */
-export function supersedeExternalApprovals(tx: Tx, db: FactoryDb, restoreId: string): void {
-  const cleanups = new Set(pendingCleanups(db).map((i) => i.id));
+export function supersedeExternalApprovals(tx: Tx, restoreId: string): void {
+  const cleanups = new Set(pendingCleanups(tx).map((i) => i.id));
   for (const { id: jobId, status } of tx.select().from(schema.jobs).all()) {
     if (status === 'cancelled') {
       restartCleanup(tx, { jobId, restoreId, pending: cleanups });

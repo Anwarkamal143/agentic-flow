@@ -50,6 +50,8 @@ export const ArtifactSchema = z.object({
   contentHash: z.string(),
   schemaVersion: z.number().int().positive(),
   createdAt: z.string(),
+  /** When retention deleted its content (ADR-0101); null while it is stored. */
+  removedAt: z.string().nullable(),
 });
 export type Artifact = z.infer<typeof ArtifactSchema>;
 

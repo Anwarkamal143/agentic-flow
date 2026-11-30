@@ -1200,3 +1200,51 @@ export const restoredJobs = sqliteTable(
   },
   (t) => [primaryKey({ columns: [t.restoreId, t.jobId] }), index('restored_jobs_job').on(t.jobId)],
 );
+
+/** Retention's settings (ADR-0101): one row, `id` is always `retention`, written on the first preview. */
+export const retention = sqliteTable('retention', {
+  id: text('id').primaryKey(),
+  /** The period in force; null: nothing is deleted. */
+  enabledDays: integer('enabled_days'),
+  enabledAt: text('enabled_at'),
+  enabledBy: text('enabled_by'),
+  /** The newest preview: only its period can be turned on. */
+  previewId: text('preview_id'),
+  previewDays: integer('preview_days'),
+  version: integer('version').notNull(),
+});
+
+/** One run of retention. At most one is running, and never beside a backup. */
+export const retentionRuns = sqliteTable(
+  'retention_runs',
+  {
+    id: text('id').primaryKey(),
+    /** `running | finished`. */
+    state: text('state').notNull(),
+    days: integer('days').notNull(),
+    startedAt: text('started_at').notNull(),
+    finishedAt: text('finished_at'),
+    files: integer('files').notNull(),
+    bytes: integer('bytes').notNull(),
+  },
+  (t) => [
+    uniqueIndex('retention_runs_running')
+      .on(t.state)
+      .where(sql`"state" = 'running'`),
+  ],
+);
+
+/** An Artifact whose content retention deleted. Its own row never changes. */
+export const artifactRemovals = sqliteTable('artifact_removals', {
+  artifactId: text('artifact_id')
+    .primaryKey()
+    .references(() => artifacts.id),
+  runId: text('run_id')
+    .notNull()
+    .references(() => retentionRuns.id),
+  contentHash: text('content_hash').notNull(),
+  bytes: integer('bytes').notNull(),
+  /** `removing` before the file is deleted, `removed` after. */
+  state: text('state').notNull(),
+  removedAt: text('removed_at'),
+});

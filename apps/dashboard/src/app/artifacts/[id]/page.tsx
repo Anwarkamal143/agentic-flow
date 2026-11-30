@@ -48,9 +48,13 @@ export default async function ArtifactPage({ params }: { params: Promise<{ id: s
             <code className="font-mono text-xs break-all">{a.contentHash}</code>
           </Field>
         </dl>
-        <pre className="overflow-x-auto rounded-md bg-muted p-3 text-xs">
-          {JSON.stringify(content, null, 2)}
-        </pre>
+        {a.removedAt === null ? (
+          <pre className="overflow-x-auto rounded-md bg-muted p-3 text-xs">
+            {JSON.stringify(content, null, 2)}
+          </pre>
+        ) : (
+          <p className="text-sm">Removed by retention at {a.removedAt}. Its hash is above.</p>
+        )}
       </CardContent>
     </Card>
   );

@@ -27,6 +27,9 @@ export interface StoredContent {
 }
 
 export class ArtifactStore {
+  /** Contents written, or found already there, that no row names yet: retention must leave them. */
+  private readonly unrecorded = new Set<string>();
+
   constructor(
     private readonly db: FactoryDb,
     /** The factory home root; content paths are relative to it. */
@@ -43,6 +46,7 @@ export class ArtifactStore {
    */
   writeContent(value: unknown): StoredContent {
     const { bytes, hex, path } = renderContent(value, this.redact);
+    this.unrecorded.add(`sha256:${hex}`);
     const abs = join(this.homeRoot, path);
     if (existsSync(abs)) {
       this.verify(abs, `sha256:${hex}`);
@@ -84,6 +88,8 @@ export class ArtifactStore {
       createdAt: new Date().toISOString(),
     };
     tx.insert(schema.artifacts).values(row).run();
+    // One thread, and the insert is in its transaction: retention can't run before it commits.
+    this.unrecorded.delete(row.contentHash);
     appendEvent(tx, {
       entityKind: 'artifact',
       entityId: row.id,
@@ -98,26 +104,43 @@ export class ArtifactStore {
         attemptId: row.attemptId,
       },
     });
-    return toArtifact(row);
+    return toArtifact(row, null);
+  }
+
+  /** Whether a content was written but isn't recorded as an Artifact yet. */
+  isUnrecorded(contentHash: string): boolean {
+    return this.unrecorded.has(contentHash);
   }
 
   listForJob(jobId: string): Artifact[] {
     return this.db
-      .select()
+      .select({ artifact: schema.artifacts, removedAt: schema.artifactRemovals.removedAt })
       .from(schema.artifacts)
+      .leftJoin(
+        schema.artifactRemovals,
+        eq(schema.artifactRemovals.artifactId, schema.artifacts.id),
+      )
       .where(eq(schema.artifacts.jobId, jobId))
-      .orderBy(asc(sql`rowid`))
+      .orderBy(asc(sql`"artifacts"."rowid"`))
       .all()
-      .map(toArtifact);
+      .map((r) => toArtifact(r.artifact, r.removedAt));
   }
 
   get(id: string): Artifact {
-    return toArtifact(this.row(id));
+    return toArtifact(this.row(id), this.removedAt(id));
   }
 
   /** The content bytes, after checking them against the recorded hash. */
   readContent(id: string): Buffer {
     const row = this.row(id);
+    const removedAt = this.removedAt(id);
+    if (removedAt !== null) {
+      throw new ApiFailure(
+        410,
+        'removed_by_retention',
+        `the content of Artifact ${id} (${row.contentHash}) was removed by retention at ${removedAt}`,
+      );
+    }
     return this.verify(join(this.homeRoot, row.path), row.contentHash);
   }
 
@@ -130,6 +153,16 @@ export class ArtifactStore {
     const row = this.db.select().from(schema.artifacts).where(eq(schema.artifacts.id, id)).get();
     if (row === undefined) throw new ApiFailure(404, 'artifact_not_found', `no Artifact ${id}`);
     return row;
+  }
+
+  /** When retention removed its content, if it did. */
+  private removedAt(id: string): string | null {
+    const row = this.db
+      .select({ removedAt: schema.artifactRemovals.removedAt })
+      .from(schema.artifactRemovals)
+      .where(eq(schema.artifactRemovals.artifactId, id))
+      .get();
+    return row?.removedAt ?? null;
   }
 
   private verify(abs: string, contentHash: string): Buffer {
@@ -160,7 +193,7 @@ export function sha256(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
-function toArtifact(row: typeof schema.artifacts.$inferSelect): Artifact {
+function toArtifact(row: typeof schema.artifacts.$inferSelect, removedAt: string | null): Artifact {
   return {
     id: row.id,
     jobId: row.jobId,
@@ -171,5 +204,6 @@ function toArtifact(row: typeof schema.artifacts.$inferSelect): Artifact {
     contentHash: row.contentHash,
     schemaVersion: row.schemaVersion,
     createdAt: row.createdAt,
+    removedAt,
   };
 }

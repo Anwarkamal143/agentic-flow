@@ -1,6 +1,13 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
 import { MergePolicySchema } from '@factory/domain';
+import {
+  retentionDisable,
+  retentionEnable,
+  retentionPreview,
+  retentionShow,
+} from './commands/retention.js';
+import { RETENTION_DAYS_DEFAULT } from '@factory/domain';
 import { holdCheck, holdConfirm, holdRelease, holdShow } from './commands/hold.js';
 import {
   accountChange,
@@ -77,6 +84,14 @@ Commands:
   hold release --report <id> --expect-version <n>
                                   Release the hold on that report. Restart the runtime
                                   after it. Every unfinished Job stays paused
+  retention show [--json]         Show whether retention is on, and its last run
+  retention preview [--days <n>] [--json]
+                                  Show what a period (30 days unless named) would
+                                  delete now. Deletes nothing
+  retention enable --preview <id> --days <n>
+                                  Turn on exactly that previewed period. It runs at
+                                  each start and once a day
+  retention disable               Turn it off
   budget list [--json]            Show each Budget, what its period used and its limits
   budget set <job|project|account> <id|name> <tokens|usd> [--warn <n|off>]
              [--soft <n|off>] [--hard <n|off>] [--cancel-on-hard true|false]
@@ -274,6 +289,8 @@ async function main(argv: string[]): Promise<number> {
     }
     case 'hold':
       return hold(rest);
+    case 'retention':
+      return retention(rest);
     case 'budget':
       return budget(rest);
     case 'config':
@@ -367,6 +384,34 @@ function hold(args: string[]): Promise<number> {
   }
   process.stderr.write(
     `factory: usage: hold show | hold confirm-original-stopped --expect-version <n> | hold check | hold release --report <id> --expect-version <n>\n\n${USAGE}`,
+  );
+  return Promise.resolve(2);
+}
+
+function retention(args: string[]): Promise<number> {
+  const [sub, ...rest] = args;
+  const { values, positionals } = parseArgs({
+    args: rest,
+    allowPositionals: true,
+    options: {
+      json: { type: 'boolean' },
+      days: { type: 'string' },
+      preview: { type: 'string' },
+    },
+  });
+  const days = values.days === undefined ? undefined : Number(values.days);
+  const valid = days === undefined || (Number.isInteger(days) && days >= 1 && days <= 3650);
+  if (positionals.length === 0 && valid) {
+    const json = values.json === true;
+    if (sub === 'show') return retentionShow({ json });
+    if (sub === 'preview') return retentionPreview(days ?? RETENTION_DAYS_DEFAULT, { json });
+    if (sub === 'disable') return retentionDisable();
+    if (sub === 'enable' && days !== undefined && values.preview !== undefined) {
+      return retentionEnable(values.preview, days);
+    }
+  }
+  process.stderr.write(
+    `factory: usage: retention show | retention preview [--days <1-3650>] | retention enable --preview <id> --days <1-3650> | retention disable\n\n${USAGE}`,
   );
   return Promise.resolve(2);
 }

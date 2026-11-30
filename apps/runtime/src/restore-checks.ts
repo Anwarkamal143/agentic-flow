@@ -19,7 +19,7 @@ import {
 } from '@factory/domain';
 import { missingCommits, remoteBranches } from '@factory/git';
 import { describeGitHubFailure, type GitHubPort } from '@factory/github';
-import { and, asc, eq, inArray } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull } from 'drizzle-orm';
 import { sha256 } from './artifacts.js';
 import { coordinatesOf, label } from './merge-approval.js';
 import { githubRemoteUrl } from './pull-request.js';
@@ -154,22 +154,29 @@ async function checkWith(
 }
 
 function artifactProblems(deps: RestoreCheckDeps, jobId: string): string[] {
-  return deps.db
-    .select()
-    .from(schema.artifacts)
-    .where(eq(schema.artifacts.jobId, jobId))
-    .all()
-    .flatMap((artifact) => {
-      const named = `Artifact ${artifact.id} (${artifact.kind})`;
-      try {
-        const bytes = readFileSync(join(deps.homeRoot, artifact.path));
-        return `sha256:${sha256(bytes)}` === artifact.contentHash
-          ? []
-          : [`${named} does not match its hash`];
-      } catch {
-        return [`${named} has no readable content`];
-      }
-    });
+  return (
+    deps.db
+      .select({ artifact: schema.artifacts })
+      .from(schema.artifacts)
+      .leftJoin(
+        schema.artifactRemovals,
+        eq(schema.artifactRemovals.artifactId, schema.artifacts.id),
+      )
+      // What retention deleted is explained already.
+      .where(and(eq(schema.artifacts.jobId, jobId), isNull(schema.artifactRemovals.artifactId)))
+      .all()
+      .flatMap(({ artifact }) => {
+        const named = `Artifact ${artifact.id} (${artifact.kind})`;
+        try {
+          const bytes = readFileSync(join(deps.homeRoot, artifact.path));
+          return `sha256:${sha256(bytes)}` === artifact.contentHash
+            ? []
+            : [`${named} does not match its hash`];
+        } catch {
+          return [`${named} has no readable content`];
+        }
+      })
+  );
 }
 
 async function commitProblems(db: FactoryDb, jobId: string): Promise<string[]> {

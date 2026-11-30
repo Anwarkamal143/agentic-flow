@@ -1,16 +1,25 @@
-import { BACKUP_WARNINGS, VERIFY_NOTE, type Backup, type Restore } from '@factory/domain';
+import {
+  BACKUP_WARNINGS,
+  describeRetention,
+  RETENTION_KEEPS_NOTE,
+  VERIFY_NOTE,
+  type Backup,
+  type Restore,
+  type Retention,
+} from '@factory/domain';
 import { connection } from 'next/server';
 import { RestoreCard } from '@/components/restore';
 import { RuntimeUnavailableNotice } from '@/components/states';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { backups, restore, RuntimeUnavailable } from '@/lib/runtime';
+import { backups, restore, retention, RuntimeUnavailable } from '@/lib/runtime';
 
 export default async function BackupsPage() {
   await connection();
   let all: Backup[];
   let restored: Restore | null;
+  let kept: Retention;
   try {
-    [all, restored] = await Promise.all([backups(), restore()]);
+    [all, restored, kept] = await Promise.all([backups(), restore(), retention()]);
   } catch (err) {
     if (err instanceof RuntimeUnavailable)
       return <RuntimeUnavailableNotice message={err.message} />;
@@ -46,6 +55,15 @@ export default async function BackupsPage() {
             ))}
           </ul>
         </CardContent>
+      </Card>
+      <Card data-testid="retention">
+        <CardHeader>
+          <CardTitle>Retention is {describeRetention(kept)}</CardTitle>
+          <CardDescription>
+            {RETENTION_KEEPS_NOTE} Preview a period with <code>factory retention preview</code>{' '}
+            before you turn it on.
+          </CardDescription>
+        </CardHeader>
       </Card>
     </div>
   );
