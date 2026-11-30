@@ -1,6 +1,6 @@
 # Phase E, slice 1: redaction and secret scanning
 
-**Status:** built, waiting for the human's review and merge (#130). Slice 2 doesn't start before that. Go-ahead for slice 1 only: 2026-11-29 (#124).
+**Status:** merged on 2026-11-29 (PR #185), and #130 is closed. The rest of this report is as written before the merge. Go-ahead for slice 1 only: 2026-11-29 (#124).
 
 ## What was built
 

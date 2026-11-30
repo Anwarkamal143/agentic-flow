@@ -290,10 +290,13 @@ Everything that needs a human is an **Inbox item**, with fixed options, a recomm
 |---|---|---|
 | `plan` | a plan is ready for approval | approve, edit, request changes, reject |
 | `question` | an agent ends with `needs_decision` | answer each question (pick an option or write free text). A fresh attempt continues with the answers |
+| `scope_change` | an agent asks for paths its task may not write | grant the ordinary paths, grant only chosen ones (each Sensitive Path by itself), reject with guidance, replan. The plan doesn't change |
 | `spec_change` | a `spec` finding produced a new spec | approve, request changes, reject |
-| `blocker` | a cap was reached, `recovery_uncertain`, `base_merge_conflict`, `setup_failed`, `ci_failed`, `pr_closed`, `foreign_push_*`, `integration_rewrite`, … | grant, retry, rework, replan, re-run checks, reopen the PR, cancel the job, … |
+| `blocker` | a cap was reached, `recovery_uncertain`, `base_merge_conflict`, `setup_failed`, `ci_failed`, `pr_closed`, `foreign_push_*`, `integration_rewrite`, `secret_found`, `hook_unconfirmed`, … | grant, retry, rework, replan, re-run checks, reopen the PR, cancel the job, … |
 | `merge` | the Merge Gate passed under `human_approval` | approve the merge, request changes, cancel |
 | `budget` | a Budget reached its soft or hard limit, has unknown usage, or can't be enforced | authorize a specific amount, keep paused |
+| `contract_job` | a job left its contract step for later, and all its PRs have merged | start the follow-up job, decline |
+| `issue_job` | an open GitHub issue has its repository's intake label | start the job, decline |
 | `cleanup` | a job was cancelled | `worktrees`, `pull_request`, `remote_branch`: each one keeps by default |
 
 While a question waits, **no agent process is alive**. The lease and its capacity tokens are released and the worktree is kept, so the job survives a restart while it waits.
@@ -324,7 +327,7 @@ Leases are heartbeated every 15 s and expire after 90 s. A sweeper kills expired
 | Node.js **≥ 22.12** | everything |
 | pnpm **11** (`corepack enable`) | the workspace |
 | git | factory clones and worktrees |
-| [Claude Code](https://claude.com/claude-code) (`claude`, logged in) | real agent runs (the Fake harness needs none) |
+| [Claude Code](https://claude.com/claude-code) **2.1.295 or later** (`claude`, logged in) | real agent runs (the Fake harness needs none). In older versions, a tool call goes ahead when the factory's hook fails, so setup can't be finished and a factory set to use one doesn't start |
 | [GitHub CLI](https://cli.github.com) (`gh`, logged in) | GitHub delivery (or use an `env:NAME` token reference) |
 
 Docker is not needed. The container tier (Tier 1) is planned for Phase E.
@@ -508,6 +511,10 @@ Run commands with `pnpm factory <cmd>` (or `node apps/cli/dist/main.js <cmd>`). 
 | `account list` / `account set <account> <key> <value>` / `account resume <account>` | Show the Harness Accounts, set one's name or its limit on concurrent Harness Runs, or end its pause |
 | `account change` / `account withdraw` / `job resume <job>` | Preview and confirm a change of account (applied at the next restart), withdraw it, and then let each unfinished job go on |
 | `budget list` / `budget set <scope> <subject> <tokens\|usd> …` | Show or set the Budgets of a job, a project or an account (none by default) |
+| `backup create <dir>` / `backup verify <dir>` / `backup list` | Back up the running factory to an empty directory, check a backup's files (no runtime needed; it doesn't test a restore), or list the backups. A backup isn't encrypted and has no uncommitted work |
+| `restore <backup> [--workspace-root <dir>]` | Make a new factory home (`FACTORY_HOME`, which must be empty) from a backup. It starts in Restore Hold, where nothing runs |
+| `hold show` / `hold confirm-original-stopped --expect-version <n>` / `hold check` / `hold release --report <id> --expect-version <n>` | Show Restore Hold, say that the original factory is stopped (the factory can't verify that), run the checks again, or release the hold on their report. Then restart the runtime. Each unfinished job still waits for `job resume` or its cancel |
+| `retention show` / `retention preview [--days <n>]` / `retention enable --preview <id> --days <n>` / `retention disable` | Delete old logs and other unreferenced output of finished jobs. It is off until you turn on exactly the period you previewed |
 | `inbox [--all]` | List open Inbox items (`--all` includes deferred ones) |
 | `inbox show <id>` | Show an item, its version and its options |
 | `inbox decide <id> <option> --expect-version <n> [--comment <t>] [--grant <n>] [--subject <ref>]` | Decide an item |
@@ -531,6 +538,7 @@ Run commands with `pnpm factory <cmd>` (or `node apps/cli/dist/main.js <cmd>`). 
 | `/projects`, `/projects/[id]`, `/repositories/[id]` | projects and repositories, with a read-only preview of the configuration a new job would get |
 | `/setup`, `/setup/[step]` | the onboarding wizard. It writes through the runtime only, with the same request checks as the Inbox |
 | `/account` | the Harness Accounts, their pauses and limits, a pending account change or hand edit, and the Budgets |
+| `/backups` | the backups, retention and Restore Hold |
 | `/inbox`, `/inbox/[id]` | open decisions. **The Inbox and the setup wizard are the dashboard's only write controls.** Each Inbox action names the item and its version, and is checked for a loopback `Host` and the dashboard's own `Origin` |
 | `/artifacts/[id]` | the content of an artifact (spec, plan, review, report, log) |
 
@@ -552,6 +560,8 @@ The API is served at `http://127.0.0.1:7420/v1`, and every request needs `Author
 | Plan | `GET /jobs/:id/plan`, `POST …/plan/approve \| reject \| request-changes \| edit` |
 | Accounts | `GET /harness-accounts`, `POST /harness-accounts/:id/set \| resume`, `GET /harness-accounts/:id/audit`, `GET /account-changes`, `GET /account-changes/audit`, `POST /account-changes/preview \| confirm \| withdraw`, `POST /jobs/:id/resume` |
 | Usage and Budgets | `GET /jobs/:id/usage`, `GET /budgets`, `POST /budgets/set`, `GET /budgets/:id/audit` |
+| Backup and restore | `GET\|POST /backups`, `GET /backups/history`, `GET /backups/:id`, `GET /restore`, `GET /restore/audit`, `POST /restore/confirm-original-stopped \| check \| release` |
+| Retention | `GET /retention`, `GET /retention/audit`, `POST /retention/preview \| enable \| disable` |
 | Inbox | `GET /inbox`, `GET /inbox/:id`, `POST /inbox/:id/decide \| answer \| defer \| undefer` |
 | Live | `GET /events`, `GET /events/stream` (SSE; reconnect with `Last-Event-ID` to resume with no gaps or duplicates), `GET /activity`, `GET /attempts/:id/tail` |
 | Artifacts | `GET /artifacts/:id`, `GET /artifacts/:id/content` |
@@ -605,7 +615,7 @@ flowchart TB
 ```
 
 - Scenario tests never import runtime internals or open the database. The helpers are in `tests/support/` (`factory.ts`, `dashboard.ts`, `github.ts`, `sandbox.ts`).
-- The full suite takes about 5 minutes on an 8-core laptop (ADR-0075). On a Mac that may sleep, run `caffeinate -i pnpm test`: sleep slows the suite and causes timeouts.
+- The full suite takes about 10 minutes on an 8-core laptop (623 s for 1471 tests on 2026-11-30; ADR-0075 measured about 5 minutes for 973). On a Mac that may sleep, run `caffeinate -i pnpm test`: sleep slows the suite and causes timeouts.
 - Every phase exit test uses the **Fake harness** unless it is marked `[real]`.
 
 ### How work is done on this repo
@@ -625,6 +635,7 @@ packages/
   domain/       entities, state machines, Task Packet/Result and plan schemas (Zod), pure rules; no I/O
   db/           Drizzle schema and migrations (SQLite, WAL)
   harness/      the AgentHarness interface, the Fake harness, the Claude Code adapter, the Tier 0 guardrail, redaction
+  backup/       a backup's files: the manifest, checking a backup, restoring its files
   git/          local git operations
   github/       the GitHub port (REST over fetch, ETags, token references)
   home/         the factory home: config, token, runtime record
@@ -633,8 +644,8 @@ fixtures/       a script that generates the tiny-ts fixture repo
 scripts/        dev.mjs (pnpm dev)
 docs/
   spec/         PRODUCT_SPEC.md · ARCHITECTURE.md · ROADMAP.md
-  adr/          architecture decision records (0001–0077)
-  phases/       phase reports (A.md to D.md)
+  adr/          architecture decision records (0001–0104)
+  phases/       phase reports (A.md to D.md, then one for each Phase E slice)
   agents/       issue tracker, triage labels and domain-doc conventions for agents
 GLOSSARY.md     the domain vocabulary
 PROGRESS.md     the durable implementation status
@@ -652,7 +663,7 @@ PROGRESS.md     the durable implementation status
 | **B** Human in the loop + parallel DAG | plan approval, the Inbox, questions, a concurrent DAG, leases, rework routing, caps, live activity, cancel cleanup | ✅ Accepted 2026-11-14 | 8 / 8 |
 | **C** GitHub delivery | the integration branch, the integration review, PRs, CI polling, staleness, the Merge Gate, the PR feedback loop | ✅ Accepted 2026-11-17 | 8 / 8 (C7 `[real]` on the sandbox repo) |
 | **D** Multi-project, multi-repo, onboarding | the config hierarchy, fair scheduling, profile detection, multi-repo jobs, the clarification engine, GitHub Issues intake, config export/import, the onboarding wizard | ✅ Accepted 2026-11-29 | 5 / 5 (Fake harness and fake GitHub only) |
-| **E** Policy hardening, budgets, evals | Tier 1 containers, the dangerous-operation policy, budgets, the redaction corpus, `pnpm eval`, backup/restore | Slice 1 of 9 (redaction and secret scanning) merged; slice 2 (accounts, usage and Budgets) built, waiting for review | — |
+| **E** Policy hardening, budgets, evals | Tier 1 containers, the dangerous-operation policy, budgets, the redaction corpus, `pnpm eval`, backup/restore | Slices 1 to 4 of 9 merged: redaction and secret scanning; accounts, usage and Budgets; backup, Restore Hold and retention; Scope Grants and hooks (not tested with the real Claude Code). Slice 5 needs its own go-ahead | 7 / 11 (E1, E2, E3, E6, E7, E8, E10; nothing `[real]`) |
 | **F** Later | deploys, more harnesses, Linear/Jira/Slack, webhooks, GitLab, Postgres, … | Each item needs an explicit go-ahead | — |
 
 ```mermaid
@@ -662,7 +673,7 @@ timeline
     Phase B (accepted) : Inbox and questions : Parallel DAG : Rework routing and caps
     Phase C (accepted) : Integration branch : PRs, CI and Merge Gate : PR feedback loop
     Phase D (accepted) : Config hierarchy : Fair scheduling : Multi-repo jobs : Onboarding
-    Phase E : Containers : Budgets : Evals
+    Phase E (4 of 9 slices merged) : Secrets, Budgets, backup, Scope Grants and hooks merged : Containers and evals to come
     Phase F : Later items
 ```
 
@@ -680,7 +691,10 @@ These are highlights. The full, current list is in [`PROGRESS.md`](PROGRESS.md#k
 - The GitHub behavior of Phases C and D is tested against a fake GitHub. Only C7 (and the check re-run test) ran against the real GitHub. A real `git push` uses git's own credentials (for example `gh auth setup-git`).
 - Tier 0 is a guardrail: the network isn't restricted, and the setup command runs on the host as your user.
 - Budgets are checked against recorded usage, so Harness Runs that run at the same time can go over a limit. No real usage limit has been seen yet.
-- Backup and retention come later in Phase E. The 24 h approval reminder comes in Phase F.
+- The hooks are a guardrail and haven't been tested with the real Claude Code. A missing hook record may be found only after a tool has run, and in Tier 0 the records can be forged. Some runs may stop unnecessarily and wait for you (spec issue 57).
+- After a secret rebuild, two tasks can write the same granted path in parallel (spec issue 59). The Integration Task's agent can still change some Sensitive Paths (spec issue 58).
+- Backups aren't encrypted, have no uncommitted work, and their git bundles may hold secrets. The factory can't verify that the original is stopped before you release a restored copy.
+- The 24 h approval reminder comes in Phase F.
 
 ## Documentation map
 

@@ -1,6 +1,6 @@
 # Phase E, slice 4: Scope Grants and hooks
 
-**Status:** merged by the human on 2026-11-30 (PR #188). Slice 5 needs its own go-ahead. The rest of this report is as written before the merge. The go-ahead is for slice 4 only. The agent took it from the user's `/implement #123` on 2026-11-30, after slice 3 was merged; no separate question was asked (PROGRESS, "Human decisions"). PR #188 was pushed and opened with the user's approval (2026-11-30). When it was merged, #147–#152 were still open.
+**Status:** merged by the human on 2026-11-30 (PR #188). Slice 5 needs its own go-ahead. The rest of this report is as written before the merge. The go-ahead is for slice 4 only. The agent took it from the user's `/implement #123` on 2026-11-30, after slice 3 was merged; no separate question was asked (PROGRESS, "Human decisions"). PR #188 was pushed and opened with the user's approval (2026-11-30). #147–#152 were closed after the merge, on the user's instruction (2026-11-30). Each closing comment lists what that ticket leaves open.
 
 **The hooks haven't been tested with the real Claude Code.** The stand-in CLI follows Claude Code's published hooks reference, as read on 2026-11-30. That doesn't show that the real CLI runs these hooks. They are a guardrail, not isolation. A missing record may be found only after a tool has run, and in Tier 0 the records can be forged.
 
