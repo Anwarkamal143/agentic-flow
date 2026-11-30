@@ -17,6 +17,7 @@ export {
   type Manifest,
   type ManifestRepository,
 } from './manifest.js';
-export { hashFile, writeFileSynced } from './files.js';
+export { hashFile, isInside, realTarget, writeFileSynced } from './files.js';
 export { neededCommits, type NeededCommits } from './needed-commits.js';
+export { RestoreRefused, restoreBackup, type Restored } from './restore.js';
 export { verifyBackup, type VerifyResult } from './verify.js';

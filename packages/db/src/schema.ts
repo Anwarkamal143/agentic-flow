@@ -1157,6 +1157,8 @@ export const restores = sqliteTable(
     /** `snapshot | held | released`. */
     state: text('state').notNull(),
     backedUpAt: text('backed_up_at').notNull(),
+    /** When the restored factory first started; null for a `snapshot`. */
+    startedAt: text('started_at'),
     version: integer('version').notNull(),
   },
   () => [
@@ -1164,4 +1166,24 @@ export const restores = sqliteTable(
       .on(sql`(1)`)
       .where(sql`"state" <> 'released'`),
   ],
+);
+
+/**
+ * A Job that was unfinished in the backup a restore was made from (ADR-0098).
+ * While it is `paused`, the factory does nothing for it. Its usage since the
+ * backup is unknown, also once it goes on.
+ */
+export const restoredJobs = sqliteTable(
+  'restored_jobs',
+  {
+    restoreId: text('restore_id')
+      .notNull()
+      .references(() => restores.id),
+    jobId: text('job_id')
+      .notNull()
+      .references(() => jobs.id),
+    /** `paused | resumed | ended`: until a human resumes or cancels it. */
+    state: text('state').notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.restoreId, t.jobId] }), index('restored_jobs_job').on(t.jobId)],
 );

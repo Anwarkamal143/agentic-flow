@@ -9,7 +9,7 @@ import {
   accountWithdraw,
 } from './commands/account.js';
 import { activity, DEFAULT_TAIL_LINES } from './commands/activity.js';
-import { backupCreate, backupList, backupVerify } from './commands/backup.js';
+import { backupCreate, backupList, backupVerify, restore } from './commands/backup.js';
 import { budgetList, budgetSet } from './commands/budget.js';
 import { configExport, configImport, configSet, configShow } from './commands/config.js';
 import { doctor } from './commands/doctor.js';
@@ -63,6 +63,10 @@ Commands:
   backup verify <dir>             Check a backup's files; changes nothing, needs no
                                   runtime, and doesn't test a restore
   backup list [--json]            Show each backup, and why one failed
+  restore <backup> [--workspace-root <dir>]
+                                  Make a new factory home (FACTORY_HOME) from a backup.
+                                  Both directories must be empty. It starts in Restore
+                                  Hold, where nothing runs
   budget list [--json]            Show each Budget, what its period used and its limits
   budget set <job|project|account> <id|name> <tokens|usd> [--warn <n|off>]
              [--soft <n|off>] [--hard <n|off>] [--cancel-on-hard true|false]
@@ -245,6 +249,19 @@ async function main(argv: string[]): Promise<number> {
       return account(rest);
     case 'backup':
       return backup(rest);
+    case 'restore': {
+      const { values, positionals } = parseArgs({
+        args: rest,
+        allowPositionals: true,
+        options: { 'workspace-root': { type: 'string' } },
+      });
+      const [from, ...extra] = positionals;
+      if (from === undefined || extra.length > 0) {
+        process.stderr.write(`factory: restore takes exactly one backup\n\n${USAGE}`);
+        return 2;
+      }
+      return restore(from, { workspaceRoot: values['workspace-root'] });
+    }
     case 'budget':
       return budget(rest);
     case 'config':

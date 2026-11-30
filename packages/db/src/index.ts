@@ -2,6 +2,7 @@ import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
+import { readMigrationFiles } from 'drizzle-orm/migrator';
 import * as schema from './schema.js';
 
 export { openSnapshot, redactSnapshot, type Snapshot } from './snapshot.js';
@@ -24,6 +25,9 @@ export interface DatabaseHandle {
 }
 
 const migrationsFolder = fileURLToPath(new URL('../drizzle', import.meta.url));
+
+/** How many migrations this version has. A database with more was made by a newer one. */
+export const KNOWN_MIGRATIONS = readMigrationFiles({ migrationsFolder }).length;
 
 export interface OpenOptions {
   /**

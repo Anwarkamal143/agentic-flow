@@ -127,6 +127,13 @@ export interface GuardedProcess {
   cancel(): Promise<GuardedExit>;
 }
 
+let forbidden: string | undefined;
+
+/** From now on, starting a process fails with this reason (Restore Hold, ADR-0098). */
+export function forbidProcesses(reason: string): void {
+  forbidden = reason;
+}
+
 /** How a spooled process stands, as found from its spool (see {@link inspectSpool}). */
 export type SpoolState =
   { state: 'none' } | { state: 'alive' | 'finished' | 'dead'; pid: number | undefined };
@@ -145,6 +152,7 @@ const WRAPPER = [
 const POLL_MS = 100;
 
 export function spawnGuarded(opts: GuardedOptions): GuardedProcess {
+  if (forbidden !== undefined) throw new Error(`no process is started: ${forbidden}`);
   mkdirSync(opts.spool, { recursive: true, mode: 0o700 });
   if (opts.input !== undefined) {
     writeFileSync(join(opts.spool, 'input'), opts.input, { mode: 0o600 });

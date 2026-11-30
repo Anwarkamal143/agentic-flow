@@ -5,6 +5,7 @@
  */
 import { execFile, spawn } from 'node:child_process';
 
+import { assertGitAllowed } from './limits.js';
 import { deletingRefs } from './ref-deletion.js';
 
 export { readAddedCommits, type AddedCommit, type AddedFile } from './added-commits.js';
@@ -12,9 +13,11 @@ export {
   bundleClone,
   checkBundle,
   KEPT_COMMIT_PREFIX,
+  restoreClone,
   type BundleInput,
   type BundleResult,
 } from './bundles.js';
+export { limitGit, type GitLimit } from './limits.js';
 export { pauseRefDeletion } from './ref-deletion.js';
 
 export class GitError extends Error {
@@ -61,6 +64,7 @@ export function git(
   opts: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
 ): Promise<string> {
   return new Promise((resolve, reject) => {
+    assertGitAllowed(args);
     execFile(
       'git',
       args,
@@ -641,6 +645,7 @@ export async function diffPatchId(
 function withInput(repo: string, command: readonly string[], input: string): Promise<string> {
   const args = ['-C', repo, ...NO_HOOKS, ...command];
   return new Promise((resolve, reject) => {
+    assertGitAllowed(args);
     const child = spawn('git', args, { env: worktreeGitEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';

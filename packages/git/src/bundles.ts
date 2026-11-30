@@ -104,6 +104,27 @@ export async function checkBundle(input: {
   }
 }
 
+/**
+ * Makes a Factory Clone again from its bundle (none: it had no commit), at
+ * `clone`, which must not exist: every ref, `origin`, and the default branch
+ * checked out, as a new clone has them. Nothing is fetched from `origin`.
+ */
+export async function restoreClone(input: {
+  bundle: string | null;
+  clone: string;
+  defaultBranch: string;
+  origin: string;
+}): Promise<void> {
+  const { bundle, clone, defaultBranch, origin } = input;
+  await mkdir(clone, { recursive: true, mode: 0o700 });
+  await run(clone, ['init', '--quiet', '--template=', `--initial-branch=${defaultBranch}`, '.']);
+  await run(clone, ['remote', 'add', 'origin', origin]);
+  if (bundle === null) return;
+  const fetch = ['fetch', '--quiet', '--no-tags', '--update-head-ok', bundle];
+  await run(clone, [...fetch, '+refs/*:refs/*']);
+  await run(clone, ['reset', '--quiet', '--hard']);
+}
+
 /** Every ref of `repo` and the object it points at. A symbolic ref only names another, so it is left out. */
 async function refsOf(repo: string, signal?: AbortSignal): Promise<Record<string, string>> {
   const format = '--format=%(objectname) %(refname) %(symref)';

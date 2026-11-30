@@ -13,13 +13,15 @@
  * A failed backup's files are removed. One that a crash cut short has no
  * manifest, and the next start records it as failed.
  */
-import { existsSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, readdirSync, rmSync } from 'node:fs';
 import { chmod, copyFile, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { setImmediate as immediate } from 'node:timers/promises';
 import {
   BACKUP_FORMAT,
   hashFile,
+  isInside,
+  realTarget,
   MANIFEST_FILE,
   neededCommits,
   sealManifest,
@@ -416,18 +418,6 @@ export class BackupService {
     this.throwIfStopping();
     await immediate();
   }
-}
-
-/** `path` with the links of every part that exists resolved. */
-function realTarget(path: string): string {
-  if (existsSync(path)) return realpathSync(path);
-  const parent = dirname(path);
-  return parent === path ? path : join(realTarget(parent), basename(path));
-}
-
-function isInside(path: string, parent: string): boolean {
-  const rel = relative(parent, path);
-  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
 /** Waits until a written file is on disk. */

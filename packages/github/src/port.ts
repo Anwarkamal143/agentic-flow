@@ -146,6 +146,8 @@ export interface GitHubPortOptions {
   token: () => Promise<TokenResolution>;
   /** Per-request limit; a request that takes longer is a transient failure. */
   timeoutMs?: number;
+  /** Why a request with this method must not be sent (Restore Hold, ADR-0098); undefined when it may. */
+  refuse?: (method: string) => string | undefined;
   /** The GitHub-wide pause; without one, each call is sent whatever came before. */
   rateLimit?: RateLimitGate;
 }
@@ -612,6 +614,10 @@ export class GitHubPort {
     body: unknown,
     etag: string | undefined,
   ): Promise<Raw> {
+    const refused = this.opts.refuse?.(method);
+    if (refused !== undefined) {
+      return { ok: false, failure: { kind: 'refused', status: null, reason: refused } };
+    }
     const paused = this.opts.rateLimit?.current() ?? null;
     if (paused !== null && pauseInForce(paused)) {
       return {

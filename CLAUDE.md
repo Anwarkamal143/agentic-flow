@@ -74,6 +74,7 @@ pnpm factory <cmd> # run the built CLI: init | start | status | stop | doctor | 
                    #   | account change (--to <account> | --new <name> [--billing subscription|api_key]) [--from-config] [--confirm <preview>] | account withdraw
                    #   | job resume <job>   (after an account change, each unfinished Job waits for this or its cancel)
                    #   | backup create <dir> | backup verify <dir> | backup list   (verify needs no runtime; not encrypted, no uncommitted work)
+                   #   | restore <backup> [--workspace-root <dir>]   (makes FACTORY_HOME, which must be empty; it starts in Restore Hold)
                    #   | budget list | budget set <job|project|account> <id|name> <tokens|usd> [--warn|--soft|--hard <n|off>] [--cancel-on-hard true|false] [--expect-version <n>]
                    #   a Budget's Inbox Item: inbox decide <id> authorize --expect-version <n> --amount <n>   (or keep_paused)
                    #   | config export | config import <file> [--apply --expect-version <n>]   (YAML of every level by name; diff first, then one audited apply)

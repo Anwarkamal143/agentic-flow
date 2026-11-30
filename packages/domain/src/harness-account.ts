@@ -180,6 +180,7 @@ export const HarnessWaitReasonSchema = z.object({
     'budget',
     'job_held',
     'process_unconfirmed',
+    'restore_hold',
   ]),
   detail: z.string(),
 });

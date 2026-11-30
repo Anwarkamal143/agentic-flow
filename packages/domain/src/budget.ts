@@ -186,6 +186,11 @@ export const BudgetSchema = z.object({
   stops: z.boolean(),
   warns: z.boolean(),
   incomplete: z.boolean(),
+  /**
+   * The backup the factory was restored from in this period, by when it was made:
+   * what was used after it is unknown (ADR-0098). Null when there was none.
+   */
+  restoredFrom: z.string().nullable(),
   unenforceable: z.boolean(),
   /** When this period's one warning was given. */
   warnedAt: z.string().nullable(),
@@ -226,8 +231,11 @@ export function describeBudget(b: Omit<Budget, 'id' | 'version' | 'warnedAt' | '
     return [`${name} ${amount(value)}${added}${cancels}`];
   });
   const notes = [
-    ...(b.incomplete
+    ...(b.incomplete && b.used.unknownRuns > 0
       ? [`incomplete: ${String(b.used.unknownRuns)} Harness Runs have unknown usage`]
+      : []),
+    ...(b.incomplete && b.restoredFrom !== null
+      ? [`incomplete: restored from a backup of ${b.restoredFrom}, and usage since then is unknown`]
       : []),
     ...(b.unenforceable ? ['unenforceable: the cost on a subscription is never known'] : []),
     ...(b.stops ? ['no new Harness Run starts'] : b.warns ? ['warning reached'] : []),

@@ -31,6 +31,8 @@ import {
   type AccountChangeState,
   type AccountPause,
   type BackupsState,
+  type Restore,
+  RESTORE_HOLD_REASON,
   type ApiError,
   type Billing,
   type GitHubState,
@@ -63,6 +65,8 @@ import type { ProjectService } from './projects.js';
 import type { ConfigImportService } from './config-import.js';
 import type { FactoryLevelService } from './factory-level.js';
 import type { OnboardingService } from './onboarding.js';
+import { refusedInHold } from './restore-hold.js';
+import type { RestoreService } from './restores.js';
 import type { RepositoryService } from './repositories.js';
 
 export interface RuntimeStatus {
@@ -93,6 +97,8 @@ export interface RuntimeStatus {
   github: GitHubState;
   /** The running backup, and the newest that succeeded and failed (ADR-0097). */
   backups: BackupsState;
+  /** The restore it was made by, with its Restore Hold (ADR-0098); null when it wasn't restored. */
+  restore: Restore | null;
   /** The onboarding wizard's progress (ADR-0074). */
   onboarding: Onboarding;
 }
@@ -123,6 +129,8 @@ export interface AppDeps {
   accountChanges: AccountChangeService;
   /** Backups of the running factory (ADR-0097). */
   backups: BackupService;
+  /** The restore this factory was made by, if any (ADR-0098). */
+  restores: RestoreService;
   /** Budgets and where their periods stand (ADR-0095). */
   budgets: BudgetService;
   /** The Harness Accounts, and what each Harness Run used (ADR-0092). */
@@ -150,6 +158,13 @@ export function createApp(deps: AppDeps): Hono {
     const match = /^Bearer (\S+)$/.exec(c.req.header('authorization') ?? '');
     if (match?.[1] === undefined || !timingSafeEqual(digest(match[1]), expected)) {
       return c.json({ error: 'unauthorized' }, 401, { 'www-authenticate': 'Bearer' });
+    }
+    await next();
+  });
+
+  app.use('*', async (c, next) => {
+    if (refusedInHold(c.req.method, c.req.path)) {
+      throw new ApiFailure(409, 'restore_hold', RESTORE_HOLD_REASON);
     }
     await next();
   });
@@ -193,6 +208,8 @@ export function createApp(deps: AppDeps): Hono {
     return c.json(deps.accountChanges.confirm(input, OPERATOR));
   });
   app.post('/v1/account-changes/withdraw', (c) => c.json(deps.accountChanges.withdraw(OPERATOR)));
+
+  app.get('/v1/restore', (c) => c.json(deps.restores.current()));
 
   app.get('/v1/backups', (c) => c.json(deps.backups.state()));
   app.get('/v1/backups/history', (c) => c.json(deps.backups.list()));

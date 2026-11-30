@@ -1,6 +1,7 @@
-import { resolve } from 'node:path';
-import { verifyBackup } from '@factory/backup';
+import { join, resolve } from 'node:path';
+import { restoreBackup, RestoreRefused, verifyBackup } from '@factory/backup';
 import { BACKUP_WARNINGS, VERIFY_NOTE, type Backup } from '@factory/domain';
+import { resolveHome } from '@factory/home';
 import { client } from './job.js';
 import { EXIT_NOT_RUNNING } from './lifecycle.js';
 
@@ -63,4 +64,31 @@ export async function backupList(opts: { json: boolean }): Promise<number> {
     process.stdout.write(`${b.startedAt}  ${b.state}  ${b.id}  ${b.directory}${why}\n`);
   }
   return 0;
+}
+
+/** `factory restore <backup> [--workspace-root <dir>]`: makes a new factory home, and starts nothing. */
+export async function restore(
+  backup: string,
+  opts: { workspaceRoot: string | undefined },
+): Promise<number> {
+  const home = resolveHome();
+  const workspaceRoot = resolve(opts.workspaceRoot ?? join(home.root, 'workspace'));
+  try {
+    const { manifest } = await restoreBackup({ backup: resolve(backup), home, workspaceRoot });
+    process.stdout.write(
+      [
+        `Restored backup ${manifest.id} of ${manifest.createdAt}.`,
+        `  factory home:   ${home.root} (with a new API token)`,
+        `  workspace root: ${workspaceRoot}`,
+        'Uncommitted work and Worktrees were not in the backup, so they are lost.',
+        'It starts in Restore Hold: you can read its history, but nothing runs, and nothing outside it changes.',
+        'Next: factory start',
+      ].join('\n') + '\n',
+    );
+    return 0;
+  } catch (err) {
+    if (!(err instanceof RestoreRefused)) throw err;
+    process.stderr.write(`factory: nothing was restored: ${err.message}\n`);
+    return 1;
+  }
 }
