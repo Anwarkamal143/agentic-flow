@@ -1,6 +1,16 @@
 # Phase C — GitHub delivery: phase report
 
-Status: **complete, awaiting human review** (2026-11-17). Phase D has not been started.
+Status: **accepted by the human** (2026-11-17). The rest of this report is as written for that review, apart from "After this report".
+
+## After this report
+
+Added on 2026-11-30. The human answered the three questions under "For the human" on 2026-11-17 (`PROGRESS.md`, "Human decisions"):
+
+1. **Phase C is accepted.** #67 and #52 are closed.
+2. **C7 with a real change: yes, and it passed the same day.** The test now asks for a function that the sandbox doesn't have yet (ADR-0046). Run 6 (`factory-sandbox#7`) failed, because the PR was merged with GitHub's button and not through the Inbox. **Run 7 passed** (`factory-sandbox#8`, `product()`, 2 files, +29). It was approved through the Inbox at 09:47:09.732Z, and the factory merged it at 09:47:13Z (`d10cd36`). So C7's evidence is no longer split across two runs.
+3. **An empty delivery is flagged, not refused** (ADR-0048).
+
+**Run 3's PR (`#1`) was merged later**, at 2026-11-16 10:29:30Z according to GitHub. Run 3 itself still timed out with the PR unmerged, as the table says. Who merged it, and how, wasn't checked.
 
 ## What was built
 
