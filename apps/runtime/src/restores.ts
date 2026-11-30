@@ -3,6 +3,7 @@
  * human: that the original is stopped, which allows the read-only checks, and
  * the release, on exactly the report those checks made. A report counts only
  * for the runtime that made it: after a restart, the checks must run again.
+ * The release also ends every old Approval of an external action (ADR-0100).
  * Releasing it starts nothing. It ends when the runtime restarts, and every
  * unfinished Job is still paused then.
  */
@@ -22,6 +23,7 @@ import { auditOf, recordAudit } from './audit.js';
 import type { Clock } from './clock.js';
 import { ApiFailure } from './errors.js';
 import { newId } from './ids.js';
+import { supersedeExternalApprovals } from './restore-approvals.js';
 import { checkRestored, type RestoreCheckDeps } from './restore-checks.js';
 import { startedHeld, withRemoteReads, type RestoreRow } from './restore-hold.js';
 
@@ -124,6 +126,7 @@ export class RestoreService {
           'that is not the report of the newest checks since the runtime started. Check again (factory hold check), review the new report, and release on that one',
         );
       }
+      supersedeExternalApprovals(tx, this.deps.db, row.id);
       const values = { state: 'released', releasedAt: now, releasedBy: actor };
       this.record(tx, row, actor, {
         action: 'restore.released',

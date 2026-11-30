@@ -468,6 +468,8 @@ export const worktrees = sqliteTable(
     state: text('state').notNull(),
     /** First port of the block leased to this Worktree (a `port_block` lease while held). */
     portBase: integer('port_base').notNull(),
+    /** When it was made again after a restore (ADR-0100): earlier setup runs don't count for it. */
+    recreatedAt: text('recreated_at'),
     createdAt: text('created_at').notNull(),
   },
   (t) => [index('worktrees_task').on(t.taskId), uniqueIndex('worktrees_path').on(t.path)],
@@ -694,6 +696,8 @@ export const approvals = sqliteTable(
      * Task blocked by the same ones joins it. Null for every other item.
      */
     secretCommitsJson: text('secret_commits_json'),
+    /** The restore that opened it in place of an old Approval (ADR-0100). It is part of the subject people see. */
+    restoreId: text('restore_id'),
     /** JSON array of `ApprovalOption`. */
     optionsJson: text('options_json').notNull(),
     recommended: text('recommended'),
@@ -1191,6 +1195,8 @@ export const restoredJobs = sqliteTable(
       .references(() => jobs.id),
     /** `paused | resumed | ended`: until a human resumes or cancels it. */
     state: text('state').notNull(),
+    /** Why it couldn't be resumed the last time (`RestoreBlocker`). */
+    blockerJson: text('blocker_json'),
   },
   (t) => [primaryKey({ columns: [t.restoreId, t.jobId] }), index('restored_jobs_job').on(t.jobId)],
 );

@@ -23,6 +23,7 @@ import {
   describePausedJob,
   RESTORE_HOLD_REASON,
   RESTORE_RESTART_REASON,
+  RestoreBlockerSchema,
   type PausedByRestore,
 } from '@factory/domain';
 import { limitGit } from '@factory/git';
@@ -98,12 +99,18 @@ export function refusedInHold(method: string, path: string): boolean {
 export function pausedByRestore(db: FactoryDb | Tx, jobId: string): PausedByRestore | null {
   const { restores, restoredJobs } = schema;
   const row = db
-    .select({ restoreId: restores.id, backedUpAt: restores.backedUpAt })
+    .select({
+      ...{ restoreId: restores.id, backedUpAt: restores.backedUpAt },
+      blockerJson: restoredJobs.blockerJson,
+    })
     .from(restoredJobs)
     .innerJoin(restores, eq(restores.id, restoredJobs.restoreId))
     .where(and(eq(restoredJobs.jobId, jobId), eq(restoredJobs.state, 'paused')))
     .get();
-  return row ?? null;
+  if (row === undefined) return null;
+  const { blockerJson, ...paused } = row;
+  const blocker = blockerJson === null ? null : RestoreBlockerSchema.parse(JSON.parse(blockerJson));
+  return { ...paused, blocker };
 }
 
 /** In a query that picks work: leaves out the Jobs a restore paused. */

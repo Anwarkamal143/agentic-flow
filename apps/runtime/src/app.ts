@@ -67,6 +67,7 @@ import type { ConfigImportService } from './config-import.js';
 import type { FactoryLevelService } from './factory-level.js';
 import type { OnboardingService } from './onboarding.js';
 import { refusedInHold } from './restore-hold.js';
+import type { RestoredJobs } from './restore-resume.js';
 import type { RestoreService } from './restores.js';
 import type { RepositoryService } from './repositories.js';
 
@@ -132,6 +133,8 @@ export interface AppDeps {
   backups: BackupService;
   /** The restore this factory was made by, if any, and its hold (ADR-0099). */
   restores: RestoreService;
+  /** Resumes the Jobs a restore paused (ADR-0100). */
+  restoredJobs: RestoredJobs;
   /** Why Restore Hold refuses something now. */
   holdReason(): string;
   /** Budgets and where their periods stand (ADR-0095). */
@@ -419,7 +422,11 @@ export function createApp(deps: AppDeps): Hono {
   });
   app.post('/v1/jobs/:id/resume', async (c) => {
     const input = await parseBody(c, ResumeJobInputSchema);
-    return c.json(deps.jobs.resume(c.req.param('id'), input, OPERATOR));
+    const id = c.req.param('id');
+    // A restore's pause comes first: an account change's hold is then resumed on its own.
+    if (!deps.restoredJobs.isPaused(id)) return c.json(deps.jobs.resume(id, input, OPERATOR));
+    const worktrees = await deps.restoredJobs.resume(id, input, OPERATOR);
+    return c.json({ ...deps.jobs.get(id), resumedWorktrees: worktrees });
   });
   // `requestReplan` (ADR-0029): the Job, with `capApprovalId` when maxReplans held the request.
   app.post('/v1/jobs/:id/replan', async (c) => {

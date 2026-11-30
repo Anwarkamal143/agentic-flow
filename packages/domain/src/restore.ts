@@ -78,16 +78,39 @@ export type ReleaseRestoreInput = z.infer<typeof ReleaseRestoreInputSchema>;
 export const ORIGINAL_STOPPED_NOTE =
   "The factory can't verify that the original is stopped. If it still runs, both could push, comment or merge.";
 
+/** Why a restored Job couldn't be resumed: a recovery Blocker, until it is resumed or cancelled. */
+export const RestoreBlockerSchema = z.object({
+  kind: z.literal('recovery'),
+  problems: z.array(z.string()),
+  checkedAt: z.string(),
+});
+export type RestoreBlocker = z.infer<typeof RestoreBlockerSchema>;
+
+/** A lost Worktree that was made again when its Job was resumed. */
+export const ResumedWorktreeSchema = z.object({
+  path: z.string(),
+  /** The commit the factory recorded, which it starts from. */
+  commit: z.string(),
+  /** Where commits the factory never recorded are kept. They aren't used. Null when there were none. */
+  kept: z.object({ ref: z.string(), commit: z.string() }).nullable(),
+});
+export type ResumedWorktree = z.infer<typeof ResumedWorktreeSchema>;
+
 /** Why a Job does nothing after a restore, until a human decides. */
 export const PausedByRestoreSchema = z.object({
   restoreId: z.string(),
   backedUpAt: z.string(),
+  blocker: RestoreBlockerSchema.nullable(),
 });
 export type PausedByRestore = z.infer<typeof PausedByRestoreSchema>;
 
 /** Pure. */
 export function describePausedJob(jobId: string, paused: PausedByRestore): string {
-  return `paused by the restore of a backup of ${paused.backedUpAt}: nothing is done for it until you resume it (factory job resume ${jobId}) or cancel it (factory job cancel ${jobId})`;
+  const why =
+    paused.blocker === null
+      ? ''
+      : `. At ${paused.blocker.checkedAt} it couldn't be resumed: ${paused.blocker.problems.join('; ')}`;
+  return `paused by the restore of a backup of ${paused.backedUpAt}: nothing is done for it until you resume it (factory job resume ${jobId}) or cancel it (factory job cancel ${jobId})${why}`;
 }
 
 /** Why something is refused in Restore Hold. */

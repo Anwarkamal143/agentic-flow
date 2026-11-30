@@ -382,6 +382,7 @@ function openItem(tx: Tx, standing: Standing, subjectRef: string): void {
     questionsJson: null,
     rebuildJson: null,
     secretCommitsJson: null,
+    restoreId: null,
     recommended: null,
     evidenceJson: '[]',
     state: 'open',

@@ -72,6 +72,7 @@ import { secretScansOf, type SecretScanDeps } from './secret-scan.js';
 import { learnSecretVariables } from './secret-variables.js';
 import { enterRestoreHold, holdReason, refuseGitHub } from './restore-hold.js';
 import { takeOverRestore } from './restore-takeover.js';
+import { RestoredJobs } from './restore-resume.js';
 import { RestoreService } from './restores.js';
 import { applyLeaseKnobs, parseLeaseKnobs } from './sweeper.js';
 
@@ -546,6 +547,14 @@ const restores = new RestoreService({
     notify();
   },
 });
+const restoredJobs = new RestoredJobs({
+  db: database.db,
+  github: githubPort,
+  homeRoot: home.root,
+  onCommit: () => {
+    notify();
+  },
+});
 const app = createApp({
   token,
   status: () => ({
@@ -581,6 +590,7 @@ const app = createApp({
   accountChanges,
   backups,
   restores,
+  restoredJobs,
   holdReason: () => holdReason(database.db),
   budgets,
   doctor,

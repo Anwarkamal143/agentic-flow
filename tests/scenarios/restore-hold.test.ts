@@ -11,12 +11,9 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   createJob,
-  createProject,
-  declareCommands,
   json,
   post,
   registeredRepo,
-  skipPlanApproval,
   waitForJob,
   type EventBody,
   type JobBody,
@@ -25,18 +22,22 @@ import { startDashboard } from '../support/dashboard.js';
 import {
   git,
   initializedHome,
-  patchFactoryConfig,
   startRuntime,
   tempDir,
-  tinyTsRepo,
   useFakeHarness,
   type RunningRuntime,
-  type TestHome,
 } from '../support/factory.js';
 import { filesUnder } from '../support/files.js';
-import { fakeGitHub, type FakeGitHub } from '../support/github.js';
-import { factoryGroups, killGroupsOnFinish, waitFor } from '../support/processes.js';
-import { makeBackup, restoreInto } from '../support/restore.js';
+import { fakeGitHub } from '../support/github.js';
+import { factoryGroups, waitFor } from '../support/processes.js';
+import {
+  confirmStopped,
+  githubFactory,
+  hold,
+  makeBackup,
+  release,
+  restoreInto,
+} from '../support/restore.js';
 import { scriptWith, VALID_SCRIPT, validTaskResponse } from '../support/scripts.js';
 
 const FULL_NAME = 'acme/tiny-ts';
@@ -68,53 +69,10 @@ const audit = (rt: RunningRuntime) =>
   json<{ action: string; actor: string }[]>(rt.request('/v1/restore/audit'));
 const text = (lines: readonly string[]) => lines.join('\n');
 
-/** `factory hold <args>`, which must succeed. */
-async function hold(home: TestHome, ...args: string[]): Promise<string> {
-  const res = await home.cli(['hold', ...args]);
-  expect(res.code, res.stderr).toBe(0);
-  return res.stdout;
-}
-
-async function confirmStopped(rt: RunningRuntime): Promise<string> {
-  const { version } = await restore(rt);
-  return hold(rt.home, 'confirm-original-stopped', '--expect-version', String(version));
-}
-
-async function release(rt: RunningRuntime): Promise<string> {
-  const { version, report } = await restore(rt);
-  return hold(
-    rt.home,
-    ...['release', '--report', report?.id ?? '', '--expect-version', String(version)],
-  );
-}
-
 function checked(body: RestoreBody, jobId: string): CheckedJob {
   const job = body.report?.jobs.find((j) => j.jobId === jobId);
   if (job === undefined) throw new Error(`${jobId} is not in ${JSON.stringify(body.report)}`);
   return job;
-}
-
-async function githubFactory(gh: FakeGitHub, script: string) {
-  const src = tinyTsRepo();
-  git(src, ['remote', 'add', 'origin', gh.addRepository(FULL_NAME, src).remoteUrl]);
-  const home = await initializedHome();
-  useFakeHarness(home, script);
-  patchFactoryConfig(home, {
-    github: {
-      ...{ token: 'env:GH_ACCESS', apiBaseUrl: gh.url },
-      ...{ pollIntervalMs: 250, checksGraceMs: 600_000 },
-    },
-  });
-  const env = { ...gh.gitEnv(), GH_ACCESS: 'fake-gh-access-0123456789' };
-  const rt = await startRuntime(home, { env });
-  killGroupsOnFinish(rt);
-  await createProject(rt, 'demo');
-  const added = await home.cli(['repo', 'add', src, '--project', 'demo', '--yes']);
-  expect(added.code, added.stderr).toBe(0);
-  const [repo] = await json<[{ id: string; projectId: string }]>(rt.request('/v1/repositories'));
-  await declareCommands(rt, repo.id);
-  await skipPlanApproval(rt, repo.projectId);
-  return { rt, home, env, repo };
 }
 
 describe('checking and releasing Restore Hold', () => {

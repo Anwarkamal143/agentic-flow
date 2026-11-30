@@ -4,6 +4,9 @@
  * (`GIT_OPTIONAL_LOCKS=0`), and never runs `status`, `fetch` or `gc` there.
  */
 import { execFile, spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdir } from 'node:fs/promises';
+import { dirname } from 'node:path';
 
 import { assertGitAllowed } from './limits.js';
 import { deletingRefs } from './ref-deletion.js';
@@ -254,6 +257,35 @@ export async function addWorktree(opts: {
     opts.path,
     opts.startSha,
   ]);
+}
+
+/**
+ * Makes a Worktree whose directory is gone again (ADR-0100), with `branch` at
+ * `sha`. Commits the branch had that `sha` doesn't are kept at `keptRef`, and
+ * their tip is returned. One already made there, at `sha` and clean, is left as
+ * it is; anything else there is refused, never replaced.
+ */
+export async function recreateWorktree(opts: {
+  repo: string;
+  path: string;
+  branch: string;
+  sha: string;
+  keptRef: string;
+}): Promise<string | undefined> {
+  const { repo, path, branch, sha, keptRef } = opts;
+  if (existsSync(path)) {
+    const there = await resolveCommit(path, 'HEAD');
+    if (there !== sha || (await uncommittedPaths(path)).length > 0) {
+      throw new Error(`${path} already exists, and is not a clean Worktree at ${sha}`);
+    }
+    return resolveCommit(repo, keptRef);
+  }
+  const tip = await resolveCommit(repo, `refs/heads/${branch}`);
+  const kept = tip !== undefined && !(await isAncestor(repo, tip, sha)) ? tip : undefined;
+  if (kept !== undefined) await updateRef(repo, keptRef, kept);
+  await mkdir(dirname(path), { recursive: true });
+  await addWorktree({ repo, path, branch, startSha: sha, resetBranch: true });
+  return kept;
 }
 
 /**
