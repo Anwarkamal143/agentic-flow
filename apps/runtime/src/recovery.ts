@@ -20,18 +20,20 @@ import {
   decideRecovery,
   type Blocker,
   type HarnessExit,
+  type HarnessWaitState,
   type RecoveredProcess,
   type RecoveredWorktree,
 } from '@factory/domain';
 import { resolveCommit, uncommittedPaths } from '@factory/git';
-import { attachGuarded, inspectSpool } from '@factory/harness';
+import { attachGuarded, inspectHooks, inspectSpool } from '@factory/harness';
 import { and, eq, inArray } from 'drizzle-orm';
 import { takeOverClaim, taskLeaseId } from './claim.js';
 import { changeJob, stepAttempt, stepTask, stepWorktree } from './engine.js';
 import { leaseExpiry, parseProcess, settleExecution, type Resumption } from './execution.js';
 import { openRuns } from './harness-accounts.js';
 import { parseWait, releaseAllPlaces } from './harness-admission.js';
-import { processStopped, type HarnessRuns } from './harness-runs.js';
+import { processStopped, type HarnessRuns, type HookExit } from './harness-runs.js';
+import { holdReview } from './hook-holds.js';
 import { latestStageRunOfTask } from './task-stage.js';
 import { pinInterruptedHead, releaseAttemptTokens, requireWorktree } from './worktree.js';
 
@@ -152,6 +154,54 @@ export async function recoverTasks(opts: RecoveryOptions): Promise<Resumption[]>
             .get();
     /** Its spool can't show whether its process stopped, and nothing else does (ADR-0092). */
     const unconfirmed = process === 'none' && run !== undefined && !processStopped(run);
+    // Its hook couldn't be confirmed, as saved before the crash or as its spool shows now.
+    const gone = process === 'dead' || process === 'none';
+    const problem =
+      run?.hookProblem ??
+      (run !== undefined && gone && recorded !== undefined
+        ? inspectHooks(recorded.spool, undefined)?.problem
+        : undefined);
+    if (
+      run !== undefined &&
+      problem !== undefined &&
+      gone &&
+      !unconfirmed &&
+      !cancelled &&
+      worktree !== 'unknown' &&
+      (state === 'running' || state === 'in_review')
+    ) {
+      // Never a Retry, and never the review again, until a human says so (ADR-0104).
+      const exit: HookExit = { kind: 'hook_unconfirmed', problem, stopped: true };
+      opts.log(`recovery: Attempt ${attempt.id} (${state}): ${problem}; held for a human`);
+      if (state === 'running') {
+        db.transaction((tx) => {
+          tx.update(schema.attempts)
+            .set({ processJson: null, developerExitJson: JSON.stringify(exit) })
+            .where(eq(schema.attempts.id, attempt.id))
+            .run();
+          appendEvent(tx, {
+            ...{ entityKind: 'attempt', entityId: attempt.id, jobId: task.jobId },
+            ...{ type: 'attempt.stop_confirmed', actor: ACTOR },
+            payload: { taskId: task.id, harnessRunId: run.id, exit },
+          });
+        });
+        takeOverLeases(db, opts.holder, task.id, attempt.id, worktreeRow.portBase);
+        resumptions.push({ kind: 'resume', from: 'verification', attemptId: attempt.id });
+      } else {
+        const wait: HarnessWaitState = {
+          ...{ role: 'reviewer', run: recorded?.run ?? 1, rejected: recorded?.rejected },
+        };
+        changeJob(
+          db,
+          { jobId: task.jobId, expectedVersion: 'current', actor: ACTOR },
+          (tx, jobState, step) => {
+            holdReview(tx, jobState, step, { attemptId: attempt.id, exit, wait, actor: ACTOR });
+          },
+        );
+        opts.onCommit();
+      }
+      continue;
+    }
     if (
       run?.stopRequestedBy != null &&
       state === 'running' &&

@@ -218,6 +218,8 @@ function buildHarness(
       command: settings.command,
       ...(settings.model === undefined ? {} : { model: settings.model }),
       env: process.env,
+      // An agent that read the API token could decide its own Approvals.
+      protectedPaths: [home.tokenPath, home.dbPath, home.spoolDir],
       billing:
         settings.billing === 'api_key' ? { kind: 'api_key', apiKey } : { kind: 'subscription' },
       ...(settings.prices === undefined ? {} : { prices: settings.prices }),

@@ -242,7 +242,10 @@ export function stopOnQuestions(
       createdAt: new Date().toISOString(),
     };
     step(run, blocker.kind === 'human' ? 'waiting_human' : 'blocked', { blocker });
-    openStageBlockerItem(tx, { run, blocker, actor });
+    openStageBlockerItem(tx, {
+      ...{ run, blocker, actor, evidence: [artifact.id] },
+      title: clarificationCapTitle(run.stageId),
+    });
     return;
   }
   step(run, 'waiting_human', {
@@ -259,11 +262,19 @@ export function stopOnQuestions(
 
 /**
  * Opens the Blocker Approval of a proposal Stage's Blocker, when its reason
- * has one: it holds the Stage Run and names the `clarification` Artifact.
+ * has one. It holds the Stage Run, and its subject is the Blocker's: the
+ * `clarification` Artifact, or the Stage Run itself (ADR-0104).
  */
-function openStageBlockerItem(
+export function openStageBlockerItem(
   tx: Tx,
-  input: { run: StageRunRow; blocker: Blocker; actor: string },
+  input: {
+    run: StageRunRow;
+    blocker: Blocker;
+    actor: string;
+    title: string;
+    /** Artifact ids that back it. */
+    evidence: readonly string[];
+  },
 ): void {
   const { run, blocker, actor } = input;
   const options = blockerOptions(blocker.reason);
@@ -279,12 +290,12 @@ function openStageBlockerItem(
       stageRunId: run.id,
       kind,
       subjectRef: blocker.attemptId,
-      question: clarificationCapTitle(run.stageId),
+      question: input.title,
       questionsJson: null,
       why: `${blocker.detail}. ${blocker.requiredAction}.`,
       optionsJson: JSON.stringify(options),
       recommended: null,
-      evidenceJson: JSON.stringify([blocker.attemptId]),
+      evidenceJson: JSON.stringify(input.evidence),
       state: 'open',
       deferred: false,
       requestedBy: actor,

@@ -29,7 +29,8 @@ import { planReruns, recordReruns, requestReruns } from './check-reruns.js';
 import { clarificationCapHolder, grantRounds } from './clarification.js';
 import { readJobState } from './engine.js';
 import { ApiFailure } from './errors.js';
-import { processStopped } from './harness-runs.js';
+import { allStopped, processStopped } from './harness-runs.js';
+import { heldReview, heldStage, retryReview } from './hook-holds.js';
 import { parseProcess } from './execution.js';
 import { approveForeignRewrite } from './foreign-push.js';
 import {
@@ -225,6 +226,10 @@ export class BlockerDecisions {
   }
 
   private async retry(item: ApprovalRow, input: DecideInput, actor: string): Promise<void> {
+    if (heldStage(readJobState(this.decisions.db, item.jobId), item) !== undefined) {
+      this.retryStage(item, input, actor);
+      return;
+    }
     // retry_now or kill_and_retry: the process is checked (and, if asked, stopped) first.
     const { blocker } = blockedTaskOf(this.decisions.db, item);
     const attempt = this.decisions.db
@@ -275,6 +280,9 @@ export class BlockerDecisions {
         `the recorded process of Attempt ${attempt.id} can't be checked (its spool has no readable pid), so it may still be running. No Retry starts until it is proven gone (it writes its exit status when it ends); cancelling the Job remains`,
       );
     }
+    if (blocker.reason === 'hook_unconfirmed') {
+      this.refuseUnlessStopped({ attemptId: attempt.id });
+    }
     const worktree = requireWorktree(this.decisions.db, attempt.worktreeId);
     if (worktree.state === 'quarantined' && (await worktreeStatus(worktree.path)) === 'unknown') {
       throw new ApiFailure(
@@ -284,10 +292,35 @@ export class BlockerDecisions {
       );
     }
     this.decisions.decideOnly(item, input, actor, null, (tx, state, step) => {
+      const held = blockedTaskOf(tx, item);
+      if (heldReview(tx, held.blocker) !== undefined) {
+        retryReview(tx, state, step, { task: held.task, item, actor });
+        return;
+      }
       applyRetry(tx, { item, process, actor }, state, step);
     });
     // The process is gone: its spool (raw output) goes too.
     if (recorded !== undefined) rmSync(recorded.spool, { recursive: true, force: true });
+  }
+
+  /** "Retry now" for a proposal Stage (ADR-0104): it is queued, at the Harness Run to repeat. */
+  private retryStage(item: ApprovalRow, input: DecideInput, actor: string): void {
+    this.refuseUnlessStopped({ stageRunId: item.subjectRef });
+    this.decisions.decideOnly(item, input, actor, null, (_tx, state, step) => {
+      const run = heldStage(state, item);
+      if (run === undefined) throw new Error(`item ${item.id} holds no waiting Stage Run`);
+      step(run, 'queued', { reason: `Blocker Approval ${item.id}: ${actor} chose to retry` });
+    });
+  }
+
+  /** 409 unless every Harness Run of the owner is proven stopped. */
+  private refuseUnlessStopped(owner: { attemptId: string } | { stageRunId: string }): void {
+    if (allStopped(this.decisions.db, owner)) return;
+    throw new ApiFailure(
+      409,
+      'process_unconfirmed',
+      'the old process is not proven stopped, so nothing starts beside it. Try again once it is gone, or cancel the Job',
+    );
   }
 
   /**

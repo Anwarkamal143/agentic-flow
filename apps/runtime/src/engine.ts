@@ -25,7 +25,7 @@ import {
   type StageFailure,
   type StageRunState,
 } from '@factory/domain';
-import { and, asc, eq, sql } from 'drizzle-orm';
+import { and, asc, eq, isNotNull, sql } from 'drizzle-orm';
 import { openBlockerItem } from './blocker-approvals.js';
 import { ApiFailure } from './errors.js';
 import { releaseIdleProjectSlot } from './project-slot.js';
@@ -281,6 +281,7 @@ export function stepTask(
   if (opts.blocker !== undefined && opts.openItem !== false)
     openBlockerItem(tx, op, task, opts.blocker);
   if (to === 'failed') cancelDependents(tx, op, task);
+  if (from === 'blocked' && to !== 'in_review') endHeldAttempt(tx, op, task.id, to);
   return {
     ...task,
     state: to,
@@ -288,6 +289,52 @@ export function stepTask(
     ...(to === 'cancelled' ? { cancelReason } : {}),
     version: task.version + 1,
   };
+}
+
+/**
+ * A blocked Task whose review's hook couldn't be confirmed still has its
+ * Attempt `in_review` (ADR-0104). When the Task goes anywhere but back to that
+ * review, the Attempt ends too, and its Worktree is kept.
+ */
+function endHeldAttempt(
+  tx: Tx,
+  op: { jobId: string; actor: string },
+  taskId: string,
+  to: TaskState,
+): void {
+  const attempt = tx
+    .select()
+    .from(schema.attempts)
+    .where(
+      and(
+        eq(schema.attempts.taskId, taskId),
+        eq(schema.attempts.state, 'in_review'),
+        isNotNull(schema.attempts.waitJson),
+      ),
+    )
+    .get();
+  if (attempt === undefined) return;
+  const cancelled = to === 'cancelled';
+  const exitReason = cancelled ? 'cancelled' : 'hook_unconfirmed';
+  stepAttempt(
+    tx,
+    op,
+    attempt.id,
+    'in_review',
+    {
+      state: cancelled ? 'cancelled' : 'interrupted',
+      exitReason,
+      exitDetail: `its review was waiting for a human when the Task became ${to}`,
+      finishedAt: new Date().toISOString(),
+    },
+    { exitReason },
+  );
+  const worktree = tx
+    .select()
+    .from(schema.worktrees)
+    .where(eq(schema.worktrees.id, attempt.worktreeId))
+    .get();
+  if (worktree?.state === 'active') stepWorktree(tx, op, worktree, 'active', 'preserved');
 }
 
 /**

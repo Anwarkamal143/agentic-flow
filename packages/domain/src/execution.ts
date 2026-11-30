@@ -74,7 +74,8 @@ export const TASK_TRANSITIONS: Readonly<Record<TaskState, readonly TaskState[]>>
   // `→ changes_requested`: feedback on the open PR sends the approved Integration Task back
   // for Rework on the Integration Branch (#60, ADR-0039); the runtime allows it for that Task only.
   approved: ['integrated', 'changes_requested', 'pending', 'ready', 'cancelled'],
-  blocked: ['ready', 'pending', 'cancelled'],
+  // `→ in_review`: a human retries only a review whose hook couldn't be confirmed (ADR-0104).
+  blocked: ['ready', 'in_review', 'pending', 'cancelled'],
   integrated: [],
   failed: [],
   cancelled: [],
@@ -135,6 +136,8 @@ export type AttemptState = z.infer<typeof AttemptStateSchema>;
  * `account_unavailable` (its login or credit): the developer Harness Run met
  * that limit, and its work is kept (state `interrupted`, ADR-0094).
  * `budget_stopped`: the same, after a Budget's hard limit stopped it (ADR-0095).
+ * `hook_unconfirmed`: the developer Harness Run's hook couldn't be confirmed, so
+ * nothing it said is accepted. Its work is kept, and a human decides (ADR-0104).
  */
 export const AttemptExitReasonSchema = z.enum([
   'completed',
@@ -155,6 +158,7 @@ export const AttemptExitReasonSchema = z.enum([
   'rate_limited',
   'account_unavailable',
   'budget_stopped',
+  'hook_unconfirmed',
 ]);
 export type AttemptExitReason = z.infer<typeof AttemptExitReasonSchema>;
 

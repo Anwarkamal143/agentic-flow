@@ -25,6 +25,7 @@ export const CRASH_POINTS = [
   'backup.before_manifest',
   'budget.after_stop_requested',
   'closure.after_report',
+  'hook.after_problem_saved',
   'rebuild.after_worktree',
   'rebuild.after_merge',
   'retention.after_marked',
@@ -47,6 +48,8 @@ export interface ClosureDeps {
    * `retention.after_marked` and `retention.after_unlinked`: retention marked a content it
    * deletes, or has just deleted it (ADR-0101). `budget.after_stop_requested`: a Budget's
    * hard limit asked to stop a Harness Run, which still runs (ADR-0095).
+   * `hook.after_problem_saved`: a Harness Run's hook can't be confirmed, and it still
+   * runs (ADR-0104).
    * `closure.after_report`: once the Delivery
    * Report is recorded. `rebuild.after_worktree` and `rebuild.after_merge`:
    * git has the rebuilt Task's or Integration Branch's new Worktree, but its

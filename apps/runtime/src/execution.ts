@@ -20,6 +20,7 @@ import {
   AttemptStateSchema,
   criterionVerdict,
   evaluatePathScope,
+  hookBlocker,
   addUsage,
   attemptsCountedForRework,
   HarnessExitSchema,
@@ -132,6 +133,7 @@ import {
 import { attemptFindings, gateFinding, scopeFinding } from './findings.js';
 import {
   changeJob,
+  changeJobIn,
   readJobState,
   stepAttempt,
   stepTask,
@@ -140,7 +142,7 @@ import {
   type StageRunStepper,
 } from './engine.js';
 import { parseWait } from './harness-admission.js';
-import type { HarnessRuns } from './harness-runs.js';
+import type { HarnessRuns, HookExit } from './harness-runs.js';
 import { newId } from './ids.js';
 import { latestStageRunOfTask, stageIdOfTask } from './task-stage.js';
 import { PassLoop } from './pass-loop.js';
@@ -153,6 +155,7 @@ import {
   type PullRequestDeps,
 } from './pull-request.js';
 import { routeByFaultOrigin, type FaultRouteInput } from './fault-route.js';
+import { holdReview } from './hook-holds.js';
 import { answersAfter, decideAction } from './questions.js';
 import { gateRules, openAskedItems, scopeDecisionsAfter } from './scope-changes.js';
 import { grantedTo } from './scope-grants.js';
@@ -1999,9 +2002,13 @@ export class TaskScheduler {
       attempt.usageJson === null ? null : UsageSchema.parse(JSON.parse(attempt.usageJson));
     const cleanExit = developerExit?.kind === 'exited' && developerExit.code === 0;
     const outside = outsideExitReason(developerExit);
+    const unconfirmed = developerExit?.kind === 'hook_unconfirmed' ? developerExit : undefined;
 
     // Trust nothing the Harness said: read the Worktree and git.
-    const inspection = await inspect(path, baseSha, attemptId);
+    const inspected = await inspect(path, baseSha, attemptId);
+    // Nothing a Harness Run without a confirmed hook says is accepted, its result included.
+    const inspection: Inspection =
+      unconfirmed === undefined ? inspected : { ...inspected, result: { kind: 'missing' } };
     if (this.opts.crashAt === 'attempt.after_inspect') process.kill(process.pid, 'SIGKILL');
     if (inspection.reworded !== undefined)
       this.recordReworded(ctx.job.id, attemptId, inspection.reworded);
@@ -2025,6 +2032,13 @@ export class TaskScheduler {
     const stopped = await this.secretGate(ctx, inspection.headSha);
     if (stopped !== undefined) {
       outcome = stopped;
+    } else if (unconfirmed !== undefined) {
+      outcome = {
+        state: 'interrupted',
+        exitReason: 'hook_unconfirmed',
+        detail: `the ${harness.id} Harness Run ${describeHarnessExit(unconfirmed)}; its work is kept, and a human decides`,
+        blocker: hookBlocker(unconfirmed),
+      };
     } else if (outside !== undefined) {
       outcome = {
         state: 'interrupted',
@@ -2762,7 +2776,8 @@ export class TaskScheduler {
             processJson: null,
             // Saved with its end, so after a crash now a review repeats only this Harness Run,
             // and the developer's work is kept (ADR-0094).
-            ...(outsideExitReason(result.exit) === undefined
+            ...(outsideExitReason(result.exit) === undefined &&
+            result.exit.kind !== 'hook_unconfirmed'
               ? {}
               : input.role === 'reviewer'
                 ? { waitJson: JSON.stringify(wait) }
@@ -2779,9 +2794,14 @@ export class TaskScheduler {
           })
           .where(eq(schema.attempts.id, ctx.attemptId))
           .run();
+        const { exit } = result;
+        if (exit.kind === 'hook_unconfirmed') {
+          this.holdUnconfirmed(tx, ctx, { role: input.role, exit, wait, process });
+          return { outputArtifactId: log.id, outcome: 'hook_unconfirmed' };
+        }
         return {
           outputArtifactId: log.id,
-          ...(outsideExitReason(result.exit) === undefined ? outcome : { outcome: 'interrupted' }),
+          ...(outsideExitReason(exit) === undefined ? outcome : { outcome: 'interrupted' }),
         };
       },
     });
@@ -2790,6 +2810,36 @@ export class TaskScheduler {
       this.waitForHarness(ctx, wait, this.opts.harnessRuns.waitReasons(subject));
     }
     return { result, sessionRef: started.sessionRef };
+  }
+
+  /**
+   * In the transaction that records a Harness Run whose hook couldn't be
+   * confirmed, so no crash can come before it (ADR-0104): a review waits for a
+   * human at once. A developer's run ends its Attempt later, which its saved
+   * exit makes sure of. A process that isn't proven stopped stays on record.
+   */
+  private holdUnconfirmed(
+    tx: Tx,
+    ctx: AttemptContext,
+    run: {
+      role: 'developer' | 'reviewer';
+      exit: HookExit;
+      wait: HarnessWaitState;
+      process: AttemptProcess;
+    },
+  ): void {
+    const { attemptId } = ctx;
+    const jobId = ctx.job.id;
+    if (!run.exit.stopped) this.recordProcess(tx, attemptId, run.process);
+    if (run.role !== 'reviewer') return;
+    // A cancelled Job's Attempt is ended by `stopped` instead.
+    if (this.stopReason(jobId, ctx.task.id) === 'cancelled') return;
+    ctx.waiting = true;
+    const op = { jobId, expectedVersion: 'current' as const, actor: ACTOR };
+    changeJobIn(tx, op, (inner, state, step) => {
+      const { exit, wait } = run;
+      holdReview(inner, state, step, { attemptId, exit, wait, actor: ACTOR });
+    });
   }
 
   /** The developer is done: records how its last Run ended, and moves the Attempt and the Task to `verifying`. */
@@ -3044,7 +3094,8 @@ export class TaskScheduler {
       },
     );
     this.opts.onCommit();
-    this.dropSpools(input.attemptId);
+    // With no spool, its process would count as stopped (`processStopped`).
+    if (input.outcome.blocker?.reason !== 'recovery_uncertain') this.dropSpools(input.attemptId);
   }
 
   /**
@@ -3711,7 +3762,8 @@ function endAttempt(
       exitDetail: outcome.detail,
       ...inspectionColumns(inspection, input.usage),
       gateFindingsJson: JSON.stringify(outcome.findings ?? []),
-      processJson: null,
+      // One that isn't proven stopped stays on record, for whoever checks it again.
+      ...(outcome.blocker?.reason === 'recovery_uncertain' ? {} : { processJson: null }),
       finishedAt: new Date().toISOString(),
     },
     {
@@ -3729,6 +3781,13 @@ function endAttempt(
   if (outcome.state === 'passed') {
     stepTask(tx, op, task, 'approved', { reason, payload });
     readyDependents(tx, op, taskId);
+  } else if (outcome.state === 'interrupted' && outcome.blocker !== undefined) {
+    // Its hook couldn't be confirmed: only a human starts another (ADR-0104).
+    const blocker: Blocker = {
+      ...outcome.blocker,
+      ...{ taskId, attemptId, createdAt: new Date().toISOString() },
+    };
+    stepTask(tx, op, task, 'blocked', { reason: blocker.reason, payload, blocker });
   } else if (outcome.state === 'interrupted') {
     // Neither a Retry nor Rework: the next Attempt continues the work, once the account can.
     stepTask(tx, op, task, 'ready', { reason, payload });

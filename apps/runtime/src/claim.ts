@@ -39,6 +39,7 @@ import {
   or,
   sql,
   type SQLWrapper,
+  ne,
 } from 'drizzle-orm';
 import { nextAttemptUsesHarness } from './attempt-plan.js';
 import {
@@ -170,7 +171,8 @@ export function claimNextTask(db: FactoryDb, opts: ClaimOptions): Claim | undefi
           and(eq(schema.tasks.state, 'ready'), eq(schema.jobs.replanRequested, false)),
           // An Attempt in progress that waits for its next Harness Run is in flight: it goes
           // on, and a requested Replan waits for it like any other (ADR-0093).
-          exists(waitingAttempt(db, schema.tasks.id)),
+          // One held for a human isn't (ADR-0104).
+          and(ne(schema.tasks.state, 'blocked'), exists(waitingAttempt(db, schema.tasks.id))),
         ),
       ),
     )
@@ -218,7 +220,7 @@ function claimTask(
     (tx, state, step) => {
       const task = tx.select().from(schema.tasks).where(eq(schema.tasks.id, taskId)).get();
       if (task === undefined) throw new ClaimRefused('not_ready');
-      const waiting = waitingAttempt(tx, taskId).get();
+      const waiting = task.state === 'blocked' ? undefined : waitingAttempt(tx, taskId).get();
       if (waiting === undefined && (task.state !== 'ready' || state.job.replanRequested)) {
         throw new ClaimRefused('not_ready');
       }

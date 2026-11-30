@@ -26,6 +26,7 @@ import {
 import { readRestoreRecord, type FactoryHome, type RestoreRecord } from '@factory/home';
 import { and, eq, inArray, isNotNull, isNull, notInArray, sql } from 'drizzle-orm';
 import type { Clock } from './clock.js';
+import { openBlockerItem, replaceBlocker } from './blocker-approvals.js';
 import {
   changeJobIn,
   stepAttempt,
@@ -34,6 +35,7 @@ import {
   type JobState,
   type StageRunStepper,
 } from './engine.js';
+import { cancelTaskItems } from './plans.js';
 import { settleExecution } from './keep-going.js';
 import { turnRetentionOff } from './retention.js';
 import { endPause, unreleasedRestore, type RestoreRow } from './restore-hold.js';
@@ -284,16 +286,7 @@ function stopWork(
       // Claimed, but its Attempt never started.
       stepTask(tx, op, task, 'ready', { reason: 'restored', payload });
     } else {
-      const blocker: Blocker = {
-        kind: 'recovery',
-        reason: 'recovery_uncertain',
-        detail: detailOf(restore),
-        requiredAction:
-          'resume this Job first. Then choose to retry, which goes on from the last commit the factory recorded, or cancel the Job',
-        taskId: task.id,
-        attemptId: attempt.id,
-        createdAt: now,
-      };
+      const blocker = restoredBlocker(ctx, task.id, attempt.id);
       stepTask(tx, op, task, 'blocked', {
         reason: blocker.reason,
         payload: { attemptId: attempt.id, ...payload },
@@ -302,6 +295,62 @@ function stopWork(
     }
   }
   if (tasks.length > 0) settleExecution(tx, state, step);
+  stopHeldReviews(tx, ctx);
+}
+
+/**
+ * A review held because its hook couldn't be confirmed (ADR-0104) can't go on
+ * in a lost Worktree. Its Attempt ends, and its Task waits like any other whose
+ * Attempt a restore ended.
+ */
+function stopHeldReviews(tx: Tx, ctx: { state: JobState; restore: RestoreRow; now: string }): void {
+  const { restore, now } = ctx;
+  const jobId = ctx.state.job.id;
+  const op = { jobId, actor: ACTOR };
+  const held = tx
+    .select({ task: schema.tasks, attempt: schema.attempts })
+    .from(schema.tasks)
+    .innerJoin(schema.attempts, eq(schema.attempts.taskId, schema.tasks.id))
+    .where(
+      and(
+        eq(schema.tasks.jobId, jobId),
+        eq(schema.tasks.state, 'blocked'),
+        eq(schema.attempts.state, 'in_review'),
+      ),
+    )
+    .all();
+  for (const { task, attempt } of held) {
+    stepAttempt(
+      tx,
+      op,
+      attempt.id,
+      'in_review',
+      {
+        ...{ state: 'interrupted', exitReason: 'interrupted', finishedAt: now },
+        exitDetail: detailOf(restore),
+      },
+      { exitReason: 'interrupted', restoreId: restore.id },
+    );
+    cancelTaskItems(tx, op, task.id);
+    const blocker = restoredBlocker(ctx, task.id, attempt.id);
+    replaceBlocker(tx, op, task, blocker);
+    openBlockerItem(tx, op, task, blocker);
+  }
+}
+
+function restoredBlocker(
+  ctx: { restore: RestoreRow; now: string },
+  taskId: string,
+  attemptId: string,
+): Blocker {
+  return {
+    kind: 'recovery',
+    reason: 'recovery_uncertain',
+    detail: detailOf(ctx.restore),
+    requiredAction:
+      'resume this Job first. Then choose to retry, which goes on from the last commit the factory recorded, or cancel the Job',
+    ...{ taskId, attemptId, createdAt: ctx.now },
+  };
 }
 
 function detailOf(restore: RestoreRow): string {

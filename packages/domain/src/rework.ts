@@ -190,6 +190,11 @@ export const BlockerReasonSchema = z.enum([
   'secret_exposed',
   /** The secret scan couldn't finish, so nothing passes it (ADR-0088). */
   'secret_scan_failed',
+  /**
+   * A Harness Run's hook couldn't be confirmed, so nothing it said is accepted
+   * (ADR-0104). Held by its Task, or by a proposal Stage's Stage Run.
+   */
+  'hook_unconfirmed',
 ]);
 
 /**

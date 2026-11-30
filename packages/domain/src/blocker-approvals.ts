@@ -144,6 +144,14 @@ const RETRY_SETUP: ApprovalOption = {
   agentProposed: false,
 };
 
+const RETRY_HOOK: ApprovalOption = {
+  id: 'retry_now',
+  label: 'Retry now',
+  description:
+    'Repeat only the step whose hook could not be confirmed, once its old process is proven stopped: the development step as a Retry on the kept work, a review on the same commits, or a proposal Stage’s run. Look at the kept work first. A Retry counts against maxRetries; with none left it is raised by one, written to the audit log.',
+  agentProposed: false,
+};
+
 const RETRY_CHECK: ApprovalOption = {
   id: 'retry_check',
   label: 'Check again',
@@ -190,6 +198,8 @@ const OPTIONS: Partial<Record<BlockerReason, readonly ApprovalOption[]>> = {
   // The install failed, not the work: never an agent Rework (ADR-0047).
   setup_failed: [RETRY_SETUP, CANCEL_JOB],
   retry_cap_reached: [RETRY_NOW, CANCEL_JOB],
+  // Never retried by itself: nothing shows what the run's tool calls did (ADR-0104).
+  hook_unconfirmed: [RETRY_HOOK, CANCEL_JOB],
   base_merge_conflict: [REPLAN, CANCEL_JOB],
   spec_finding_unresolved: [REWORK, REPLAN_UNDER_SPEC, CANCEL_JOB],
   merge_method_refused: [RETRY_MERGE, CANCEL_JOB],
@@ -240,6 +250,7 @@ const TITLES: Partial<Record<BlockerReason, string>> = {
   recovery_uncertain: 'stopped: recovery is uncertain',
   setup_failed: 'stopped: its Worktree setup failed',
   retry_cap_reached: 'reached its Retry cap',
+  hook_unconfirmed: "was stopped: the factory's hook can't be confirmed",
   replan_cap_reached: 'reached its Replan cap',
   base_merge_conflict: "can't start: its Dependency Base conflicts",
   spec_finding_unresolved: 'has a Specification Finding to decide',

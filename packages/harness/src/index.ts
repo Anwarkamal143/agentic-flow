@@ -15,6 +15,7 @@ export {
   processStartTime,
   spawnGuarded,
 } from './guardrail.js';
+export { inspectHooks } from './claude-hooks.js';
 export { redactingHarness } from './redacting.js';
 export {
   CLAUDE_CODE_FLAGS,
@@ -95,7 +96,27 @@ export interface HarnessReattachInput {
 export type HarnessEvent =
   | { kind: 'text'; text: string }
   | { kind: 'progress'; message: string }
-  | { kind: 'usage'; usage: HarnessUsage };
+  | { kind: 'usage'; usage: HarnessUsage }
+  /** Its hook can't be confirmed, so it must stop (ADR-0104). */
+  | { kind: 'hook_unconfirmed'; problem: string };
+
+/** A tool call the factory's hook denied (ADR-0103). It never holds the command. */
+export interface HookDenial {
+  toolUseId: string;
+  tool: string;
+  rule: string;
+  /** The listed program, or the tool. */
+  program: string;
+  reason: string;
+  rulesVersion: number;
+}
+
+/** What a Harness Run's hook records show. */
+export interface HookReport {
+  /** Why the hook can't be confirmed. Absent: it was active for every tool call. */
+  problem?: string;
+  denials: HookDenial[];
+}
 
 /** How a Harness Run ended (defined in `@factory/domain`, where its log is read). */
 export { describeHarnessExit, type HarnessExit } from '@factory/domain';
@@ -124,6 +145,8 @@ export interface HarnessRawResult {
   output: string;
   usage: HarnessUsage;
   durationMs: number;
+  /** Absent for a Harness with no hooks (the Fake Harness). */
+  hooks?: HookReport;
 }
 
 /** One started Harness Run. */

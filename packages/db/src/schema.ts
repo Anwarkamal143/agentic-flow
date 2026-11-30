@@ -1053,6 +1053,8 @@ export const harnessRuns = sqliteTable(
     spool: text('spool').notNull(),
     /** The Budget whose hard limit asked to stop it (ADR-0095), saved before it is stopped. */
     stopRequestedBy: text('stop_requested_by'),
+    /** Why its hook can't be confirmed (ADR-0104), saved before it is stopped. Its output is never accepted. */
+    hookProblem: text('hook_problem'),
     /** Its process group, once it started; null when it isn't a process. */
     pid: integer('pid'),
     startedAt: text('started_at').notNull(),
