@@ -51,6 +51,8 @@ export interface FactoryHome {
    * used by every Worktree's setup run (ADR-0047). Created on first use.
    */
   readonly cacheDir: string;
+  /** Where a running backup works before it copies anything out (ADR-0097). Emptied at each start. */
+  readonly backupWorkDir: string;
 }
 
 export function resolveHome(env: NodeJS.ProcessEnv = process.env): FactoryHome {
@@ -70,6 +72,7 @@ export function resolveHome(env: NodeJS.ProcessEnv = process.env): FactoryHome {
     runtimeLogPath: join(logDir, 'runtime.log'),
     spoolDir: join(root, 'run'),
     cacheDir: join(root, 'cache'),
+    backupWorkDir: join(root, 'backup-work'),
   };
 }
 

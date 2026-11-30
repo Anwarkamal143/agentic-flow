@@ -1121,3 +1121,47 @@ export const accountChanges = sqliteTable(
       .where(sql`"state" = 'pending'`),
   ],
 );
+
+/** A backup a human asked for (ADR-0097). At most one is running. */
+export const backups = sqliteTable(
+  'backups',
+  {
+    id: text('id').primaryKey(),
+    directory: text('directory').notNull(),
+    /** `running | succeeded | failed`. */
+    state: text('state').notNull(),
+    requestedBy: text('requested_by').notNull(),
+    startedAt: text('started_at').notNull(),
+    finishedAt: text('finished_at'),
+    error: text('error'),
+    files: integer('files'),
+    bytes: integer('bytes'),
+  },
+  (t) => [
+    uniqueIndex('backups_running')
+      .on(t.state)
+      .where(sql`"state" = 'running'`),
+  ],
+);
+
+/**
+ * A restore of this database (ADR-0083, ADR-0097). A backup's own database has one,
+ * in the state `snapshot`, so whatever is made from it can't start work: the runtime
+ * refuses it until `factory restore` made its home, then keeps it in Restore Hold.
+ */
+export const restores = sqliteTable(
+  'restores',
+  {
+    /** The backup it was made from. */
+    id: text('id').primaryKey(),
+    /** `snapshot | held | released`. */
+    state: text('state').notNull(),
+    backedUpAt: text('backed_up_at').notNull(),
+    version: integer('version').notNull(),
+  },
+  () => [
+    uniqueIndex('restores_unreleased')
+      .on(sql`(1)`)
+      .where(sql`"state" <> 'released'`),
+  ],
+);

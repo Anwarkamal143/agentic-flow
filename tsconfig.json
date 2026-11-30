@@ -20,6 +20,9 @@
       "path": "packages/github"
     },
     {
+      "path": "packages/backup"
+    },
+    {
       "path": "apps/runtime"
     },
     {

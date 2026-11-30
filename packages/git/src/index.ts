@@ -5,7 +5,17 @@
  */
 import { execFile, spawn } from 'node:child_process';
 
+import { deletingRefs } from './ref-deletion.js';
+
 export { readAddedCommits, type AddedCommit, type AddedFile } from './added-commits.js';
+export {
+  bundleClone,
+  checkBundle,
+  KEPT_COMMIT_PREFIX,
+  type BundleInput,
+  type BundleResult,
+} from './bundles.js';
+export { pauseRefDeletion } from './ref-deletion.js';
 
 export class GitError extends Error {
   constructor(
@@ -203,9 +213,9 @@ function fetchGit(repo: string, args: readonly string[]): Promise<string> {
 /** The identity of commits the factory itself makes (WIP commits). */
 export const FACTORY_COMMITTER = { name: 'Software Factory', email: 'factory@factory.invalid' };
 
-/** Fetches every branch of `remote` into `refs/remotes/<remote>/*`. */
+/** Fetches every branch of `remote` into `refs/remotes/<remote>/*`, and deletes those it no longer has. */
 export async function fetchRemote(repo: string, remote = 'origin'): Promise<void> {
-  await fetchGit(repo, ['fetch', '--quiet', '--prune', remote]);
+  await deletingRefs(() => fetchGit(repo, ['fetch', '--quiet', '--prune', remote]));
 }
 
 /** The full SHA `rev` names, or undefined when it names no commit. */
@@ -256,7 +266,9 @@ export async function releaseBranch(repo: string, branch: string): Promise<strin
     if (path === undefined || !lines.includes(`branch refs/heads/${branch}`)) continue;
     holders.push({ path, prunable: lines.some((l) => l.startsWith('prunable')) });
   }
-  if (holders.some((h) => h.prunable)) await worktreeGit(repo, ['worktree', 'prune']);
+  if (holders.some((h) => h.prunable)) {
+    await deletingRefs(() => worktreeGit(repo, ['worktree', 'prune']));
+  }
   const detached: string[] = [];
   for (const h of holders.filter((x) => !x.prunable)) {
     await worktreeGit(h.path, ['checkout', '--quiet', '--detach']);
@@ -270,7 +282,7 @@ export async function releaseBranch(repo: string, branch: string): Promise<strin
  * Worktree has changes that are neither committed nor ignored.
  */
 export async function removeWorktree(repo: string, path: string): Promise<void> {
-  await worktreeGit(repo, ['worktree', 'remove', '--', path]);
+  await deletingRefs(() => worktreeGit(repo, ['worktree', 'remove', '--', path]));
 }
 
 /** Paths with uncommitted changes (tracked or untracked, not ignored). */

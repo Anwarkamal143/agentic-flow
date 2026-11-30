@@ -4,6 +4,7 @@ import {
   RequestReplanInputSchema,
   CreateJobInputSchema,
   AnswerQuestionInputSchema,
+  CreateBackupInputSchema,
   DecideInputSchema,
   DeferInputSchema,
   PlanDecisionInputSchema,
@@ -29,6 +30,7 @@ import {
   type CreateJobFromIssueInput,
   type AccountChangeState,
   type AccountPause,
+  type BackupsState,
   type ApiError,
   type Billing,
   type GitHubState,
@@ -46,6 +48,7 @@ import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
 import type { HarnessCredentials } from '@factory/harness';
 import type { AccountChangeService } from './account-change.js';
+import type { BackupService } from './backups.js';
 import type { BudgetService } from './budgets.js';
 import type { HarnessAccountService } from './harness-accounts.js';
 import type { ActivityService } from './activity.js';
@@ -88,6 +91,8 @@ export interface RuntimeStatus {
   accountChange: AccountChangeState;
   /** The GitHub-wide state: the rate-limit pause in force, if any (ADR-0045). */
   github: GitHubState;
+  /** The running backup, and the newest that succeeded and failed (ADR-0097). */
+  backups: BackupsState;
   /** The onboarding wizard's progress (ADR-0074). */
   onboarding: Onboarding;
 }
@@ -116,6 +121,8 @@ export interface AppDeps {
   logs(jobId: string): JobLogEntry[];
   /** Account changes: previewed, confirmed or withdrawn (ADR-0096). */
   accountChanges: AccountChangeService;
+  /** Backups of the running factory (ADR-0097). */
+  backups: BackupService;
   /** Budgets and where their periods stand (ADR-0095). */
   budgets: BudgetService;
   /** The Harness Accounts, and what each Harness Run used (ADR-0092). */
@@ -186,6 +193,15 @@ export function createApp(deps: AppDeps): Hono {
     return c.json(deps.accountChanges.confirm(input, OPERATOR));
   });
   app.post('/v1/account-changes/withdraw', (c) => c.json(deps.accountChanges.withdraw(OPERATOR)));
+
+  app.get('/v1/backups', (c) => c.json(deps.backups.state()));
+  app.get('/v1/backups/history', (c) => c.json(deps.backups.list()));
+  app.get('/v1/backups/:id', (c) => c.json(deps.backups.get(c.req.param('id'))));
+  // It goes on after the response: `GET /v1/backups/:id` says how it ended.
+  app.post('/v1/backups', async (c) => {
+    const input = await parseBody(c, CreateBackupInputSchema);
+    return c.json(deps.backups.start(input.directory, OPERATOR), 202);
+  });
 
   app.get('/v1/budgets', (c) => c.json(deps.budgets.list()));
   app.post('/v1/budgets/set', async (c) => {

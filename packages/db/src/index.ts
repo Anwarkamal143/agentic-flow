@@ -4,6 +4,8 @@ import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3'
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import * as schema from './schema.js';
 
+export { openSnapshot, redactSnapshot, type Snapshot } from './snapshot.js';
+
 export { schema };
 
 export type FactoryDb = BetterSQLite3Database<typeof schema>;
@@ -16,6 +18,8 @@ export interface DatabaseHandle {
   readonly journalMode: string;
   /** Number of migrations recorded as applied. */
   readonly appliedMigrations: number;
+  /** Writes a consistent copy of the whole database to `path`, which must not exist (`VACUUM INTO`). */
+  snapshotTo(path: string): void;
   close(): void;
 }
 
@@ -49,6 +53,9 @@ export function openDatabase(path: string, opts: OpenOptions = {}): DatabaseHand
     db,
     journalMode,
     appliedMigrations: row.n,
+    snapshotTo: (file) => {
+      sqlite.prepare('VACUUM INTO ?').run(file);
+    },
     close: () => {
       sqlite.pragma('wal_checkpoint(TRUNCATE)');
       sqlite.close();

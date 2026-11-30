@@ -18,6 +18,7 @@ import {
   PlanViewSchema,
   PullRequestRecordSchema,
   AccountChangeStateSchema,
+  BackupSchema,
   BudgetSchema,
   HarnessAccountSchema,
   JobUsageSchema,
@@ -63,6 +64,7 @@ import {
   type JobSummary,
   type PullRequestRecord,
   type AccountChangeState,
+  type Backup,
   type Budget,
   type HarnessAccount,
   type JobUsage,
@@ -162,6 +164,11 @@ export function accountChange(): Promise<AccountChangeState> {
 /** Every Budget and where its current period stands (ADR-0095). */
 export function budgets(): Promise<Budget[]> {
   return get('/v1/budgets', z.array(BudgetSchema));
+}
+
+/** Every backup the factory made or tried to, newest first (ADR-0097). */
+export function backups(): Promise<Backup[]> {
+  return get('/v1/backups/history', z.array(BackupSchema));
 }
 
 export function listJobs(): Promise<JobSummary[]> {

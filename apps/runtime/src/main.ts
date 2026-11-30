@@ -40,6 +40,7 @@ import {
   FEATURE_RECIPE_VERSIONS,
 } from '@factory/domain';
 import { GitHubPort, TokenSource } from '@factory/github';
+import { BackupService } from './backups.js';
 import { BudgetService } from './budgets.js';
 import { accountChangeState, AccountChangeService, settleAccounts } from './account-change.js';
 import { AccountPauseTimer } from './account-pause.js';
@@ -332,6 +333,20 @@ const recovered =
         log,
       });
 
+const backups = new BackupService({
+  database,
+  home,
+  workspaceRoot: config.workspaceRoot,
+  version,
+  redact,
+  crashAt,
+  onCommit: () => {
+    notify();
+  },
+  log,
+});
+backups.recover();
+
 /** A cancel a crash cut short opens its cleanup item now (ADR-0027). */
 openMissingCleanupItems(database.db);
 
@@ -523,11 +538,13 @@ const app = createApp({
     account: accounts.activePause(),
     accountChange: accountChanges.state(),
     github: { pause: githubPause.state() },
+    backups: backups.state(),
     onboarding: onboarding.show(),
   }),
   github: () => ({ pause: githubPause.state() }),
   accounts,
   accountChanges,
+  backups,
   budgets,
   doctor,
   factoryLevel,
@@ -633,6 +650,7 @@ function shutdown(reason: string): void {
     poller.close(),
     intake.close(),
     merger.close(),
+    backups.close(),
   ]);
   server.close(() => {
     void stopped.then(() => {

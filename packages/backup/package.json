@@ -1,0 +1,19 @@
+{
+  "name": "@factory/backup",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@factory/db": "workspace:*",
+    "@factory/git": "workspace:*",
+    "@factory/home": "workspace:*",
+    "drizzle-orm": "0.45.4",
+    "zod": "4.6.7"
+  }
+}

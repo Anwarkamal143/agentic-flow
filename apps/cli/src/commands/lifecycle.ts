@@ -11,11 +11,13 @@ import {
 } from '@factory/home';
 import {
   API_KEY_BILLING_NOTE,
+  type BackupsState,
   type Billing,
   type GitHubState,
   type Onboarding,
   describeAccountChangeState,
   describeAccountPause,
+  describeBackups,
   type AccountChangeState,
   type AccountPause,
 } from '@factory/domain';
@@ -37,6 +39,7 @@ interface StatusBody {
   accountChange?: AccountChangeState;
   account?: { name: string; pause: AccountPause | null } | null;
   github: GitHubState;
+  backups: BackupsState;
   onboarding: Pick<Onboarding, 'steps' | 'lastCompleted' | 'next' | 'finished'>;
 }
 
@@ -131,6 +134,7 @@ export async function status(opts: { json: boolean }): Promise<number> {
         : `  account:        ${body.account.name}, ${body.account.pause === null ? 'not paused' : describeAccountPause(body.account.pause)}\n`) +
       (change === undefined ? '' : `  account change: ${change}\n`) +
       `  github:         ${describePause(body.github)}\n` +
+      `  backup:         ${describeBackups(body.backups)}\n` +
       `  setup:          ${describeOnboarding(body.onboarding)}\n`,
   );
   return 0;

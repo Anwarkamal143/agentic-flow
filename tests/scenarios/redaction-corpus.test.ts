@@ -1,7 +1,7 @@
 /**
- * E3, except a backup's content (slice 3): no secret of the corpus appears in
- * logs, Artifacts, events or SSE, nor in the live tail, errors or a
- * configuration export (#125, ADR-0087). Extra variables are marked secret by
+ * E3: no secret of the corpus appears in logs, Artifacts, events or SSE, nor in
+ * the live tail, errors or a configuration export (#125, ADR-0087), nor in a
+ * backup's database, Artifacts, configuration or manifest (#141, ADR-0097). Extra variables are marked secret by
  * name only. Each search has a control: the raw output or the Repository holds
  * the value, so the search would find one that was not redacted.
  */
@@ -49,6 +49,20 @@ async function mark(rt: RunningRuntime, names: string[]): Promise<string> {
   const res = await rt.home.cli(['config', 'set', KEY, JSON.stringify(names)]);
   expect(res.code, res.stderr).toBe(0);
   return res.stdout;
+}
+
+/** Searches a backup's files, except its git bundles, for every secret. */
+function expectClean(backup: string, secrets: readonly string[]): void {
+  const files = filesUnder(backup).filter((f) => !f.endsWith('.bundle'));
+  for (const part of ['factory.db', 'manifest.json', 'config.json', 'artifacts']) {
+    expect(files.some((f) => f.startsWith(join(backup, part)))).toBe(true);
+  }
+  for (const path of files) {
+    const bytes = readFileSync(path);
+    for (const secret of secrets) {
+      expect(bytes.includes(secret), `${path}: ${secret}`).toBe(false);
+    }
+  }
 }
 
 describe('variables marked secret by name', () => {
@@ -117,6 +131,32 @@ describe('variables marked secret by name', () => {
 });
 
 describe('E3: the corpus', () => {
+  it("is not in a backup when it was stored before it was marked, though it is in the factory's own files", async () => {
+    const value = fakePlainValue();
+    const home = await initializedHome();
+    const task = validTaskResponse();
+    task.result['summary'] = `Added sum() ${value}.`;
+    useFakeHarness(home, scriptWith({}, { 'add-sum': [task] }));
+    const rt = await startRuntime(home, { env: { PAYMENTS_DSN: value } });
+    const repo = await registeredRepo(rt);
+    const job = await createJob(rt, repo.id, `Before ${value}`);
+    await waitForJob(rt, job.id, (j) => j.status === 'completed', 20_000);
+    await mark(rt, ['PAYMENTS_DSN']);
+
+    const backup = join(tempDir('factory-backup-'), 'backup');
+    const made = await home.cli(['backup', 'create', backup]);
+    expect(made.code, made.stderr).toBe(0);
+    expectClean(backup, [value]);
+    const verified = await home.cli(['backup', 'verify', backup]);
+    expect(verified.code, verified.stderr).toBe(0);
+
+    // Control: the search would find it, in the database and in an Artifact.
+    expect(await rt.stop()).toBe(0);
+    const holding = filesUnder(home.dir).filter((f) => readFileSync(f).includes(value));
+    expect(holding.some((f) => f.endsWith('factory.db'))).toBe(true);
+    expect(holding.some((f) => f.includes('/artifacts/'))).toBe(true);
+  });
+
   it('is in no log, Artifact, event, SSE message, error or export, in any of its forms', async () => {
     const marked = fakePlainValue();
     const awsKeyId = fakeAwsKeyId();
@@ -209,6 +249,13 @@ describe('E3: the corpus', () => {
       for (const secret of secrets)
         expect(text.includes(secret), `${where}: ${secret}`).toBe(false);
     }
+
+    // Nor in a backup's database, Artifacts, configuration or manifest. Its git bundles
+    // aren't covered (ADR-0083).
+    const backup = join(tempDir('factory-backup-'), 'backup');
+    const made = await home.cli(['backup', 'create', backup]);
+    expect(made.code, made.stderr).toBe(0);
+    expectClean(backup, secrets);
 
     // Nor in any file of the factory home: the database, its WAL, Artifacts and logs.
     expect(await rt.stop()).toBe(0);

@@ -42,14 +42,7 @@ export class ArtifactStore {
    * matches its name is refused rather than overwritten.
    */
   writeContent(value: unknown): StoredContent {
-    const text = JSON.stringify(
-      value,
-      (_key, v: unknown) => (typeof v === 'string' ? this.redact(v) : v),
-      2,
-    );
-    const bytes = Buffer.from(text + '\n', 'utf8');
-    const hex = sha256(bytes);
-    const path = join('artifacts', 'sha256', hex.slice(0, 2), `${hex}.json`);
+    const { bytes, hex, path } = renderContent(value, this.redact);
     const abs = join(this.homeRoot, path);
     if (existsSync(abs)) {
       this.verify(abs, `sha256:${hex}`);
@@ -148,7 +141,22 @@ export class ArtifactStore {
   }
 }
 
-function sha256(bytes: Buffer): string {
+/** An Artifact's bytes (canonical JSON, every string redacted), their hash, and the path that names. */
+export function renderContent(
+  value: unknown,
+  redact: Redactor,
+): { bytes: Buffer; hex: string; path: string } {
+  const text = JSON.stringify(
+    value,
+    (_key, v: unknown) => (typeof v === 'string' ? redact(v) : v),
+    2,
+  );
+  const bytes = Buffer.from(text + '\n', 'utf8');
+  const hex = sha256(bytes);
+  return { bytes, hex, path: join('artifacts', 'sha256', hex.slice(0, 2), `${hex}.json`) };
+}
+
+export function sha256(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 

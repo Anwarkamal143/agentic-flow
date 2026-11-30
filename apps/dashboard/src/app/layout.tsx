@@ -39,6 +39,9 @@ export default function RootLayout({ children }: { children: ReactNode }) {
               <Link href="/account" className="text-sm text-muted-foreground hover:text-foreground">
                 Account
               </Link>
+              <Link href="/backups" className="text-sm text-muted-foreground hover:text-foreground">
+                Backups
+              </Link>
               <Link href="/setup" className="text-sm text-muted-foreground hover:text-foreground">
                 Setup
               </Link>
