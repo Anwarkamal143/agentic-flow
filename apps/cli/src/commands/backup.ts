@@ -1,9 +1,14 @@
 import { join, resolve } from 'node:path';
-import { restoreBackup, RestoreRefused, verifyBackup } from '@factory/backup';
 import { BACKUP_WARNINGS, VERIFY_NOTE, type Backup } from '@factory/domain';
 import { resolveHome } from '@factory/home';
 import { client } from './job.js';
 import { EXIT_NOT_RUNNING } from './lifecycle.js';
+
+/**
+ * Loaded only by the commands that read a backup: it brings SQLite, which
+ * makes every other command's start about three times slower.
+ */
+const loadBackup = () => import('@factory/backup');
 
 /** How often a running backup is asked about. */
 const POLL_MS = 200;
@@ -39,6 +44,7 @@ export async function backupCreate(directory: string): Promise<number> {
 
 /** `factory backup verify <directory>`: needs no runtime, and changes nothing. */
 export async function backupVerify(directory: string): Promise<number> {
+  const { verifyBackup } = await loadBackup();
   const result = await verifyBackup(resolve(directory));
   if (!result.ok) {
     const problems = result.problems.map((p) => `  - ${p}`);
@@ -71,6 +77,7 @@ export async function restore(
   backup: string,
   opts: { workspaceRoot: string | undefined },
 ): Promise<number> {
+  const { restoreBackup, RestoreRefused } = await loadBackup();
   const home = resolveHome();
   const workspaceRoot = resolve(opts.workspaceRoot ?? join(home.root, 'workspace'));
   try {

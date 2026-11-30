@@ -18,6 +18,7 @@
 ## Consequences
 
 - `@factory/backup` holds the format and the checks, for both the runtime and the CLI. It opens only a backup's database, never the factory's, so the runtime is still the only writer.
+- The CLI loads `@factory/backup` only for `backup verify` and `restore`. Loading it for every command, as it first did, made each one start about three times slower (970 ms instead of about 300 ms, measured) and made CLI-heavy tests time out. `cli-start` (integration) counts the modules loaded.
 - Fetches wait while a backup runs, so a Task's start or a poll can take longer. Harness Runs go on.
 
 ## Known limitations
