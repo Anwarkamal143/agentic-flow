@@ -32,7 +32,8 @@ import {
   type AccountPause,
   type BackupsState,
   type Restore,
-  RESTORE_HOLD_REASON,
+  ConfirmOriginalStoppedInputSchema,
+  ReleaseRestoreInputSchema,
   type ApiError,
   type Billing,
   type GitHubState,
@@ -129,8 +130,10 @@ export interface AppDeps {
   accountChanges: AccountChangeService;
   /** Backups of the running factory (ADR-0097). */
   backups: BackupService;
-  /** The restore this factory was made by, if any (ADR-0098). */
+  /** The restore this factory was made by, if any, and its hold (ADR-0099). */
   restores: RestoreService;
+  /** Why Restore Hold refuses something now. */
+  holdReason(): string;
   /** Budgets and where their periods stand (ADR-0095). */
   budgets: BudgetService;
   /** The Harness Accounts, and what each Harness Run used (ADR-0092). */
@@ -164,7 +167,7 @@ export function createApp(deps: AppDeps): Hono {
 
   app.use('*', async (c, next) => {
     if (refusedInHold(c.req.method, c.req.path)) {
-      throw new ApiFailure(409, 'restore_hold', RESTORE_HOLD_REASON);
+      throw new ApiFailure(409, 'restore_hold', deps.holdReason());
     }
     await next();
   });
@@ -210,6 +213,16 @@ export function createApp(deps: AppDeps): Hono {
   app.post('/v1/account-changes/withdraw', (c) => c.json(deps.accountChanges.withdraw(OPERATOR)));
 
   app.get('/v1/restore', (c) => c.json(deps.restores.current()));
+  app.get('/v1/restore/audit', (c) => c.json(deps.restores.audit()));
+  app.post('/v1/restore/confirm-original-stopped', async (c) => {
+    const input = await parseBody(c, ConfirmOriginalStoppedInputSchema);
+    return c.json(await deps.restores.confirmOriginalStopped(input, OPERATOR));
+  });
+  app.post('/v1/restore/check', async (c) => c.json(await deps.restores.check()));
+  app.post('/v1/restore/release', async (c) => {
+    const input = await parseBody(c, ReleaseRestoreInputSchema);
+    return c.json(deps.restores.release(input, OPERATOR));
+  });
 
   app.get('/v1/backups', (c) => c.json(deps.backups.state()));
   app.get('/v1/backups/history', (c) => c.json(deps.backups.list()));

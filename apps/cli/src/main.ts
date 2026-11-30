@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
 import { MergePolicySchema } from '@factory/domain';
+import { holdCheck, holdConfirm, holdRelease, holdShow } from './commands/hold.js';
 import {
   accountChange,
   accountList,
@@ -67,6 +68,15 @@ Commands:
                                   Make a new factory home (FACTORY_HOME) from a backup.
                                   Both directories must be empty. It starts in Restore
                                   Hold, where nothing runs
+  hold show [--json]              Show Restore Hold, and the report of its checks
+  hold confirm-original-stopped --expect-version <n>
+                                  Say that the original factory is stopped, which the
+                                  factory can't verify. Only then do the read-only
+                                  checks run
+  hold check                      Run the checks again (needed after each restart)
+  hold release --report <id> --expect-version <n>
+                                  Release the hold on that report. Restart the runtime
+                                  after it. Every unfinished Job stays paused
   budget list [--json]            Show each Budget, what its period used and its limits
   budget set <job|project|account> <id|name> <tokens|usd> [--warn <n|off>]
              [--soft <n|off>] [--hard <n|off>] [--cancel-on-hard true|false]
@@ -262,6 +272,8 @@ async function main(argv: string[]): Promise<number> {
       }
       return restore(from, { workspaceRoot: values['workspace-root'] });
     }
+    case 'hold':
+      return hold(rest);
     case 'budget':
       return budget(rest);
     case 'config':
@@ -326,6 +338,35 @@ function backup(args: string[]): Promise<number> {
   }
   process.stderr.write(
     `factory: usage: backup create <dir> | backup verify <dir> | backup list\n\n${USAGE}`,
+  );
+  return Promise.resolve(2);
+}
+
+function hold(args: string[]): Promise<number> {
+  const [sub, ...rest] = args;
+  const { values, positionals } = parseArgs({
+    args: rest,
+    allowPositionals: true,
+    options: {
+      json: { type: 'boolean' },
+      report: { type: 'string' },
+      'expect-version': { type: 'string' },
+    },
+  });
+  const { report } = values;
+  const version = /^\d+$/.test(values['expect-version'] ?? '')
+    ? Number(values['expect-version'])
+    : undefined;
+  if (positionals.length === 0) {
+    if (sub === 'show') return holdShow({ json: values.json === true });
+    if (sub === 'check') return holdCheck();
+    if (sub === 'confirm-original-stopped' && version !== undefined) return holdConfirm(version);
+    if (sub === 'release' && version !== undefined && report !== undefined) {
+      return holdRelease({ report, expectedVersion: version });
+    }
+  }
+  process.stderr.write(
+    `factory: usage: hold show | hold confirm-original-stopped --expect-version <n> | hold check | hold release --report <id> --expect-version <n>\n\n${USAGE}`,
   );
   return Promise.resolve(2);
 }

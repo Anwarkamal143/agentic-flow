@@ -9,6 +9,7 @@ import type { ArtifactStore } from './artifacts.js';
 import { buildDeliveryReport } from './delivery.js';
 import { changeJob, readJobState, stepWorktree, type JobState } from './engine.js';
 import { recheckAsked, startRecheckedRepositories } from './recheck.js';
+import { notPaused } from './restore-hold.js';
 import { requireWorktree } from './worktree.js';
 import { heldRepositoryBlocker } from './writability.js';
 import { openContractJobItem } from './contract-job.js';
@@ -57,7 +58,13 @@ export function runningClosures(db: FactoryDb): { id: string; jobId: string }[] 
   return db
     .select({ id: schema.stageRuns.id, jobId: schema.stageRuns.jobId })
     .from(schema.stageRuns)
-    .where(and(eq(schema.stageRuns.stageId, 'closure'), eq(schema.stageRuns.state, 'running')))
+    .where(
+      and(
+        eq(schema.stageRuns.stageId, 'closure'),
+        eq(schema.stageRuns.state, 'running'),
+        notPaused(db, schema.stageRuns.jobId),
+      ),
+    )
     .all();
 }
 
@@ -67,7 +74,13 @@ export function nextClosure(db: FactoryDb): { id: string; jobId: string } | unde
     .select({ id: schema.stageRuns.id, jobId: schema.stageRuns.jobId })
     .from(schema.stageRuns)
     .innerJoin(schema.jobs, eq(schema.jobs.id, schema.stageRuns.jobId))
-    .where(and(eq(schema.stageRuns.stageId, 'closure'), eq(schema.stageRuns.state, 'queued')))
+    .where(
+      and(
+        eq(schema.stageRuns.stageId, 'closure'),
+        eq(schema.stageRuns.state, 'queued'),
+        notPaused(db, schema.stageRuns.jobId),
+      ),
+    )
     .orderBy(asc(schema.jobs.createdAt))
     .limit(1)
     .get();

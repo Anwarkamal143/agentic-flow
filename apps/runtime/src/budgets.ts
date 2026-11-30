@@ -195,7 +195,7 @@ function unrecordedIn(
 /**
  * The restores that lost some of the Budget's usage in its period, each by when
  * its backup was made: a Job's, if it was unfinished then; a month's, if that
- * month had any time between the backup and the restored factory's first start.
+ * month had any time between the backup and the original being confirmed stopped.
  */
 function restoresIn(
   db: FactoryDb | Tx,
@@ -216,7 +216,11 @@ function restoresIn(
   return all
     .filter((r) => {
       const from = monthOf(Date.parse(r.backedUpAt), at.zone);
-      const to = monthOf(Date.parse(r.startedAt ?? r.backedUpAt), at.zone);
+      // Until a human confirms that the original is stopped, it may still be using some.
+      const to =
+        r.stoppedConfirmedAt === null
+          ? at.period
+          : monthOf(Date.parse(r.stoppedConfirmedAt), at.zone);
       return from <= at.period && at.period <= to;
     })
     .map((r) => r.backedUpAt);

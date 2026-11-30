@@ -13,6 +13,7 @@ export {
   bundleClone,
   checkBundle,
   KEPT_COMMIT_PREFIX,
+  missingCommits,
   restoreClone,
   type BundleInput,
   type BundleResult,

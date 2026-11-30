@@ -5,7 +5,7 @@
  * Clone may never have had them.
  */
 import { schema, type FactoryDb } from '@factory/db';
-import { eq } from 'drizzle-orm';
+import { eq, type SQLWrapper } from 'drizzle-orm';
 import { z } from 'zod';
 
 export interface NeededCommits {
@@ -16,8 +16,11 @@ export interface NeededCommits {
 const Shas = z.array(z.string());
 const Commits = z.array(z.looseObject({ sha: z.string() }));
 
-/** The commits a database needs, by Repository id. Every Repository has an entry. */
-export function neededCommits(db: FactoryDb): Map<string, NeededCommits> {
+/**
+ * The commits a database needs, or only those one Job's records need, by
+ * Repository id. Every Repository has an entry.
+ */
+export function neededCommits(db: FactoryDb, jobId?: string): Map<string, NeededCommits> {
   const needed = new Map<string, NeededCommits>();
   const add = (
     kind: keyof NeededCommits,
@@ -38,6 +41,7 @@ export function neededCommits(db: FactoryDb): Map<string, NeededCommits> {
   }
 
   const { attempts, evidence, reviews, setupRuns, tasks, verificationRuns } = schema;
+  const ofJob = (column: SQLWrapper) => (jobId === undefined ? undefined : eq(column, jobId));
   const repositoryId = tasks.repositoryId;
   for (const a of db
     .select({
@@ -51,6 +55,7 @@ export function neededCommits(db: FactoryDb): Map<string, NeededCommits> {
     })
     .from(attempts)
     .innerJoin(tasks, eq(tasks.id, attempts.taskId))
+    .where(ofJob(tasks.jobId))
     .all()) {
     add('required', a.repositoryId, a.baseSha, a.headSha, a.wipCommit);
     add('required', a.repositoryId, ...parsed(Shas, a.commitsJson));
@@ -63,6 +68,7 @@ export function neededCommits(db: FactoryDb): Map<string, NeededCommits> {
       .from(table)
       .innerJoin(attempts, eq(attempts.id, table.attemptId))
       .innerJoin(tasks, eq(tasks.id, attempts.taskId))
+      .where(ofJob(tasks.jobId))
       .all()) {
       add('required', row.repositoryId, row.headSha, row.baseSha);
     }
@@ -71,6 +77,7 @@ export function neededCommits(db: FactoryDb): Map<string, NeededCommits> {
   for (const w of db
     .select({ repositoryId: worktrees.repositoryId, baseSha: worktrees.baseSha })
     .from(worktrees)
+    .where(ofJob(worktrees.jobId))
     .all()) {
     add('required', w.repositoryId, w.baseSha);
   }
@@ -83,6 +90,7 @@ export function neededCommits(db: FactoryDb): Map<string, NeededCommits> {
       mergeSha: prs.mergeSha,
     })
     .from(prs)
+    .where(ofJob(prs.jobId))
     .all()) {
     add('required', pr.repositoryId, pr.pushedSha);
     add('optional', pr.repositoryId, pr.headSha, pr.baseSha, pr.mergeSha);
@@ -94,6 +102,7 @@ export function neededCommits(db: FactoryDb): Map<string, NeededCommits> {
       rewriteSha: tasks.foreignRewriteApprovedSha,
     })
     .from(tasks)
+    .where(ofJob(tasks.jobId))
     .all()) {
     add('optional', t.repositoryId, t.foreignHeadSha, t.rewriteSha);
   }
@@ -107,6 +116,7 @@ export function neededCommits(db: FactoryDb): Map<string, NeededCommits> {
     })
     .from(scans)
     .innerJoin(tasks, eq(tasks.id, scans.taskId))
+    .where(ofJob(scans.jobId))
     .all()) {
     add('optional', s.repositoryId, s.headSha, s.baseSha, s.remoteBaseSha);
     add('optional', s.repositoryId, ...parsed(Commits, s.commitsJson).map((c) => c.sha));

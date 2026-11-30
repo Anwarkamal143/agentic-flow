@@ -1,14 +1,16 @@
-import { BACKUP_WARNINGS, VERIFY_NOTE, type Backup } from '@factory/domain';
+import { BACKUP_WARNINGS, VERIFY_NOTE, type Backup, type Restore } from '@factory/domain';
 import { connection } from 'next/server';
+import { RestoreCard } from '@/components/restore';
 import { RuntimeUnavailableNotice } from '@/components/states';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { backups, RuntimeUnavailable } from '@/lib/runtime';
+import { backups, restore, RuntimeUnavailable } from '@/lib/runtime';
 
 export default async function BackupsPage() {
   await connection();
   let all: Backup[];
+  let restored: Restore | null;
   try {
-    all = await backups();
+    [all, restored] = await Promise.all([backups(), restore()]);
   } catch (err) {
     if (err instanceof RuntimeUnavailable)
       return <RuntimeUnavailableNotice message={err.message} />;
@@ -18,6 +20,7 @@ export default async function BackupsPage() {
   return (
     <div className="space-y-4">
       <h1 className="text-xl font-semibold">Backups</h1>
+      {restored !== null && <RestoreCard restore={restored} />}
       <Card data-testid="backups">
         <CardHeader>
           <CardTitle>

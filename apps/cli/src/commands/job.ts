@@ -21,6 +21,7 @@ import type {
   Task,
 } from '@factory/domain';
 import {
+  describePausedJob,
   API_KEY_BILLING_NOTE,
   costTagOf,
   describeHarnessWait,
@@ -199,6 +200,9 @@ export async function jobShow(id: string, opts: { json: boolean }): Promise<numb
     api.json<GitHubState>('GET', '/v1/github'),
   ]);
   writeJob(job);
+  if (job.pausedByRestore !== null) {
+    process.stdout.write(`\nThis Job is ${describePausedJob(job.id, job.pausedByRestore)}\n`);
+  }
   writePlan(criteria, tasks);
   writeAttempts(tasks, attempts, worktrees, reviews);
   writeSecretScans(scans);

@@ -35,7 +35,7 @@ import {
   type StageRunStepper,
 } from './engine.js';
 import { settleExecution } from './keep-going.js';
-import { unreleasedRestore, type RestoreRow } from './restore-hold.js';
+import { endPause, unreleasedRestore, type RestoreRow } from './restore-hold.js';
 import { latestStageRunOfTask } from './task-stage.js';
 
 const ACTOR = 'system:restore';
@@ -127,11 +127,17 @@ function takeOver(tx: Tx, opts: TakeoverOptions, restore: RestoreRow, record: Re
   );
   for (const { id: jobId } of jobs) {
     if (!hasWorkToStop(tx, jobId)) continue;
-    changeJobIn(tx, { jobId, expectedVersion: 'current', actor: ACTOR }, (inner, state, step) => {
-      stopWork(inner, { state, step, restore, now });
-    });
+    changeJobIn(
+      tx,
+      { jobId, expectedVersion: 'current', actor: ACTOR, whilePaused: true },
+      (inner, state, step) => {
+        stopWork(inner, { state, step, restore, now });
+      },
+    );
   }
   for (const { id: jobId } of unfinished) {
+    // The backup may be of a restored factory, whose own pause this one replaces.
+    endPause(tx, jobId, 'ended');
     tx.insert(schema.restoredJobs).values({ restoreId: restore.id, jobId, state: 'paused' }).run();
     appendEvent(tx, {
       ...{ entityKind: 'job', entityId: jobId, jobId, type: 'job.paused_by_restore' },

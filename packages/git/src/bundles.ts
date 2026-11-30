@@ -164,8 +164,8 @@ async function writeRefs(
   await run(repo, ['update-ref', '-z', '--stdin'], { signal, input });
 }
 
-/** The ones of `shas` that are not commits `repo` has. */
-async function missingCommits(
+/** The ones of `shas` that are not commits `repo` has. Reads only. */
+export async function missingCommits(
   repo: string,
   shas: readonly string[],
   signal?: AbortSignal,

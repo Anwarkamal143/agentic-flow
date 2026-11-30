@@ -1159,6 +1159,13 @@ export const restores = sqliteTable(
     backedUpAt: text('backed_up_at').notNull(),
     /** When the restored factory first started; null for a `snapshot`. */
     startedAt: text('started_at'),
+    /** A human confirmed that the original is stopped. */
+    stoppedConfirmedAt: text('stopped_confirmed_at'),
+    stoppedConfirmedBy: text('stopped_confirmed_by'),
+    /** The newest checks (`RestoreReport`, without `current`, which only the runtime that made them knows). */
+    reportJson: text('report_json'),
+    releasedAt: text('released_at'),
+    releasedBy: text('released_by'),
     version: integer('version').notNull(),
   },
   () => [

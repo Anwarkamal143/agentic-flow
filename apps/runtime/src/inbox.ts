@@ -76,6 +76,7 @@ import { decideIssueJob, intakeOfItem } from './issue-intake.js';
 import { latestArtifact, openPlanItem, queueNextStage, startReplan } from './plan-approval.js';
 import { cancelPlanTasks, persistPlanTasks, planContextOf, repositoriesOf } from './plans.js';
 import { applySpecChangeDecision } from './spec-route.js';
+import { refusePaused } from './restore-hold.js';
 
 type Decider = (
   item: ApprovalRow,
@@ -167,6 +168,8 @@ export class InboxService {
   async decide(id: string, input: DecideInput, actor: string): Promise<Approval> {
     const item = requireAnyItem(this.db, id);
     const kind = ApprovalKindSchema.parse(item.kind);
+    // Before anything else: some decisions ask GitHub first. A Budget's only adds to a limit.
+    if (kind !== 'budget') refusePaused(this.db, item.jobId);
     if (kind !== 'blocker' && input.grant !== undefined) {
       throw new ApiFailure(400, 'invalid_grant', `a ${kind} item takes no grant size`);
     }

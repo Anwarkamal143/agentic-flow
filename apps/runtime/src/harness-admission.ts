@@ -12,6 +12,7 @@ import {
   accountRoom,
   CAPACITY_RESOURCE,
   describeAccountPause,
+  describePausedJob,
   RESTORE_HOLD_REASON,
   HarnessWaitStateSchema,
   pauseAdmission,
@@ -28,7 +29,7 @@ import { budgetStops } from './budgets.js';
 import { activeAccount, openRuns } from './harness-accounts.js';
 import { newId } from './ids.js';
 import { PROPOSAL_STAGE_IDS } from './proposals.js';
-import { unreleasedRestore } from './restore-hold.js';
+import { pausedByRestore, unreleasedRestore } from './restore-hold.js';
 import { stageIdOfTask } from './task-stage.js';
 
 /** What a Harness Run would be for. */
@@ -52,6 +53,10 @@ export function harnessWaitReasons(
   const reasons = changeWaitReasons(tx, subject.jobId);
   if (unreleasedRestore(tx) !== undefined) {
     reasons.push({ reason: 'restore_hold', detail: RESTORE_HOLD_REASON });
+  }
+  const paused = pausedByRestore(tx, subject.jobId);
+  if (paused !== null) {
+    reasons.push({ reason: 'job_paused', detail: describePausedJob(subject.jobId, paused) });
   }
   const open = openRuns(tx);
   const beside = open.find((r) =>

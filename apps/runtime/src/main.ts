@@ -70,7 +70,7 @@ import { GitHubPoller } from './poller.js';
 import { createFromIssue, IssueIntakePoller } from './issue-intake.js';
 import { secretScansOf, type SecretScanDeps } from './secret-scan.js';
 import { learnSecretVariables } from './secret-variables.js';
-import { enterRestoreHold, refuseGitHub } from './restore-hold.js';
+import { enterRestoreHold, holdReason, refuseGitHub } from './restore-hold.js';
 import { takeOverRestore } from './restore-takeover.js';
 import { RestoreService } from './restores.js';
 import { applyLeaseKnobs, parseLeaseKnobs } from './sweeper.js';
@@ -537,7 +537,15 @@ const accountChanges = new AccountChangeService({
     notify();
   },
 });
-const restores = new RestoreService(database.db);
+const restores = new RestoreService({
+  db: database.db,
+  github: githubPort,
+  homeRoot: home.root,
+  clock,
+  onCommit: () => {
+    notify();
+  },
+});
 const app = createApp({
   token,
   status: () => ({
@@ -573,6 +581,7 @@ const app = createApp({
   accountChanges,
   backups,
   restores,
+  holdReason: () => holdReason(database.db),
   budgets,
   doctor,
   factoryLevel,

@@ -18,7 +18,12 @@ import {
   RuntimeUnavailableNotice,
 } from '@/components/states';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import type { GitHubState, HarnessAccount, PlanView } from '@factory/domain';
+import {
+  describePausedJob,
+  type GitHubState,
+  type HarnessAccount,
+  type PlanView,
+} from '@factory/domain';
 import {
   githubState,
   harnessAccounts,
@@ -52,6 +57,11 @@ export default async function JobPage({ params }: { params: Promise<{ id: string
     <div className="space-y-6">
       <AccountPauseNotice accounts={accounts} />
       <GitHubPauseNotice github={github} />
+      {job.pausedByRestore !== null && (
+        <p role="status" className="rounded-xl border p-5 text-sm">
+          This Job is {describePausedJob(job.id, job.pausedByRestore)}
+        </p>
+      )}
       <JobOverview job={job} />
       <StageRuns job={job} />
       <PullRequests pullRequests={pullRequests} />
