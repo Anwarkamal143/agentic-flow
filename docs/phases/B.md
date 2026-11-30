@@ -1,6 +1,6 @@
 # Phase B — Human in the loop + parallel DAG: phase report
 
-Status: **complete, awaiting human review** (2026-11-14). Phase C has not been started.
+Status: **accepted by the human** (2026-11-14). The rest of this report is as written for that review.
 
 ## What was built
 

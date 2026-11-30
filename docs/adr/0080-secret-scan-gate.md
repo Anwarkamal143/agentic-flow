@@ -1,6 +1,6 @@
 # The secret-scan Gate
 
-**Status:** accepted as a design (Phase E grilling, 2026-11-29; summary confirmed by the human directly the same day). Not built: Phase E needs its own go-ahead.
+**Status:** accepted as a design (Phase E grilling, 2026-11-29; summary confirmed by the human directly the same day). Built in Phase E slice 1: see ADR-0087 to ADR-0090.
 
 Redaction keeps secrets out of history the factory stores, but nothing stops one from being committed and pushed, and prompts are redacted, so the reviewer's diff hides it. A later commit that deletes it leaves it in git history. Phase E adds a deterministic Gate (E7) that scans commits, not just the final diff.
 

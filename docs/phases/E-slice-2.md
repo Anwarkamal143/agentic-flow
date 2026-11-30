@@ -1,6 +1,6 @@
 # Phase E, slice 2: Harness Accounts, usage and Budgets
 
-**Status:** built, waiting for the human's review and merge (#140). Slice 3 doesn't start before that. The go-ahead is for slice 2 only. The agent took it from the user's `/implement #123` on 2026-11-30, after slice 1 was merged; no separate question was asked (PROGRESS, "Human decisions").
+**Status:** merged on 2026-11-30 (PR #186), and #140 is closed. The rest of this report is as written before the merge. The go-ahead is for slice 2 only. The agent took it from the user's `/implement #123` on 2026-11-30, after slice 1 was merged; no separate question was asked (PROGRESS, "Human decisions").
 
 ## What was built
 

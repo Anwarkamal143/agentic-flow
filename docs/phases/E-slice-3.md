@@ -1,6 +1,6 @@
 # Phase E, slice 3: Backup, Restore Hold and retention
 
-**Status:** built, waiting for the human's review and merge (#146). Slice 4 doesn't start before that. The go-ahead is for slice 3 only. The agent took it from the user's `/implement #123` on 2026-11-30, after slice 2 was merged; no separate question was asked (PROGRESS, "Human decisions"). PR #187 is open, pushed with the user's approval (2026-11-30). No ticket is closed.
+**Status:** merged on 2026-11-30 (PR #187), and #146 is closed. The rest of this report is as written before the merge. The go-ahead is for slice 3 only. The agent took it from the user's `/implement #123` on 2026-11-30, after slice 2 was merged; no separate question was asked (PROGRESS, "Human decisions"). PR #187 was pushed and opened with the user's approval (2026-11-30).
 
 ## What was built
 

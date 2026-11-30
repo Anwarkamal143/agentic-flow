@@ -1,6 +1,6 @@
 # Backup, Restore Hold and retention
 
-**Status:** accepted as a design (Phase E grilling, 2026-11-29; summary confirmed by the human directly the same day). Not built: Phase E needs its own go-ahead.
+**Status:** accepted as a design (Phase E grilling, 2026-11-29; summary confirmed by the human directly the same day). Built in Phase E slice 3: see ADR-0097 to ADR-0101.
 
 A Factory Clone can hold the only copy of unpushed commits, so ARCHITECTURE §17's database-and-artifacts backup could restore a history whose commits are missing. A restored copy that resumed its Jobs while the original still ran could push, comment or merge twice.
 
