@@ -42,7 +42,7 @@ import { claimNextProposalStage, resumeProposalSlot } from './claim.js';
 import type { ArtifactStore } from './artifacts.js';
 import { changeJob, changeJobIn, readJobState, stepTask, type JobState } from './engine.js';
 import { parseWait, releasePlace, stagePlace } from './harness-admission.js';
-import { unheldStageRun, type HarnessRuns, type HookExit } from './harness-runs.js';
+import { unheldHook, type HarnessRuns, type HookExit } from './harness-runs.js';
 import { holdStage } from './hook-holds.js';
 import { newId } from './ids.js';
 import { PassLoop } from './pass-loop.js';
@@ -169,7 +169,7 @@ export class StageScheduler {
 
   /** Whether a crash came between an unconfirmed hook and its Stage's wait. It waits now. */
   private holdUnheld(stageRunId: string): boolean {
-    const unheld = unheldStageRun(this.opts.db, stageRunId);
+    const unheld = unheldHook(this.opts.db, { stageRunId });
     const run = this.stageRun(stageRunId);
     if (unheld === undefined) return false;
     this.opts.db.transaction(

@@ -31,7 +31,7 @@ import {
   type StubScenario,
 } from '../support/claude.js';
 import { startDashboard } from '../support/dashboard.js';
-import { killGroupsOnFinish } from '../support/processes.js';
+import { killGroupsOnFinish, waitFor } from '../support/processes.js';
 import { makeBackup, releasedCopy } from '../support/restore.js';
 import { validOutput } from '../support/scripts.js';
 
@@ -399,6 +399,64 @@ describe('a run whose hook can’t be confirmed is never accepted', () => {
       ['retry', 'passed'],
     ]);
   });
+
+  it.each(['developer', 'reviewer'])(
+    'an expired lease never retries it (%s)',
+    async (role) => {
+      const [valid] = validResponses()[role] as [Record<string, unknown>];
+      const { rt, stub, job } = await started(
+        {
+          responses: {
+            [role]: [
+              {
+                ...{ ...valid, hooks: 'no_session', steps: [], afterTools: 'hang' },
+                // Its call never gets a result, so only the end shows the missing record.
+                pendingCall: true,
+              },
+              valid,
+            ],
+          },
+        },
+        { env: { FACTORY_TEST_FREEZE_HEARTBEAT: '1', FACTORY_TEST_LEASE_TTL_MS: '6000' } },
+      );
+      const item = await hookItem(rt, job.id);
+      expect(runsOf(stub, role)).toBe(1);
+      const [swept] = await attempts(rt, job.id);
+      expect(swept).toMatchObject(
+        role === 'developer'
+          ? { state: 'interrupted', exitReason: 'hook_unconfirmed' }
+          : { state: 'in_review', exitReason: null },
+      );
+      // With normal leases again, the human's retry repeats only that step.
+      expect(await rt.stop()).toBe(0);
+      const again = await startRuntime(rt.home);
+      killGroupsOnFinish(again);
+      await decided(again, item, 'retry_now');
+      expect((await waitForJob(again, job.id, finished, 30_000)).status).toBe('completed');
+      expect([runsOf(stub, 'developer'), runsOf(stub, 'reviewer')]).toEqual(
+        role === 'developer' ? [2, 1] : [1, 2],
+      );
+    },
+    60_000,
+  );
+
+  it.each(['planner', 'developer'])(
+    'a shutdown never hides it, so nothing starts again by itself (%s)',
+    async (role) => {
+      const [valid] = validResponses()[role] as [Record<string, unknown>];
+      const fault = { hooks: 'no_session', steps: [], afterTools: 'hang', pendingCall: true };
+      const { rt, stub, job } = await started({
+        responses: { [role]: [{ ...valid, ...fault }, valid] },
+      });
+      const hung = () => stub.invocations().some((r) => r.role === role && r.child !== undefined);
+      await waitFor(hung, 30_000, `the ${role} to hang`);
+      expect(await rt.stop()).toBe(0);
+      const again = await startRuntime(rt.home);
+      killGroupsOnFinish(again);
+      await hookItem(again, job.id);
+      expect(runsOf(stub, role)).toBe(1);
+    },
+  );
 
   it('Integration Review: the Integration Task owns it, and the retry repeats only that review', async () => {
     const write = (key: string) => ({

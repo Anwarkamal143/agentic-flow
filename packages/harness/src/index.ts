@@ -15,7 +15,7 @@ export {
   processStartTime,
   spawnGuarded,
 } from './guardrail.js';
-export { inspectHooks } from './claude-hooks.js';
+export { checkHooks, inspectHooks } from './claude-hooks.js';
 export { redactingHarness } from './redacting.js';
 export {
   CLAUDE_CODE_FLAGS,
@@ -114,7 +114,12 @@ export interface HookDenial {
 /** What a Harness Run's hook records show. */
 export interface HookReport {
   /** Why the hook can't be confirmed. Absent: it was active for every tool call. */
-  problem?: string;
+  problem?: string | undefined;
+  /**
+   * The same when a human or a shutdown killed it: a call that was still waiting
+   * for its result needs no decision, since its hook may have been at work.
+   */
+  problemIfKilled?: string | undefined;
   denials: HookDenial[];
 }
 

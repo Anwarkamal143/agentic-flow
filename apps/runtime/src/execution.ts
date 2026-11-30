@@ -61,6 +61,7 @@ import {
   type PathScopeViolation,
   type ScopeDecision,
   type ScopeException,
+  type ScopeGrantRules,
   type TaskResult,
   type Usage,
   toolPolicyOf,
@@ -142,7 +143,7 @@ import {
   type StageRunStepper,
 } from './engine.js';
 import { parseWait } from './harness-admission.js';
-import type { HarnessRuns, HookExit } from './harness-runs.js';
+import { markHookHeld, type HarnessRuns, type HookExit } from './harness-runs.js';
 import { newId } from './ids.js';
 import { latestStageRunOfTask, stageIdOfTask } from './task-stage.js';
 import { PassLoop } from './pass-loop.js';
@@ -2029,7 +2030,10 @@ export class TaskScheduler {
     let verificationRuns: VerificationRunRecord[] = [];
     let skip: IntegrationReviewSkip | undefined;
     // First, whatever else is wrong: no later Attempt can take a secret out of these commits.
-    const stopped = await this.secretGate(ctx, inspection.headSha);
+    // Except while its process may still run: a decision about a secret would hide that, and the
+    // next Attempt scans these commits too.
+    const stopped =
+      unconfirmed?.stopped === false ? undefined : await this.secretGate(ctx, inspection.headSha);
     if (stopped !== undefined) {
       outcome = stopped;
     } else if (unconfirmed !== undefined) {
@@ -2278,14 +2282,23 @@ export class TaskScheduler {
     // Other paths outside its scope are the whole diff's business: it may put them back.
     const anyway = pathsOf(evaluatePathScope(changes, definition.scope, rules.all).violations);
     const own = pathsOf(evaluatePathScope(changes, definition.scope, rules.own).violations);
-    const inherited = own.filter((p) => !anyway.includes(p)).sort();
-    if (inherited.length === 0) return gate.violations;
+    const inherited = new Set(own.filter((p) => !anyway.includes(p)));
+    // Its writable globs may cover a Sensitive Path granted only to a Plan Task.
+    const sensitive = (grants: ScopeGrantRules) => grants.grants.flatMap((g) => g.sensitivePaths);
+    const mine = sensitive(rules.own);
+    for (const granted of sensitive(rules.all)) {
+      if (changes.some((c) => c.path === granted) && !mine.includes(granted)) {
+        inherited.add(granted);
+      }
+    }
+    if (inherited.size === 0) return gate.violations;
+    const paths = [...inherited].sort();
     return [
       ...gate.violations,
       {
         rule: 'scope.outside_writable',
-        paths: inherited,
-        message: `the Integration Task's agent changed paths only another Task's Scope Grant allows: ${inherited.join(', ')}`,
+        paths,
+        message: `the Integration Task's agent changed paths only another Task's Scope Grant allows: ${paths.join(', ')}`,
       },
     ];
   }
@@ -2831,7 +2844,8 @@ export class TaskScheduler {
     const { attemptId } = ctx;
     const jobId = ctx.job.id;
     if (!run.exit.stopped) this.recordProcess(tx, attemptId, run.process);
-    if (run.role !== 'reviewer') return;
+    // The sweeper ends or holds an Attempt whose lease expired (ADR-0024).
+    if (run.role !== 'reviewer' || sweptAttempt(attemptId)) return;
     // A cancelled Job's Attempt is ended by `stopped` instead.
     if (this.stopReason(jobId, ctx.task.id) === 'cancelled') return;
     ctx.waiting = true;
@@ -3647,7 +3661,6 @@ function taskResultIssues(result: Inspection['result']): RuleIssue[] {
   return result.kind === 'invalid' ? result.issues : [];
 }
 
-/** The Harness Run exited by itself with code 0. That proves nothing about its work. */
 /** What a developer asked a human, in words. */
 function describeAsked(questions: number, scope: boolean): string {
   return [
@@ -3656,6 +3669,7 @@ function describeAsked(questions: number, scope: boolean): string {
   ].join(' and ');
 }
 
+/** The Harness Run exited by itself with code 0. That proves nothing about its work. */
 function exitedCleanly(
   result: HarnessRawResult | undefined,
 ): result is HarnessRawResult & { exit: { kind: 'exited'; code: 0 } } {
@@ -3787,6 +3801,7 @@ function endAttempt(
       ...outcome.blocker,
       ...{ taskId, attemptId, createdAt: new Date().toISOString() },
     };
+    markHookHeld(tx, { attemptId });
     stepTask(tx, op, task, 'blocked', { reason: blocker.reason, payload, blocker });
   } else if (outcome.state === 'interrupted') {
     // Neither a Retry nor Rework: the next Attempt continues the work, once the account can.

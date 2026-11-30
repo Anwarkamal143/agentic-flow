@@ -11,7 +11,6 @@
  */
 import { appendEvent, schema, type Tx } from '@factory/db';
 import {
-  BlockerSchema,
   blockerOptions,
   EffectiveConfigSchema,
   JobStatusSchema,
@@ -22,6 +21,7 @@ import {
 } from '@factory/domain';
 import { and, eq, inArray } from 'drizzle-orm';
 import type { ArtifactStore } from './artifacts.js';
+import { latestAttempt } from './attempt-plan.js';
 import { readJobState, type JobState, type StageRunStepper } from './engine.js';
 import { ApiFailure } from './errors.js';
 import { newId } from './ids.js';
@@ -103,17 +103,17 @@ export function requestReplanIn(
   return beginReplan(tx, input.jobId, { requestId: request.id, ...content }, step);
 }
 
-/** Answers already given to Tasks that still wait for another decision: the planner gets them too. */
-function answersGiven(tx: Tx, jobId: string): string[] {
+/** Answers a human gave that no Attempt has read yet: the planner gets them too. */
+export function answersGiven(tx: Tx, jobId: string): string[] {
+  // Its next Attempt hasn't started: it waits for another decision, or to be claimed.
   return tx
-    .select({ blockerJson: schema.tasks.blockerJson })
+    .select({ id: schema.tasks.id })
     .from(schema.tasks)
-    .where(and(eq(schema.tasks.jobId, jobId), eq(schema.tasks.state, 'blocked')))
+    .where(and(eq(schema.tasks.jobId, jobId), inArray(schema.tasks.state, ['blocked', 'ready'])))
     .all()
-    .flatMap(({ blockerJson }) => {
-      const blocker =
-        blockerJson === null ? undefined : BlockerSchema.parse(JSON.parse(blockerJson));
-      return blocker?.reason === 'awaiting_human' ? answeredSoFar(tx, blocker.attemptId) : [];
+    .flatMap(({ id }) => {
+      const latest = latestAttempt(tx, id);
+      return latest?.state === 'needs_decision' ? answeredSoFar(tx, latest.id) : [];
     });
 }
 

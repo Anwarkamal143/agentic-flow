@@ -6,7 +6,7 @@
  */
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { inspectHooks } from '@factory/harness';
+import { checkHooks, inspectHooks } from '@factory/harness';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { tempDir } from '../support/factory.js';
 
@@ -70,6 +70,7 @@ describe('the hook records a crash left', () => {
 
   it('don’t count for another Session, or with another value', () => {
     started();
+    call({ id: 't1', name: 'Bash' });
     expect(problem()).toBeUndefined();
     expect(inspectHooks(spool, 'session-2')?.problem).toContain('start of this Session');
     writeFileSync(
@@ -98,6 +99,22 @@ describe('the hook records a crash left', () => {
       stream({ type: 'assistant', message: { content: [{ type: 'text', text }] } });
     }
     expect(problem()).toContain('t1');
+  });
+
+  it('accept no successful result without a Session start, even with nothing else in the stream', () => {
+    writeFileSync(join(spool, 'output'), '');
+    expect(problem()).toBeUndefined();
+    expect(inspectHooks(spool, undefined)).toEqual({ denials: [] });
+    stream({ type: 'result', subtype: 'success', is_error: false, result: '{}' });
+    expect(checkHooks(spool, { value: VALUE, sessionRef: SESSION }).problem).toContain(
+      'start of this Session',
+    );
+  });
+
+  it('need a Session start once a call was made, even one that was killed', () => {
+    expect(problem()).toBeUndefined();
+    call({ id: 't1', name: 'Bash' });
+    expect(problem()).toContain('start of this Session');
   });
 
   it('can’t be checked without readable files, and a run with no hook has none', () => {

@@ -219,7 +219,11 @@ function buildHarness(
       ...(settings.model === undefined ? {} : { model: settings.model }),
       env: process.env,
       // An agent that read the API token could decide its own Approvals.
-      protectedPaths: [home.tokenPath, home.dbPath, home.spoolDir],
+      protectedPaths: [
+        ...[home.tokenPath, home.spoolDir],
+        // SQLite keeps recent rows beside the database.
+        ...['', '-wal', '-shm'].map((suffix) => home.dbPath + suffix),
+      ],
       billing:
         settings.billing === 'api_key' ? { kind: 'api_key', apiKey } : { kind: 'subscription' },
       ...(settings.prices === undefined ? {} : { prices: settings.prices }),

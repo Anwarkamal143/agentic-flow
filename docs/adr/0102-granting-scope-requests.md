@@ -14,9 +14,9 @@
 - **Stale decisions are refused:** another item version or subject, another Plan, a Task that no longer waits, or a Plan that is being replaced.
 - **Grants are in `scope_grants`,** which is only ever added to, with an `audit_log` row (`scope.granted`) and a `task.scope_granted` event. The Task's definition stays the Plan's. The Task Packet (v5) lists its grants in `scope.granted`, and every decision so far in `context.scopeDecisions`.
 - **The path Gate** records each Sensitive Path it let through on the Attempt (`scopeExceptions`), with the grant and the glob that forbids it, and an `attempt.scope_exceptions` event.
-- **The Integration Branch may hold its Tasks' granted paths, but its agent may not change them.** The Gate compares what the agent changed since the factory last made the branch with the Integration Task's own grants. Someone else's push is checked against all of them: it isn't the agent's, and a human still reviews and merges it.
+- **The Integration Branch may hold its Tasks' granted paths, but its agent may not change them.** The Gate compares what the agent changed since the factory last made the branch with the Integration Task's own grants. A Sensitive Path granted only to a Plan Task stays closed to it, even inside its writable globs. Someone else's push is checked against all of them: it isn't the agent's, and a human still reviews and merges it.
 - **Mixed requests.** The Question and the `scope_change` Approval are opened in one transaction. After each decision, `continueOnceDecided` looks for what is left. A scope request always needs its decision. A Question needs one only if any of it is blocking; otherwise it is closed when the Task goes on. The last required decision starts the one new Attempt (cause `answer`). Granting more Attempts at the question cap opens the stored requests again and grants no path.
-- **Replans.** Choosing Replan on a scope request supersedes the Attempt's open Question. Every Replan is told the answers already given to Tasks that still wait. A Task that a Replan cancels has its Question and scope request superseded. An unchanged Task keeps its waiting request, under the new Plan and with a new version. An unfinished Task with grants isn't carried over if a Task of the new Plan could run in parallel and write what it was granted (`grant_overlap`).
+- **Replans.** Choosing Replan on a scope request supersedes the Attempt's open Question. Every Replan, and the planning after a re-specification, is told the answers no Attempt has read yet, for a Task that still waits or is ready. That is worked out when the Replan is recorded, so answers given later aren't included. A Task that a Replan cancels has its Question and scope request superseded. An unchanged Task keeps its waiting request, under the new Plan and with a new version. An unfinished Task with grants isn't carried over if a Task of the new Plan could run in parallel and write what it was granted (`grant_overlap`). An approved Task counts as finished only if it carries over itself.
 - **Requests from before this version** stay Questions, even when a raised cap opens them again. They can't be granted.
 
 ## Known limitations
@@ -24,6 +24,7 @@
 - A path with glob characters, such as `app/[id]/page.tsx`, is read as a glob, as in a Plan. It can't be granted as a Sensitive Path.
 - The dashboard offers only the requested paths. An exact path inside a requested glob needs the CLI.
 - A rebuild (ADR-0089) reopens finished Tasks without checking their grants for overlaps again. A real overlap then shows as a merge conflict.
+- **The Integration Task still forbids no path of its own** (ADR-0034). With no grant of that path, its agent can change a Sensitive Path that its Tasks' writable globs cover. This was already so (spec issue 58).
 - The Delivery Report and the PR don't list grants. The Task, its Attempts and the audit log do.
 
 ## Tests

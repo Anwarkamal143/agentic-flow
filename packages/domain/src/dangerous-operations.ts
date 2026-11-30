@@ -237,10 +237,9 @@ const SUBCOMMANDS: readonly [
       pnpm: 'publish|unpublish|deprecate|dist-tag',
       yarn: 'publish|npm publish|npm tag|workspace * publish|workspace * npm publish|workspaces foreach npm publish',
       ...{ bun: 'publish', cargo: 'publish|yank', poetry: 'publish', uv: 'publish' },
-      ...{ flit: 'publish', hatch: 'publish', gem: 'push|yank', mvn: 'deploy', lerna: 'publish' },
+      ...{ flit: 'publish', hatch: 'publish', gem: 'push|yank', lerna: 'publish' },
       ...{ changeset: 'publish', docker: 'push|image push', podman: 'push|image push' },
       ...{ helm: 'push', nuget: 'push', dotnet: 'nuget push', mix: 'hex.publish' },
-      ...{ gradle: 'publish', gradlew: 'publish' },
     },
   ],
   [
@@ -276,6 +275,13 @@ const SUBCOMMANDS: readonly [
   ],
   ['sql.destructive', 'It deletes a database.', { mysqladmin: 'drop' }],
 ];
+
+const GOALS: Readonly<Record<string, RegExp>> = {
+  mvn: /^(?:[\w.-]+:)*deploy(?::[\w-]+)?$/,
+  mvnw: /^(?:[\w.-]+:)*deploy(?::[\w-]+)?$/,
+  gradle: /^(?:[\w.-]*:)*(?:publish|upload)\w*$/,
+  gradlew: /^(?:[\w.-]*:)*(?:publish|upload)\w*$/,
+};
 
 /** Options that take the next word, for the programs whose subcommand must be found. */
 const VALUE_OPTIONS: Readonly<Record<string, readonly string[]>> = {
@@ -349,6 +355,7 @@ const LISTED: readonly string[] = [
     ...Object.keys(ALWAYS),
     ...Object.keys(SQL_CLIENTS),
     ...SUBCOMMANDS.flatMap(([, , programs]) => Object.keys(programs)),
+    ...Object.keys(GOALS),
     'chmod',
   ]),
 ];
@@ -465,6 +472,18 @@ function insideWrapper(
     return checkScript(textOf(words), depth + 1);
   };
   if (program === 'eval') return script(args);
+  if (program === 'git') {
+    const [verb, sub, ...rest] = afterOptions(args, VALUE_OPTIONS['git'] ?? []);
+    if (verb?.text === 'submodule' && sub?.text === 'foreach') {
+      return script(afterOptions(rest, []));
+    }
+    if (verb?.text === 'bisect' && sub?.text === 'run') return checkWords(rest, command, depth);
+    return undefined;
+  }
+  if (program === 'python' || program === 'python3') {
+    const module = args.findIndex((w) => w.text === '-m');
+    return module === -1 ? undefined : checkWords(args.slice(module + 1), command, depth);
+  }
   if (SHELLS.has(program)) return checkShellArguments(args, command, script);
   if (program === 'ssh') return script(afterOptions(args, SSH_VALUES).slice(1));
   if (program === 'find' || program === 'fd') {
@@ -493,6 +512,8 @@ function insideWrapper(
   if (runs !== undefined) {
     const [verb, ...rest] = afterOptions(args, VALUE_OPTIONS[program] ?? []);
     if (verb === undefined || !runs.includes(verb.text)) return undefined;
+    const found = program === 'npm' ? callOption(rest, script) : undefined;
+    if (found !== undefined) return found;
     const from = program === 'corepack' ? [verb, ...rest] : afterOptions(rest, []);
     return checkWords(from, command, depth);
   }
@@ -506,6 +527,10 @@ function insideWrapper(
       return script(joined === '' ? rest : [{ text: joined, dynamic: false }, ...rest]);
     }
   }
+  if (program === 'npx' || program === 'bunx') {
+    const found = callOption(args, script);
+    if (found !== undefined) return found;
+  }
   let rest = afterOptions(args, values);
   if (program === 'timeout' || program === 'gtimeout') rest = rest.slice(1);
   if (program === 'watch') return script(rest);
@@ -513,6 +538,19 @@ function insideWrapper(
   if (program === 'xargs') rest = [...rest, { text: '', dynamic: true }];
   if (rest.length === 1 && program === 'xargs') return undefined;
   return checkWords(rest, command, depth);
+}
+
+/** The script of `npx -c` or `npm exec --call`. */
+function callOption(
+  args: readonly ShellWord[],
+  script: (words: readonly ShellWord[]) => ToolDenial | undefined,
+): ToolDenial | undefined {
+  for (const [i, word] of args.entries()) {
+    if (word.text === '--' || !word.text.startsWith('-')) return undefined;
+    if (word.text === '-c' || word.text === '--call') return script(args.slice(i + 1, i + 2));
+    if (word.text.startsWith('--call=')) return script([{ ...word, text: word.text.slice(7) }]);
+  }
+  return undefined;
 }
 
 /** What a shell is given to run: `-c`, or its input when it has no script file. */
@@ -530,8 +568,13 @@ function checkShellArguments(
       break;
     }
     if (!/^[-+]/.test(text)) break;
+    if (text.startsWith('--')) {
+      if (text === '--rcfile' || text === '--init-file') i++;
+      continue;
+    }
     if (/^-[a-zA-Z]*c/.test(text)) runs = true;
-    if (/^[-+](o|O)$/.test(text) || text === '--rcfile' || text === '--init-file') i++;
+    // Each `o` in a group, as in `-euo`, takes a word.
+    i += text.replace(/[^oO]/g, '').length;
   }
   if (runs) return script(args.slice(i, i + 1));
   if (i < args.length) return undefined; // a script file: not checked
@@ -590,7 +633,11 @@ function checkGit(args: readonly ShellWord[]): ToolDenial | undefined {
       );
     case 'fetch':
     case 'pull':
-      return has(/^[^-].*:./) && !has(/:\/\/|^[\w.-]+@/)
+      // A refspec with a destination. The first plain word is the repository, which may be a URL.
+      return own
+        .filter((w) => !w.text.startsWith('-'))
+        .slice(1)
+        .some((w) => /^[^:]*:./.test(w.text) && !/:\/\/|^[\w.-]+@/.test(w.text))
         ? deny('git.push', 'It writes a local branch directly.')
         : undefined;
     case 'reset':
@@ -607,9 +654,13 @@ function checkGit(args: readonly ShellWord[]): ToolDenial | undefined {
     case 'filter-repo':
       return deny('git.history', 'It rewrites history or leaves the Task Branch.');
     case 'checkout':
-      return has(/^(-[a-zA-Z]*[bB]|--orphan)/)
+      return has(/^(-[a-zA-Z]*[bB]|--orphan)/) || leavesForProtected(own)
         ? deny('git.history', 'It leaves the Task Branch.')
         : undefined;
+    case 'worktree':
+      return own[0]?.text === 'list'
+        ? undefined
+        : deny('git.history', 'It changes Worktrees, which are the factory’s.');
     case 'branch':
       if (has(/^(-[a-zA-Z]*[DMCf]|--force)/)) {
         return deny('git.history', 'It deletes or moves a branch.');
@@ -623,10 +674,22 @@ function checkGit(args: readonly ShellWord[]): ToolDenial | undefined {
   }
 }
 
+const PROTECTED =
+  /^(?:(?:origin|upstream)\/)?(?:main|master|develop|trunk|production|release(?:\/.*)?)$/;
+
+/** Whether `git checkout` moves to a usual protected branch, and doesn't only restore files. */
+function leavesForProtected(args: readonly ShellWord[]): boolean {
+  const named = args.filter((w) => !w.text.startsWith('-'));
+  return named.length === 1 && PROTECTED.test(named[0]?.text ?? '');
+}
+
 /** Adding execute to named files is normal work; any other mode change is denied. */
 function checkChmod(args: readonly ShellWord[]): ToolDenial | undefined {
   const [mode] = args;
-  if (mode !== undefined && /^[ugoa]*\+x$/.test(mode.text) && !mode.dynamic) return undefined;
+  const recursive = args.some((w) => /^-[a-zA-Z]*R|^--recursive/.test(w.text));
+  if (mode !== undefined && !recursive && /^[ugoa]*\+x$/.test(mode.text) && !mode.dynamic) {
+    return undefined;
+  }
   return denial(
     'access.change',
     'chmod',
@@ -634,7 +697,14 @@ function checkChmod(args: readonly ShellWord[]): ToolDenial | undefined {
   );
 }
 
-function checkSubcommands(program: string, args: readonly ShellWord[]): ToolDenial | undefined {
+function checkSubcommands(program: string, all: readonly ShellWord[]): ToolDenial | undefined {
+  // These take any number of goals or tasks, in any order.
+  const goal = Object.hasOwn(GOALS, program) ? GOALS[program] : undefined;
+  if (goal !== undefined && all.some((w) => goal.test(w.text))) {
+    return denial('package.publish', program, 'It publishes a package.');
+  }
+  // `cargo +nightly publish`
+  const args = program === 'cargo' && all[0]?.text.startsWith('+') === true ? all.slice(1) : all;
   const rules = SUBCOMMANDS.flatMap(([rule, why, programs]) =>
     Object.hasOwn(programs, program)
       ? (programs[program] ?? '').split('|').map((s) => ({ rule, why, sequence: s.split(' ') }))
@@ -668,15 +738,13 @@ function checkSqlClient(
   for (let i = 0; i < args.length; i++) {
     const word = args[i];
     if (word === undefined) break;
-    const option = client.options.find(
-      (o) => word.text === o || word.text.startsWith(o.startsWith('--') ? `${o}=` : o),
-    );
+    const given = optionValue(word.text, client.options);
     const value = args[i + 1];
-    if (option !== undefined && word.text === option && value !== undefined) {
+    if (given === '' && value !== undefined) {
       sql.push(value);
       i++;
-    } else if (option !== undefined) {
-      sql.push({ ...word, text: word.text.slice(option.length).replace(/^=/, '') });
+    } else if (given !== undefined) {
+      sql.push({ ...word, text: given });
     } else if (client.plain && !word.text.startsWith('-') && plain++ > 0) {
       sql.push(word);
     }
@@ -686,6 +754,21 @@ function checkSqlClient(
     return denial('sql.destructive', program, 'Its SQL drops, truncates or deletes everything.');
   }
   if (sql.some((w) => w.dynamic)) throw new Unparsed('its SQL is only known when it runs');
+  return undefined;
+}
+
+/**
+ * What `word` gives one of these options: `''` when its value is the next
+ * word. Short options can be grouped, as in `-tAc`. `undefined`: it's none of them.
+ */
+function optionValue(word: string, options: readonly string[]): string | undefined {
+  for (const option of options) {
+    if (word === option) return '';
+    if (word.startsWith(`${option}=`)) return word.slice(option.length + 1);
+    if (option.length !== 2 || !/^-[^-]/.test(word)) continue;
+    const at = word.indexOf(option.charAt(1), 1);
+    if (at !== -1 && /^[a-zA-Z]*$/.test(word.slice(1, at))) return word.slice(at + 1);
+  }
   return undefined;
 }
 

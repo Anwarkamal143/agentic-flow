@@ -54,6 +54,11 @@ describe('denied operations', () => {
       'deploy',
       ['helm upgrade a b', 'gcloud run deploy x', 'aws cloudformation deploy', 'fly deploy'],
     ],
+    ['package.publish', ['mvn clean deploy', './gradlew :lib:publish', 'cargo +nightly publish']],
+    ['package.publish', ['python -m twine upload dist/*', 'python3 -m twine upload x']],
+    ['git.push', ['git fetch https://github.com/o/r main:main', 'git fetch o +a:b']],
+    ['git.history', ['git checkout main', 'git checkout -f master', 'git worktree add ../x']],
+    ['access.change', ['chmod +x -R .', 'chmod +x --recursive .']],
     ['github.cli', ['gh pr merge 1', '/opt/homebrew/bin/gh api user']],
   ])('%s: %j', (expected, commands) => {
     expect(commands.map((c) => [c, rule(c)])).toEqual(commands.map((c) => [c, expected]));
@@ -84,6 +89,17 @@ describe('what stays allowed', () => {
     'pnpm install && pnpm build',
     'docker build . && docker run app npm test',
     'kubectl get pods',
+    'mvn clean install',
+    './gradlew build',
+    'python -m pytest',
+    'cargo +nightly test',
+    'git checkout main -- README.md',
+    'git checkout src/a.ts',
+    'git worktree list',
+    'git fetch https://github.com/o/r main',
+    'git fetch git@github.com:o/r main',
+    `git commit -m "$(cat <<'EOF'\nfix: don't crash (or "quote)\nEOF\n)"`,
+    `echo "$(date # don't stop\n)" && git status`,
     'terraform plan',
     'chmod +x scripts/run.sh',
     'for f in *.ts; do echo "$f"; done',
@@ -151,6 +167,13 @@ describe('compound commands and wrappers', () => {
     `sh <<'EOF'\ngit push\nEOF`,
     `bash <<< 'git push'`,
     `env sh -c "sh -c 'git push'"`,
+    `bash -euo pipefail -c 'git push'`,
+    `npx -c 'git push'`,
+    `npm exec -c 'git push'`,
+    `npx --call='git push'`,
+    'git submodule foreach --recursive git push',
+    `git submodule foreach 'git push'`,
+    'git bisect run git push',
   ])('finds git push in: %s', (command) => {
     expect(rule(command)).toBe('git.push');
   });
@@ -160,6 +183,9 @@ describe('compound commands and wrappers', () => {
     `echo 'DROP TABLE a;' | psql app`,
     `psql app <<SQL\nDROP TABLE a;\nSQL`,
     `psql app <<< 'DROP TABLE a'`,
+    `psql -tAc 'DROP TABLE a'`,
+    `psql -tAc'DROP TABLE a'`,
+    `mysql -Ne 'DROP TABLE a'`,
     `psql -c 'SELECT 1; /* x */ DROP -- y\n TABLE a'`,
   ])('finds SQL passed to a client in: %s', (command) => {
     expect(rule(command)).toBe('sql.destructive');
@@ -174,6 +200,7 @@ describe('a command that can’t be parsed', () => {
     '$(echo git) push',
     '{git,push}',
     'git $SUBCOMMAND',
+    'echo $(case x in x) git push;; esac)',
     'git reset $MODE',
     'echo push | xargs git',
     'psql -c "$SQL"',

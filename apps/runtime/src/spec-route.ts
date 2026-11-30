@@ -38,6 +38,7 @@ import { newId } from './ids.js';
 import { latestArtifact } from './plan-approval.js';
 import { cancelTaskItems } from './plans.js';
 import {
+  answersGiven,
   addStageRun,
   beginReplan,
   isPendingReplan,
@@ -343,7 +344,12 @@ export function applySpecChangeDecision(
     if (plan === undefined) throw new Error(`Job ${item.jobId} executes without a Plan`);
     const content: ReplanRequestContent = {
       planArtifactId: plan.id,
-      feedback: `The Specification changed: ${item.subjectRef} replaces ${request.specArtifactId} (approved by ${actor} in Inbox Item ${item.id}). Plan the work for the new Specification. Why it changed: ${request.feedback}`,
+      feedback: `The Specification changed: ${item.subjectRef} replaces ${request.specArtifactId} (approved by ${actor} in Inbox Item ${item.id}). Plan the work for the new Specification. Why it changed: ${request.feedback}${answersGiven(
+        tx,
+        item.jobId,
+      )
+        .map((a) => `\n${a}`)
+        .join('')}`,
       requestedBy: actor,
       approvalId: item.id,
     };

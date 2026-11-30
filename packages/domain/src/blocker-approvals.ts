@@ -61,7 +61,7 @@ const RETRY_NOW: ApprovalOption = {
   id: 'retry_now',
   label: 'Retry now',
   description:
-    'Check the recorded process (pid and start time) first; only once it is gone does a Retry start in the preserved Worktree. A live process is never run beside: you are offered kill and retry instead.',
+    'Check the recorded process (pid and start time) first. Only once it is gone does the interrupted step run again: a Retry in the preserved Worktree, or only the review or proposal Stage run that was interrupted. Nothing ever starts beside a live process. For a Task whose process is still alive, you are offered kill and retry instead.',
   agentProposed: false,
 };
 const KILL_AND_RETRY: ApprovalOption = {

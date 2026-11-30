@@ -122,6 +122,7 @@ const ContentSchema = z
 const StreamSchema = z.looseObject({
   type: text,
   subtype: text,
+  is_error: z.boolean().optional().catch(undefined),
   message: z
     .looseObject({ content: z.array(ContentSchema) })
     .optional()
@@ -150,8 +151,10 @@ export class HookTracker {
     }
     const parsed = StreamSchema.safeParse(value);
     if (!parsed.success) return false;
-    const { type, subtype, message } = parsed.data;
+    const { type, subtype, message, is_error } = parsed.data;
     if ((type === 'system' && subtype === 'init') || type === 'assistant') this.started = true;
+    // A success could be accepted, so it needs a Session too.
+    if (type === 'result' && is_error !== true) this.started = true;
     let result = false;
     for (const content of message?.content ?? []) {
       if (type === 'assistant' && content.type === 'tool_use') {
@@ -168,15 +171,16 @@ export class HookTracker {
   }
 
   /**
-   * Why the hook can't be confirmed, or `undefined`. `running`: only the calls
-   * that have a result must have a decision, since a hook may still be at work.
+   * Why the hook can't be confirmed, or `undefined`. `running` (or killed): only
+   * the calls that have a result must have a decision, since a hook may have
+   * been at work, and the Session's start counts once there is a call.
    */
   problem(when: 'running' | 'ended'): string | undefined {
     if (this.expected === undefined) {
       return 'this Harness Run was started without the factory hook';
     }
     // A CLI that never started a Session ran nothing to check.
-    if (!this.started && this.calls.size === 0) return undefined;
+    if (this.calls.size === 0 && (when === 'running' || !this.started)) return undefined;
     const records = readRecords(this.spool, this.expected);
     if (!records.some((r) => r.event === 'SessionStart')) {
       return 'the hook did not record the start of this Session';
@@ -218,18 +222,16 @@ export class HookTracker {
 
 /**
  * Checks an ended Harness Run from its whole output file: the output the
- * factory keeps can be cut. `killed`: a call still waiting for its result when
- * its process was killed needs no decision.
+ * factory keeps can be cut.
  */
-export function checkHooks(
-  spool: string,
-  expected: ExpectedHooks | undefined,
-  opts: { killed: boolean } = { killed: false },
-): HookReport {
+export function checkHooks(spool: string, expected: ExpectedHooks | undefined): HookReport {
   const tracker = new HookTracker(spool, expected);
   readLines(join(spool, 'output'), (line) => tracker.read(line));
-  const problem = tracker.problem(opts.killed ? 'running' : 'ended');
-  return { ...(problem === undefined ? {} : { problem }), denials: tracker.denials() };
+  return {
+    problem: tracker.problem('ended'),
+    problemIfKilled: tracker.problem('running'),
+    denials: tracker.denials(),
+  };
 }
 
 /**
@@ -243,10 +245,10 @@ export function inspectHooks(
   if (!existsSync(hookConfigPath(spool))) return undefined;
   try {
     const { value } = readHookConfig(spool);
-    const session = sessionRef ?? sessionOf(spool);
-    return checkHooks(spool, session === undefined ? undefined : { value, sessionRef: session }, {
-      killed: true,
-    });
+    // With no Session, nothing was started: then any records are another's.
+    const session = sessionRef ?? sessionOf(spool) ?? '';
+    const report = checkHooks(spool, { value, sessionRef: session });
+    return { ...report, problem: report.problemIfKilled };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return { problem: `the hook's files can't be read (${message})`, denials: [] };

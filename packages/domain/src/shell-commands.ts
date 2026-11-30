@@ -31,6 +31,9 @@ export function parseShell(script: string, depth = 0): SimpleCommand[] {
   return new Parser(script, depth).parse();
 }
 
+/** `<<EOF`, with its tabs, quotes or backslash. */
+const HERE_DOCUMENT = /^<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|(\\?)([^\s;&|<>()'"]+))/;
+
 interface HereDocument {
   delimiter: string;
   stripTabs: boolean;
@@ -209,7 +212,12 @@ class Parser {
   /** A command substitution whose text starts at `start`, after its parenthesis. */
   private substitution(start: number): void {
     const end = this.matching(start - 1);
-    this.nested(this.text.slice(start, end));
+    const script = this.text.slice(start, end);
+    // A pattern's `)` in `case` would look like the end of the substitution.
+    if (/(?:^|[\s;&|(])case\s/.test(script)) {
+      throw new ShellParseError('a `case` inside a substitution');
+    }
+    this.nested(script);
     this.at = end + 1;
   }
 
@@ -230,11 +238,44 @@ class Parser {
   private matching(open: number, depth = 0): number {
     if (depth > MAX_DEPTH) throw new ShellParseError('too deeply nested');
     let level = 0;
+    const bodies: { delimiter: string; stripTabs: boolean }[] = [];
     for (let i = open; i < this.text.length; i++) {
       const c = this.text.charAt(i);
+      const before = this.text.charAt(i - 1);
       if (c === '\\') i++;
       else if (c === "'" || c === '"' || c === '`') i = this.afterQuote(i, c, depth);
-      else if (c === '(') level++;
+      else if (c === '#' && /[\s;&|(]/.test(before)) {
+        // A comment, which may hold a quote.
+        const end = this.text.indexOf('\n', i);
+        if (end === -1) break;
+        i = end - 1;
+      } else if (c === '<' && before !== '<' && this.text.charAt(i + 1) === '<') {
+        const found = HERE_DOCUMENT.exec(this.text.slice(i, i + 200));
+        if (found !== null && this.text.charAt(i + 2) !== '<') {
+          const [all, tabs, single, double, , bare] = found;
+          bodies.push({
+            delimiter: single ?? double ?? bare ?? '',
+            stripTabs: tabs === '-',
+          });
+          i += all.length - 1;
+        }
+      } else if (c === '\n' && bodies.length > 0) {
+        // A here-document's body isn't part of the command around it.
+        for (const { delimiter, stripTabs } of bodies.splice(0)) {
+          for (let line: string | undefined; line !== delimiter;) {
+            if (i === -1 || i + 1 >= this.text.length) {
+              throw new ShellParseError('unfinished here-document');
+            }
+            const end = this.text.indexOf('\n', i + 1);
+            line = this.text.slice(i + 1, end === -1 ? undefined : end);
+            if (stripTabs) line = line.replace(/^\t+/, '');
+            i = end;
+          }
+        }
+        if (i === -1) break;
+        // This newline can start the next one's body.
+        i--;
+      } else if (c === '(') level++;
       else if (c === ')' && --level === 0) return i;
     }
     throw new ShellParseError('unclosed (');
@@ -273,7 +314,7 @@ class Parser {
       this.target = 'here_string';
       return;
     }
-    const document = /^<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|(\\?)([^\s;&|<>()'"]+))/.exec(rest);
+    const document = HERE_DOCUMENT.exec(rest);
     if (document !== null) {
       const [all, tabs, single, double, escaped, bare] = document;
       this.documents.push({

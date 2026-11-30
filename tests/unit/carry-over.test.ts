@@ -127,6 +127,17 @@ describe('decideCarryOver', () => {
     expect(carriedKeys('ready', entry('b', ['a']))).toEqual(['a']);
     expect(carriedKeys('approved', entry('b'))).toEqual(['a']);
     expect(carriedKeys('ready', entry('c'))).toEqual(['a']);
+    // b was approved, but what it depends on changed, so it runs again.
+    const again = decideCarryOver(
+      [
+        task('a', 'ready', { granted }),
+        task('base', 'approved'),
+        task('b', 'approved', { dependsOn: ['base'] }),
+      ],
+      [entry('a'), entry('base', [], { title: 'Changed' }), entry('b', ['base'])],
+    );
+    expect(again.carried).toEqual([]);
+    expect(again.cancelled).toContainEqual({ key: 'a', taskId: 'tsk_a', why: 'grant_overlap' });
   });
 
   it('cancels an unfinished Task the new Plan drops', () => {

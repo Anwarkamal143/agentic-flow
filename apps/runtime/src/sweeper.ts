@@ -17,13 +17,20 @@
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { schema, type FactoryDb } from '@factory/db';
-import { AttemptStateSchema, type Blocker, type RecoveredWorktree } from '@factory/domain';
+import {
+  AttemptStateSchema,
+  hookBlocker,
+  type Blocker,
+  type RecoveredWorktree,
+} from '@factory/domain';
 import { resolveCommit } from '@factory/git';
 import { inspectSpool, type SpoolState } from '@factory/harness';
 import { and, eq, inArray, lt, sql } from 'drizzle-orm';
 import { leaseExpiry, releaseClaim, setLeaseTtlForTests } from './claim.js';
 import { changeJob, stepAttempt, stepTask, stepWorktree } from './engine.js';
 import { parseProcess, settleExecution } from './execution.js';
+import { markHookHeld, unheldHook } from './harness-runs.js';
+import { holdReview } from './hook-holds.js';
 import { stopIfAlive, worktreeStatus } from './recovery.js';
 import { pinInterruptedHead, releaseAttemptTokens, requireWorktree } from './worktree.js';
 
@@ -205,7 +212,25 @@ async function sweepAttempt(
     .where(and(eq(schema.attempts.taskId, task.id), eq(schema.attempts.cause, 'retry')))
     .all().length;
   const dead = confirmedDead(process);
-  const decision = decideExpiry({ dead, worktree, retriesUsed, maxRetries: task.maxRetries });
+  // Never a Retry, and never the review again, until a human says so (ADR-0104).
+  const unheld = dead && worktree !== 'unknown' ? unheldHook(db, { attemptId }) : undefined;
+  if (unheld !== undefined && state === 'in_review' && unheld.role === 'reviewer') {
+    opts.log(`sweeper: the lease of Attempt ${attemptId} expired; ${unheld.exit.problem}`);
+    const { exit, wait } = unheld;
+    const op = { jobId: task.jobId, expectedVersion: 'current' as const, actor: ACTOR };
+    changeJob(db, op, (tx, jobState, step) => {
+      holdReview(tx, jobState, step, { attemptId, exit, wait, actor: ACTOR });
+    });
+    // The same Attempt goes on when a human retries its review.
+    swept.delete(attemptId);
+    opts.onCommit();
+    return;
+  }
+  const decision: ExpiryDecision =
+    unheld === undefined
+      ? decideExpiry({ dead, worktree, retriesUsed, maxRetries: task.maxRetries })
+      : { kind: 'blocked', quarantine: false, blocker: hookBlocker(unheld.exit) };
+  const exitReason = unheld === undefined ? 'interrupted' : 'hook_unconfirmed';
   opts.log(
     `sweeper: the lease of Attempt ${attemptId} expired at ${expiresAt} (${state}, process ${process}, Worktree ${worktree}): ${decision.kind}`,
   );
@@ -224,7 +249,7 @@ async function sweepAttempt(
         state,
         {
           state: 'interrupted',
-          exitReason: 'interrupted',
+          exitReason,
           exitDetail:
             decision.kind === 'retry'
               ? 'its lease expired without a heartbeat; its process is dead, so the Task gets a Retry'
@@ -235,7 +260,7 @@ async function sweepAttempt(
           finishedAt: new Date().toISOString(),
         },
         {
-          exitReason: 'interrupted',
+          exitReason,
           cause: 'lease_expired',
           expiresAt,
           process: dead ? 'dead' : 'unconfirmed',
@@ -247,6 +272,7 @@ async function sweepAttempt(
       const row = tx.select().from(schema.tasks).where(eq(schema.tasks.id, task.id)).get();
       if (row === undefined) throw new Error(`no Task ${task.id}`);
       const wt = requireWorktree(tx, attempt.worktreeId);
+      if (unheld !== undefined) markHookHeld(tx, { attemptId });
       if (decision.kind === 'retry') {
         stepTask(tx, op, row, 'ready', {
           reason: 'retry',

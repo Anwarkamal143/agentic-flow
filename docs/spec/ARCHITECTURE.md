@@ -262,7 +262,7 @@ account_changes(id, state, from_account_id, to_account_id?, to_name, harness_jso
              confirmed_at, ended_at?, failed_check?, config_written)
          -- state: pending | withdrawn | active; at most one is pending (ADR-0096)
 harness_runs(id, account_id, job_id, stage_run_id?, task_id?, attempt_id?, stage_id, role, n, state,
-             spool, pid?, stop_requested_by?, hook_problem? /*ADR-0104*/, started_at, finished_at?, exit_json?,
+             spool, pid?, stop_requested_by?, hook_problem?, hook_held /*ADR-0104*/, started_at, finished_at?, exit_json?,
              /* usage, null when unknown: */ usage_tag, input_tokens?, output_tokens?,
              cache_read_tokens?, cache_write_tokens?, cost_usd?, cost_tag)
          -- state: running | uncertain | finished | lost; one row per Harness Run (ADR-0092)
@@ -281,10 +281,10 @@ restored_jobs(restore_id, job_id, state, blocker_json?)
          -- state: paused | resumed | ended (ADR-0099, ADR-0100)
 retention(id, enabled_days?, enabled_at?, enabled_by?, preview_id?, preview_days?, version)
 retention_runs(id, state, days, started_at, finished_at?, files, bytes)
+         -- state: running | finished; never while a backup is running (ADR-0101)
 scope_grants(id, job_id, task_id, plan_artifact_id, attempt_id, approval_id, paths_json,
              sensitive_paths_json, granted_by, created_at)
          -- only ever added to; the Plan and the Task's definition don't change (ADR-0102)
-         -- state: running | finished; never while a backup is running (ADR-0101)
 artifact_removals(artifact_id, run_id, content_hash, bytes, state, removed_at?)
          -- state: removing | removed; the Artifact's own row never changes
 ```

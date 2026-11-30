@@ -330,9 +330,10 @@ export async function changeInboxItem(
     grant?: number;
     /** `decide` on a Budget's `authorize` option only (ADR-0095). */
     amount?: number;
-    /** `answer` only: one per answered question (ADR-0023). */
+    /** `approve_selected` on a scope request only (ADR-0081). */
     paths?: string[];
     sensitivePaths?: string[];
+    /** `answer` only: one per answered question (ADR-0023). */
     answers?: { questionId: string; option?: string; text?: string }[];
   },
 ): Promise<InboxChangeResult> {

@@ -28,6 +28,7 @@
  *     { hooks }                  what goes wrong with the hooks: `off` (none runs), `no_session`, `no_decision`,
  *                                `crash` (they exit 1), `other_session`, `other_tool` or `other_value` (a record
  *                                that doesn't match)
+ *     { pendingCall: true }      after its tool calls and steps, a call with no decision and no result
  *     { afterTools }             `hang`: after its tool calls and steps, starts a child and never ends
  *   apiKeySource   what the `init` event reports as the credential (as Claude Code 2.1.x does):
  *                  default `ANTHROPIC_API_KEY` when that variable is set, else `none` (the login)
@@ -265,6 +266,13 @@ if (response.hang === true) {
         ? ['Bash', { command: `git commit -m '${step.commit}'` }]
         : ['Write', { file_path: join(process.cwd(), step.write.path), content: '' }];
     callTool(...call, () => doStep(step));
+  }
+  if (response.pendingCall === true) {
+    emit({
+      type: 'assistant',
+      parent_tool_use_id: null,
+      message: { content: [{ type: 'tool_use', id: 'toolu_pending', name: 'Bash', input: {} }] },
+    });
   }
   if (response.afterTools === 'hang') {
     const child = spawn('sleep', ['300'], { stdio: 'ignore' });

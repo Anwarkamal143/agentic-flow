@@ -15,7 +15,7 @@ import { eq } from 'drizzle-orm';
 import { openStageBlockerItem } from './clarification.js';
 import { stepTask, type JobState, type StageRunStepper } from './engine.js';
 import { requeueExecution } from './blocker-effects.js';
-import type { HookExit } from './harness-runs.js';
+import { markHookHeld, type HookExit } from './harness-runs.js';
 import type { ApprovalRow } from './inbox-items.js';
 import { settleExecution } from './keep-going.js';
 import { releaseAttemptTokens, requireWorktree } from './worktree.js';
@@ -39,6 +39,7 @@ export function holdReview(
     throw new Error(`Attempt ${attemptId} and its Task are not in review`);
   }
   const jobId = state.job.id;
+  markHookHeld(tx, { attemptId });
   tx.update(schema.attempts)
     .set({ waitJson: JSON.stringify(wait), ...(exit.stopped ? { processJson: null } : {}) })
     .where(eq(schema.attempts.id, attemptId))
@@ -103,6 +104,7 @@ export function holdStage(
   input: { run: StageRunRow; exit: HookExit; wait: HarnessWaitState; actor: string },
 ): void {
   const { run, exit, wait, actor } = input;
+  markHookHeld(tx, { stageRunId: run.id });
   tx.update(schema.stageRuns)
     .set({ waitJson: JSON.stringify(wait) })
     .where(eq(schema.stageRuns.id, run.id))

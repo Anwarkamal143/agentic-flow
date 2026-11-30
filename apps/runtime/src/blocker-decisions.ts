@@ -29,7 +29,7 @@ import { planReruns, recordReruns, requestReruns } from './check-reruns.js';
 import { clarificationCapHolder, grantRounds } from './clarification.js';
 import { readJobState } from './engine.js';
 import { ApiFailure } from './errors.js';
-import { allStopped, processStopped } from './harness-runs.js';
+import { allStopped, processStopped, type HookOwner } from './harness-runs.js';
 import { heldReview, heldStage, retryReview } from './hook-holds.js';
 import { parseProcess } from './execution.js';
 import { approveForeignRewrite } from './foreign-push.js';
@@ -280,9 +280,7 @@ export class BlockerDecisions {
         `the recorded process of Attempt ${attempt.id} can't be checked (its spool has no readable pid), so it may still be running. No Retry starts until it is proven gone (it writes its exit status when it ends); cancelling the Job remains`,
       );
     }
-    if (blocker.reason === 'hook_unconfirmed') {
-      this.refuseUnlessStopped({ attemptId: attempt.id });
-    }
+    this.refuseUnlessStopped({ attemptId: attempt.id });
     const worktree = requireWorktree(this.decisions.db, attempt.worktreeId);
     if (worktree.state === 'quarantined' && (await worktreeStatus(worktree.path)) === 'unknown') {
       throw new ApiFailure(
@@ -314,7 +312,7 @@ export class BlockerDecisions {
   }
 
   /** 409 unless every Harness Run of the owner is proven stopped. */
-  private refuseUnlessStopped(owner: { attemptId: string } | { stageRunId: string }): void {
+  private refuseUnlessStopped(owner: HookOwner): void {
     if (allStopped(this.decisions.db, owner)) return;
     throw new ApiFailure(
       409,

@@ -1055,6 +1055,8 @@ export const harnessRuns = sqliteTable(
     stopRequestedBy: text('stop_requested_by'),
     /** Why its hook can't be confirmed (ADR-0104), saved before it is stopped. Its output is never accepted. */
     hookProblem: text('hook_problem'),
+    /** A human was asked about `hook_problem`, so it never holds its owner again. */
+    hookHeld: integer('hook_held', { mode: 'boolean' }).notNull().default(false),
     /** Its process group, once it started; null when it isn't a process. */
     pid: integer('pid'),
     startedAt: text('started_at').notNull(),

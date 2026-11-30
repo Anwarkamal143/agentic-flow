@@ -22,8 +22,11 @@ export const InboxQuestionSchema = z.object({
    * `<repo>.<question>` when its Job has several Repositories (ADR-0069).
    */
   id: z.string(),
-  /** `clarification`: a proposal Stage's question for a human (ADR-0071). */
-  /** `scope_change_request`: one from before Scope Grants. It stays a Question and grants nothing (ADR-0081). */
+  /**
+   * `clarification`: a proposal Stage's question for a human (ADR-0071).
+   * `scope_change_request`: one from before Scope Grants. It stays a Question
+   * and grants nothing (ADR-0081).
+   */
   source: z.enum(['question', 'scope_change_request', 'cleanup', 'clarification']),
   text: z.string(),
   /** The agent's proposed answers; a human may also answer in free text. */

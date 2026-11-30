@@ -1,0 +1,1 @@
+ALTER TABLE `harness_runs` ADD `hook_held` integer DEFAULT false NOT NULL;

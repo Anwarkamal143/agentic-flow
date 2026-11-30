@@ -154,6 +154,11 @@ function asksFor(paths: string[], questions: Record<string, unknown>[] = []) {
   };
 }
 
+/** The same Task Result, asking only its questions. */
+function withoutScope(result: Record<string, unknown>) {
+  return Object.fromEntries(Object.entries(result).filter(([key]) => key !== 'scopeChangeRequest'));
+}
+
 /** A runtime whose Plans hold these Tasks; each Task's developer runs are its responses. */
 async function started(
   plans: ReturnType<typeof docTask>[][],
@@ -370,6 +375,53 @@ describe('E8: a Scope Grant opens the requested paths for one Task', () => {
     expect(all[1]?.findings).toMatchObject([
       { rule: 'scope.outside_writable', paths: ['notes/a.md'] },
     ]);
+  });
+
+  it("the Integration Task's agent can't change a Task's granted Sensitive Path, even inside its globs", async () => {
+    const wide = docTask('a', { scope: { writable: ['**'], forbidden: [] } });
+    const finding = {
+      ...{ severity: 'high', faultOrigin: 'implementation', location: `${WORKFLOW}:1` },
+      ...{ problem: 'wrong', why: 'wrong', recommendation: 'fix it', blocking: true },
+    };
+    const home = await initializedHome();
+    useFakeHarness(
+      home,
+      scriptWith(
+        { planning: [{ output: { tasks: [wide, docTask('b', { dependsOn: ['a'] })] } }] },
+        {
+          a: [asksFor([WORKFLOW]), writes('docs/a.md', WORKFLOW)],
+          b: [writes('docs/b.md')],
+          integration: [
+            { ...writes('x'), steps: [{ run: `echo more >> ${WORKFLOW}` }, { commit: 'More' }] },
+          ],
+        },
+        {
+          a: [APPROVE],
+          b: [APPROVE],
+          integration: [
+            {
+              output: { ...APPROVE.output, outcome: 'changes_requested', findings: [finding] },
+            },
+          ],
+        },
+      ),
+    );
+    const rt = await startRuntime(home);
+    const repo = await registeredRepo(rt);
+    await skipPlanApproval(rt, repo.projectId, { maxAttempts: 2 });
+    const res = await post(rt, '/v1/jobs', { repositoryId: repo.id, title: 'Write the docs' });
+    const job = (await res.json()) as JobBody;
+    await decided(rt, await scopeItem(rt), {
+      ...{ option: 'approve_selected', sensitivePaths: [WORKFLOW] },
+    });
+    await openItems(rt, 'blocker');
+    const integration = await taskOf(rt, job.id, 'integration');
+    const all = (await attempts(rt, job.id)).filter((a) => a.taskId === integration.id);
+    expect(all.map((a) => [a.cause, a.exitReason])).toEqual([
+      ['merge', 'changes_requested'],
+      ['rework', 'gates_failed'],
+    ]);
+    expect(all[1]?.findings).toMatchObject([{ rule: 'scope.outside_writable', paths: [WORKFLOW] }]);
   });
 
   it('refuses what a human may not decide, and stale versions; a rejection sends its guidance on', async () => {
@@ -724,6 +776,51 @@ describe('Questions and scope requests together', () => {
     await decided(rt, scope, { option: 'approve' });
     expect((await answer(rt, question)).status).toBe(200);
     expect((await waitForJob(rt, job.id, finished, 30_000)).status).toBe('completed');
+  });
+
+  it('a Replan is told the answers of a Task whose next Attempt has not started', async () => {
+    const gate = join(tempDir('scope-answers-'), 'b');
+    const changed = docTask('a', { title: 'Write docs/a.md again' });
+    const { rt, job } = await started(
+      [
+        [docTask('a'), docTask('b')],
+        [changed, docTask('b')],
+      ],
+      {
+        a: [
+          { ...asksFor([], [QUESTION]), result: withoutScope(asksFor([], [QUESTION]).result) },
+          writes('docs/a.md'),
+        ],
+        b: [
+          {
+            ...writes('docs/b.md'),
+            steps: [{ run: waitFor(gate) }, ...writes('docs/b.md').steps],
+          },
+        ],
+      },
+      // Only one Task runs at a time, so an answered a waits for b.
+      { concurrency: { perJob: 1 } },
+    );
+    const [question] = await openItems(rt, 'question');
+    if (question === undefined) throw new Error('unreachable');
+    const deadline = Date.now() + 20_000;
+    while ((await taskOf(rt, job.id, 'b')).state !== 'running' && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect((await answer(rt, question)).status).toBe(200);
+    expect((await taskOf(rt, job.id, 'a')).state).toBe('ready');
+    const { version } = await json<JobBody>(rt.request(`/v1/jobs/${job.id}`));
+    const res = await post(rt, `/v1/jobs/${job.id}/replan`, {
+      ...{ expectedVersion: version, feedback: 'Again.' },
+    });
+    expect(res.status, await res.clone().text()).toBe(200);
+    writeFileSync(gate, '');
+    expect((await waitForJob(rt, job.id, finished, 30_000)).status).toBe('completed');
+    const planning = (await events(rt, job.id)).filter(
+      (e) => e.type === 'harness_run.started' && e.payload['stageId'] === 'planning',
+    );
+    const { feedback } = planning[1]?.payload['replan'] as { feedback: string };
+    expect(feedback).toMatch(/Which heading\?.*one/s);
   });
 
   it.each([false, true])(

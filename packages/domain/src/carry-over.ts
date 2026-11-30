@@ -84,7 +84,7 @@ export function decideCarryOver(
             ? 'approval_stale'
             : task.state === 'blocked' && task.resolvedByReplan
               ? 'resolved_by_replan'
-              : grantOverlaps(task, next, live)
+              : grantOverlaps(task, next, live, carries)
                 ? 'grant_overlap'
                 : seen.has(key) ||
                     !entry.dependsOn.every((d) => carries(d, new Set([...seen, key])))
@@ -133,6 +133,8 @@ function grantOverlaps(
   task: CarryOverTask,
   next: readonly PlanTaskProposal[],
   live: ReadonlyMap<string, CarryOverTask>,
+  /** Whether a Task carries over. An approved one never asks about grants, so this ends. */
+  carries: (key: string) => boolean,
 ): boolean {
   if (task.state === 'approved' || task.granted.length === 0) return false;
   const tasks = next.map((entry): ScopeTask => {
@@ -142,7 +144,7 @@ function grantOverlaps(
       id: entry.key,
       key: entry.key,
       repositoryId: entry.repository,
-      state: same && kept.state === 'approved' && kept.approvalHolds ? 'approved' : 'ready',
+      state: kept?.state === 'approved' && carries(entry.key) ? 'approved' : 'ready',
       writable: [...entry.scope.writable, ...(same ? kept.granted : [])],
       dependsOn: entry.dependsOn,
     };

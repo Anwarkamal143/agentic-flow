@@ -34,7 +34,7 @@ import {
   type HarnessUsage,
   type HookReport,
 } from '@factory/harness';
-import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { limitOf, pauseAfterRun, startTry } from './account-pause.js';
 import { parseProcess } from './attempt-process.js';
@@ -241,10 +241,12 @@ export class HarnessRuns {
       limitOf(ended.exit) !== undefined || (ended.exit.kind === 'exited' && ended.exit.code === 0);
     const last = this.row(id);
     const stoppedByBudget = !byItself && last?.stopRequestedBy != null;
-    // Whatever it exited with. One a human or a shutdown stopped isn't accepted either way.
+    // Whatever it exited with. After a shutdown, it would otherwise start again by itself.
     const problem =
       last?.hookProblem ??
-      (ended.exit.kind === 'cancelled' && !stoppedByBudget ? undefined : ended.hooks?.problem);
+      (ended.exit.kind === 'cancelled' && !stoppedByBudget
+        ? ended.hooks?.problemIfKilled
+        : ended.hooks?.problem);
     const stopped = problem === undefined || last === undefined || (await confirmedStopped(last));
     const result: HarnessRawResult =
       problem !== undefined
@@ -262,11 +264,7 @@ export class HarnessRuns {
           usage: recordedUsage(result.usage),
         });
       } else {
-        // It keeps its place in the account until its process is proven stopped.
-        tx.update(schema.harnessRuns)
-          .set({ state: 'uncertain' })
-          .where(eq(schema.harnessRuns.id, id))
-          .run();
+        this.endUnstopped(tx, { id, jobId: input.jobId }, result);
       }
       if (problem !== undefined) this.saveHookProblem(tx, id, problem);
       this.recordDenials(tx, { id, jobId: input.jobId }, ended.hooks);
@@ -341,6 +339,12 @@ export class HarnessRuns {
       const state = processStopped(row) ? 'lost' : 'uncertain';
       if (state === row.state) continue;
       this.deps.db.transaction((tx) => {
+        if (state === 'lost' && row.exitJson !== null) {
+          // Only its process was left to prove stopped: its end is already recorded.
+          const ended = this.close(tx, row.id);
+          if (ended) this.event(tx, row, 'finished', { from: row.state, to: 'finished' });
+          return;
+        }
         if (state === 'lost') {
           this.end(tx, row.id, { state, exitJson: null, usage: UNKNOWN_USAGE });
           // Read before its spool goes: its owner may not go on by itself.
@@ -409,6 +413,44 @@ export class HarnessRuns {
   }
 
   /**
+   * Records the end of a Harness Run whose process isn't proven stopped, with
+   * its usage. Its row stays open, so it keeps its place in the account.
+   */
+  private endUnstopped(tx: Tx, run: { id: string; jobId: string }, result: HarnessRawResult): void {
+    const from = this.rowIn(tx, run.id)?.state;
+    const { tag, ...usage } = recordedUsage(result.usage);
+    const { changes } = tx
+      .update(schema.harnessRuns)
+      .set({
+        ...{ state: 'uncertain', exitJson: JSON.stringify(result.exit), usageTag: tag },
+        ...usage,
+      })
+      .where(
+        and(
+          eq(schema.harnessRuns.id, run.id),
+          inArray(schema.harnessRuns.state, [...OPEN_HARNESS_RUN_STATES]),
+        ),
+      )
+      .run();
+    if (changes === 1) this.event(tx, run, 'uncertain', { from, to: 'uncertain' });
+  }
+
+  /** Ends a row that {@link endUnstopped} left open, once its process is proven stopped. */
+  private close(tx: Tx, id: string): boolean {
+    const { changes } = tx
+      .update(schema.harnessRuns)
+      .set({ state: 'finished', finishedAt: this.now() })
+      .where(
+        and(
+          eq(schema.harnessRuns.id, id),
+          inArray(schema.harnessRuns.state, [...OPEN_HARNESS_RUN_STATES]),
+        ),
+      )
+      .run();
+    return changes === 1;
+  }
+
+  /**
    * Its hook can't be confirmed (ADR-0104). That is saved first, so a crash
    * can't turn the stop into a failure or a Retry.
    */
@@ -429,7 +471,7 @@ export class HarnessRuns {
       .set({ hookProblem: problem })
       .where(and(eq(schema.harnessRuns.id, id), isNull(schema.harnessRuns.hookProblem)))
       .run();
-    const row = tx.select().from(schema.harnessRuns).where(eq(schema.harnessRuns.id, id)).get();
+    const row = this.rowIn(tx, id);
     if (changes !== 1 || row === undefined) return;
     this.event(tx, row, 'hook_unconfirmed', {
       ...{ problem, role: row.role, stageRunId: row.stageRunId, attemptId: row.attemptId },
@@ -442,7 +484,7 @@ export class HarnessRuns {
     run: { id: string; jobId: string },
     hooks: HookReport | undefined,
   ): void {
-    const row = tx.select().from(schema.harnessRuns).where(eq(schema.harnessRuns.id, run.id)).get();
+    const row = this.rowIn(tx, run.id);
     for (const denial of hooks?.denials ?? []) {
       appendEvent(tx, {
         entityKind: 'harness_run_record',
@@ -459,11 +501,11 @@ export class HarnessRuns {
   }
 
   private row(id: string): HarnessRunRow | undefined {
-    return this.deps.db
-      .select()
-      .from(schema.harnessRuns)
-      .where(eq(schema.harnessRuns.id, id))
-      .get();
+    return this.rowIn(this.deps.db, id);
+  }
+
+  private rowIn(db: FactoryDb | Tx, id: string): HarnessRunRow | undefined {
+    return db.select().from(schema.harnessRuns).where(eq(schema.harnessRuns.id, id)).get();
   }
 
   /** Why a Harness Run for this can't start now. */
@@ -508,7 +550,7 @@ export class HarnessRuns {
   private event(
     tx: Tx,
     row: { id: string; jobId: string },
-    change: 'created' | 'removed' | 'uncertain' | 'lost' | 'hook_unconfirmed',
+    change: 'created' | 'removed' | 'uncertain' | 'finished' | 'lost' | 'hook_unconfirmed',
     payload: Record<string, unknown>,
   ): void {
     appendEvent(tx, {
@@ -564,22 +606,37 @@ async function confirmedStopped(row: HarnessRunRow): Promise<boolean> {
   return false;
 }
 
+/** An Attempt, or a proposal Stage Run. */
+export type HookOwner = { attemptId: string } | { stageRunId: string };
+
+const ownedBy = (owner: HookOwner) =>
+  'attemptId' in owner
+    ? eq(schema.harnessRuns.attemptId, owner.attemptId)
+    : eq(schema.harnessRuns.stageRunId, owner.stageRunId);
+
 /**
- * A proposal Stage Run's last Harness Run, when its hook couldn't be confirmed
- * and a crash came before its Stage was held for a human. A re-prompt's
- * `rejected` is read from its start event.
+ * The owner's last Harness Run, when its hook couldn't be confirmed and nothing
+ * was held for a human yet: a crash, or a lease that expired, came first. A
+ * re-prompt's `rejected` is read from its start event.
  */
-export function unheldStageRun(
-  db: FactoryDb,
-  stageRunId: string,
-): { exit: HookExit; wait: HarnessWaitState } | undefined {
+export function unheldHook(
+  db: FactoryDb | Tx,
+  owner: HookOwner,
+): { role: string; exit: HookExit; wait: HarnessWaitState } | undefined {
   const row = db
     .select()
     .from(schema.harnessRuns)
-    .where(eq(schema.harnessRuns.stageRunId, stageRunId))
+    .where(ownedBy(owner))
     .orderBy(desc(sql`"harness_runs"."rowid"`))
     .get();
-  if (row?.hookProblem == null) return undefined;
+  if (row === undefined || row.hookHeld) return undefined;
+  // With nothing watching it, only its spool shows what happened.
+  const unwatched =
+    OPEN_HARNESS_RUN_STATES.some((s) => s === row.state) && processStopped(row)
+      ? inspectHooks(row.spool, undefined)?.problem
+      : undefined;
+  const problem = row.hookProblem ?? unwatched;
+  if (problem === undefined) return undefined;
   const started = db
     .select({ payloadJson: schema.events.payloadJson })
     .from(schema.events)
@@ -588,12 +645,21 @@ export function unheldStageRun(
     .map((e) => StartedSchema.parse(JSON.parse(e.payloadJson)))
     .find((e) => e.harnessRunId === row.id);
   return {
+    role: row.role,
     exit: {
-      ...{ kind: 'hook_unconfirmed', problem: row.hookProblem },
+      ...{ kind: 'hook_unconfirmed', problem },
       stopped: processStopped(row),
     },
     wait: { role: row.role, run: row.n, rejected: started?.reprompt?.issues },
   };
+}
+
+/** A human decides now: the owner's earlier problems never hold it again. */
+export function markHookHeld(tx: Tx, owner: HookOwner): void {
+  tx.update(schema.harnessRuns)
+    .set({ hookHeld: true })
+    .where(and(ownedBy(owner), isNotNull(schema.harnessRuns.hookProblem)))
+    .run();
 }
 
 const StartedSchema = z.object({
@@ -602,14 +668,12 @@ const StartedSchema = z.object({
 });
 
 /** Whether every Harness Run of the owner is proven stopped. */
-export function allStopped(
-  db: FactoryDb,
-  owner: { attemptId: string } | { stageRunId: string },
-): boolean {
-  return openRuns(db)
-    .filter((r) =>
-      'attemptId' in owner ? r.attemptId === owner.attemptId : r.stageRunId === owner.stageRunId,
-    )
+export function allStopped(db: FactoryDb, owner: HookOwner): boolean {
+  return db
+    .select()
+    .from(schema.harnessRuns)
+    .where(and(ownedBy(owner), inArray(schema.harnessRuns.state, [...OPEN_HARNESS_RUN_STATES])))
+    .all()
     .every((r) => processStopped(r));
 }
 
