@@ -4,12 +4,15 @@
 
 **The hooks haven't been tested with the real Claude Code.** The stand-in CLI follows Claude Code's published hooks reference, as read on 2026-11-30. That doesn't show that the real CLI runs these hooks. They are a guardrail, not isolation. A missing record may be found only after a tool has run, and in Tier 0 the records can be forged.
 
-## Questions for the human
+## Answers from the human
 
-1. **Does a full run with 5 workers meet #152's "`pnpm test` passes"?** The normal `pnpm test` uses 12 workers here and **hasn't passed on this branch** (see "Tests run"). Otherwise, it has to pass at its normal setting before the PR.
-2. **Someone else's push to the Integration Branch is checked against every Task's grants.** ADR-0081 says a grant is for one Task. Such a push isn't the agent's, and a human still reviews and merges it. A narrower check could also block a push that only merges the default branch. Is that all right?
-3. **A secret rebuild (ADR-0089) reopens finished Tasks without checking their grants for overlaps again.** User story 114 forbids such overlaps. A real one shows later as a merge conflict. Is that all right as a limitation, or should it be fixed?
-4. **`chmod +x` on named files stays allowed** (not recursive). ARCHITECTURE §11 denies "permission or credential changes", and every other `chmod` is denied. Is that the right reading?
+The user answered this report's first questions directly on 2026-11-30 ("treat them as my answers"). Another Claude session, s-factory-63, had suggested the answers first (PROGRESS, "Human decisions").
+
+1. **The 5-worker run doesn't count for #152.** The normal `pnpm test` had to pass with the Mac kept awake. It has (see "Tests run").
+2. **Someone else's push to the Integration Branch may use every Task's grants.** ADR-0081 now has this exception. The Integration Task's agent still has only its own grants.
+3. **A secret rebuild (ADR-0089) may skip the overlap check, as a limitation of this slice.** It stays open as spec issue 59. **User story 114 isn't fully met:** its checks are made when a grant is decided, but after a rebuild, two Tasks can write the same path in parallel.
+4. **`chmod +x` on named files is the right reading.** The code allowed more than that, and is fixed (see "After the review").
+5. **Don't push or open the PR yet.** The user decides that directly.
 
 ## What was built
 
@@ -31,20 +34,22 @@ Migrations 0052 to 0054 only add a table, columns and indexes. `inbox decide` ha
 
 ## Tests run
 
-**On `1bbed18`, with a clean working tree: `pnpm test --maxWorkers=5` passed 1445, failed 0, skipped 0, in 157 files** (822 s; 1-minute load average 8 at the end). Only the number of workers differs from `pnpm test`: it runs every test with its normal time limits, and retries none. `pnpm typecheck` and `pnpm lint` passed on the same code before the commit. Only docs changed after it.
+**On `a1ca0d6`, with a clean working tree before and after: `caffeinate -i pnpm test`, with the default 12 workers, passed 1471, failed 0, skipped 0, in 157 files** (18:30:55–18:41:19; 623 s; 1-minute load average 3 at the start and 19 at the end). `pmset -g log` has no sleep, wake or thermal entries in that time. `pnpm typecheck` and `pnpm lint` passed on the same code before the commit. Only docs changed after it.
 
-**The earlier full runs didn't pass:**
+**The earlier full runs** (2026-11-30, all without `caffeinate`):
 
-| Run | Workers | Result |
-|---|---|---|
-| `4a68345` (code from before the review) | 12 | Stopped partway: 27 failures in 9 files so far, and no error messages. 10 were this slice's hook scenarios. The review's agents were running too |
-| `2951cc8` (review fixes) | 12 | **56 of 1444 failed**, in 23 files (950 s) |
-| `main` (`b5ed63b`), as a control | 12 | **13 of 1191 failed**, in 8 files (666 s). Slice 3's report has the same code (only docs differ) passing 1191 of 1191 in 523 s earlier that day |
-| `2951cc8` | 5 | **3 of 1444 failed** (847 s) |
+| Run | Workers | Time | The Mac kept going to sleep | Result |
+|---|---|---|---|---|
+| `4a68345` (before the review) | 12 | about 16:37–16:46 | Yes, from 16:38 | Stopped partway: 27 failures in 9 files so far, and no error messages. 10 were this slice's hook scenarios. The review's agents were running too |
+| `2951cc8` (review fixes) | 12 | about 17:06–17:22 | Until 17:18 | **56 of 1444 failed**, in 23 files (950 s) |
+| `main` (`b5ed63b`), as a control | 12 | about 17:24–17:35 | From 17:29 | **13 of 1191 failed**, in 8 files (666 s). Slice 3's report has the same code (only docs differ) passing 1191 of 1191 in 523 s |
+| `2951cc8` | 5 | 17:46–18:00 | No | **3 of 1444 failed** (847 s) |
+| `1bbed18` | 5 | 18:04–18:18 | No | 1445 of 1445 passed (822 s) |
 
-- **The 3 failures were caused by this slice, not by load.** Onboarding's fake Claude Code was too old and lacked `--settings`. They had also failed in the 12-worker run. Both are fixed, and a new scenario covers 2.1.294 and 2.1.295. It was written after the version check, and wasn't seen to fail without it.
-- **The other 53 failures passed with 5 workers,** with no change to the code. 34 of the 56 were 30-second time limits, and 7 were runtimes not ready within 10 seconds. Others were failed assertions, dropped connections, Jobs in an unexpected state and a script that ran out. Those 53 tests also pass in the run above.
-- **The likely cause is too many tests at once on a machine that had become slower,** with this slice's extra tests adding load. **That isn't proven,** and why the machine is slower isn't known. macOS reported no thermal or CPU limit. The runtime and the CLI start about as fast as on `main`. Five shared files, run once on each version with one worker, all passed: their 35 common tests took 249 s on `main` and 245 s here. A slowdown elsewhere is still possible.
+- **This slice caused the 3 failures.** Onboarding's fake Claude Code was too old and lacked `--settings`. They had also failed in the 12-worker run on that commit. Both are fixed, and a new scenario covers 2.1.294 and 2.1.295. It was written after the version check, and wasn't seen to fail without it.
+- **The other 53 failures on `2951cc8` passed with 5 workers on the same code.** Of all 56, 34 were 30-second time limits, and 7 were runtimes not ready within 10 seconds. Others were failed assertions, dropped connections, Jobs in an unexpected state, and one script that ran out. Every one of those tests passes in the final run.
+- **The likely cause is that the Mac kept going to sleep during the runs.** ADR-0075 describes the same pattern and says to use `caffeinate -i`, which wasn't used. The power log shows it entering sleep about every 50 seconds. The final run had 12 workers too, and no sleep. After `2951cc8`, the only changes to the product's code are the `chmod` rule and its version number. **It's still one run and a correlation, not proof.**
+- **An earlier comparison is withdrawn.** Five shared test files, run on `main` and on this slice with one worker, seemed to show that this slice is no slower (249 s and 245 s). `main`'s half (17:37–17:41) ran during the sleep period, and this slice's (17:41–17:46) was almost all awake. That could hide a slowdown, so it shows nothing about speed. It wasn't repeated. A startup comparison (17:22–17:23) was also partly in that period, so it isn't used either. **Whether this slice made the factory slower wasn't measured.**
 
 **Which tests failed first.** All 13 of the first Scope Grant scenarios, all 19 of the first hook scenarios, and the first unit tests failed before their code. Some then needed their own mistakes fixed. The `scope-race` tests were written after the code. With the overlap check in the transaction turned off, the race test failed: both decisions were granted. Reading the code again found that a tool call with a malformed id counted as confirmed. Its tests failed before the fix. `hook-unstopped`, and the scenario for a held review after a restore, were written after the code and not seen to fail. Trying hostile input by hand found a stack overflow (fixed, with a test).
 
@@ -52,7 +57,7 @@ Migrations 0052 to 0054 only add a table, columns and indexes. `inbox decide` ha
 
 ## Code review
 
-Two agents reviewed `b5ed63b...a532f37` by reading the code, one against the standards and one against the spec. The spec agent also tried commands against the built rules. **They haven't reviewed the fixes (`2951cc8`, `1bbed18`).**
+Two agents reviewed `b5ed63b...a532f37` by reading the code, one against the standards and one against the spec. The spec agent also tried commands against the built rules. **They haven't reviewed the fixes (`2951cc8`, `1bbed18`, `a1ca0d6`).**
 
 **Spec: 10 findings.** Fixed:
 
@@ -65,7 +70,7 @@ Two agents reviewed `b5ed63b...a532f37` by reading the code, one against the sta
 7. The Integration Task's agent could change a Sensitive Path granted to another Task, if its own globs covered it. **The wider gap is older and still open** (spec issue 58).
 8. A crash after a human's retry could ask them again, a run's denials could be recorded twice, and a crash with no output counted as a missing hook.
 
-Its other two points are questions 2 and 3 above.
+Its other two points are answers 2 and 3 above.
 
 **Standards:**
 
@@ -73,6 +78,8 @@ Its other two points are questions 2 and 3 above.
 - **Not done (judgement calls):** the path Gate's record of exceptions doesn't name its SHAs (the Attempt does). Nor are some repeated checks and updates shared, or proposal Stage Blockers given their own owner type (they use the Stage Run's id in the Task and Attempt fields, as before).
 
 **How the fixes are tested.** 21 new unit and integration test cases failed before them. So did 5 of 6 new scenarios, run against the old code. **The sixth, a review whose lease expires, passes with and without its fix,** so it doesn't reproduce that race. **No test covers the secret scan fix from start to finish.** `hook-unstopped` covers only how a process that isn't proven stopped is recorded.
+
+**After the review (`a1ca0d6`).** Another session found that `chmod +x` was also allowed on globs, variables and paths outside the Worktree, while the docs said "named files". It now allows only files named in full, in the Worktree and outside `.git`. 20 new cases failed before the fix, and the rules version is now 2. An earlier `cd` isn't followed: a relative path is read from the Worktree's root.
 
 ## What wasn't tested
 
@@ -88,10 +95,11 @@ Its other two points are questions 2 and 3 above.
 - The rules find commands that name their work, not what a script, a package script or another language does. A Bash command can still read credentials. Some harmless commands are denied, such as `curl` to a local server. Protected branches are recognized only by their usual names.
 - A path with glob characters, such as `app/[id]/page.tsx`, is read as a glob, and can't be granted as a Sensitive Path.
 - On the dashboard, only requested paths can be chosen. An exact path inside a requested glob needs the CLI.
+- **After a secret rebuild, two Tasks can write the same granted path in parallel** (spec issue 59). Edits to different parts of a file can merge with no conflict. The integration checks run on the result, but may not catch a problem.
 - The Delivery Report and the PR don't list grants.
 
 The ADRs have the rest.
 
 ## Decisions and spec issues
 
-ADR-0102 to ADR-0104. New spec issues: **57**, a tool call rejected before its hook runs, and **58**, the Integration Task's Sensitive Paths.
+ADR-0102 to ADR-0104. ADR-0081 has the two answers about Scope Grants. New open spec issues: **57**, a tool call rejected before its hook runs; **58**, the Integration Task's Sensitive Paths; and **59**, secret rebuilds and overlaps.
