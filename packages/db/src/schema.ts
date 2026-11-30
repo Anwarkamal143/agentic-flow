@@ -3,6 +3,7 @@ import {
   type AnySQLiteColumn,
   integer,
   primaryKey,
+  real,
   sqliteTable,
   text,
   uniqueIndex,
@@ -135,6 +136,8 @@ export const jobs = sqliteTable(
     workflowSnapshotJson: text('workflow_snapshot_json').notNull(),
     configSnapshotJson: text('config_snapshot_json').notNull(),
     createdBy: text('created_by').notNull(),
+    /** The account change it waits on a human's resume after (ADR-0096); no Harness Run starts meanwhile. */
+    heldByAccountChange: text('held_by_account_change'),
     createdAt: text('created_at').notNull(),
     version: integer('version').notNull(),
     /** Replans used, against `maxReplans` (ARCHITECTURE §4.7). A Plan Edit is not one (ADR-0019). */
@@ -194,6 +197,11 @@ export const stageRuns = sqliteTable(
     blockerJson: text('blocker_json'),
     /** Why the Stage Run failed (`StageFailure`), when it did. */
     failureJson: text('failure_json'),
+    /**
+     * A proposal Stage Run that waits, or is about to: the Harness Run it starts next
+     * (`HarnessWaitState`, ADR-0093). Saved when one is interrupted, before it is queued again.
+     */
+    waitJson: text('wait_json'),
     startedAt: text('started_at'),
     finishedAt: text('finished_at'),
     version: integer('version').notNull(),
@@ -409,7 +417,13 @@ export const attempts = sqliteTable(
      * Recovery reads it (ADR-0012).
      */
     processJson: text('process_json'),
-    /** How the last developer Harness Run ended (`HarnessExit`), set on `verifying`, for a resumed verification. */
+    /**
+     * The Harness Run an Attempt in progress starts next (`HarnessWaitState`,
+     * ADR-0093), when it can't start yet or was interrupted. It then gives back its
+     * Lease and capacity tokens. Cleared when that Harness Run starts.
+     */
+    waitJson: text('wait_json'),
+    /** How the last developer Harness Run ended (`HarnessExit`), for a resumed verification. Set on `verifying`, or while still `running` when something outside its work ended it. */
     developerExitJson: text('developer_exit_json'),
     version: integer('version').notNull(),
   },
@@ -661,12 +675,12 @@ export const approvals = sqliteTable(
   'approvals',
   {
     id: text('id').primaryKey(),
-    /** Null only for an `issue_job` item (#112): it comes before the Job its decision creates. */
+    /** Null for an `issue_job` item (#112), which comes before its Job, and a Project's or account's `budget` item. */
     jobId: text('job_id').references(() => jobs.id),
     taskId: text('task_id').references(() => tasks.id),
     /** The Stage Run it holds, when it holds one (`plan_approval` for a plan). */
     stageRunId: text('stage_run_id').references(() => stageRuns.id),
-    /** `question | plan | spec_change | blocker | cleanup | merge | contract_job | issue_job`. */
+    /** `question | plan | spec_change | blocker | cleanup | merge | contract_job | issue_job | budget`. */
     kind: text('kind').notNull(),
     subjectRef: text('subject_ref').notNull(),
     question: text('question').notNull(),
@@ -924,3 +938,186 @@ export const githubState = sqliteTable('github_state', {
   pauseStatus: integer('pause_status'),
   updatedAt: text('updated_at').notNull(),
 });
+
+/**
+ * A Harness Account (ADR-0082, ADR-0092): one set of credentials a Harness
+ * runs under, known by its id and the operator's name for it. No credential,
+ * nor anything read from one, is stored. At most one is active.
+ */
+export const harnessAccounts = sqliteTable(
+  'harness_accounts',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    harnessId: text('harness_id').notNull(),
+    /** `subscription | api_key`; null when the Harness isn't billed. */
+    billing: text('billing'),
+    active: integer('active', { mode: 'boolean' }).notNull(),
+    /** Harness Runs at once; null: unlimited. */
+    maxConcurrentRuns: integer('max_concurrent_runs'),
+    /** The limit it met (`AccountPause`, ADR-0094), while it is paused. */
+    pauseJson: text('pause_json'),
+    /** Its Harness settings (`HarnessConfig`), as `config.json` last had them. No credential. */
+    harnessJson: text('harness_json'),
+    /** The active account only: how `config.json` differed at the last start (ADR-0096). */
+    configMismatch: text('config_mismatch'),
+    createdAt: text('created_at').notNull(),
+    version: integer('version').notNull(),
+  },
+  (t) => [
+    uniqueIndex('harness_accounts_active')
+      .on(t.active)
+      .where(sql`"active" = 1`),
+  ],
+);
+
+/**
+ * One Harness Run and its usage (ADR-0092): of an Attempt, or of a proposal
+ * Stage Run. Written before its process starts and ended once, so a recovery
+ * never adds its usage twice. Null token counts and costs are unknown.
+ */
+export const harnessRuns = sqliteTable(
+  'harness_runs',
+  {
+    id: text('id').primaryKey(),
+    accountId: text('account_id')
+      .notNull()
+      .references(() => harnessAccounts.id),
+    jobId: text('job_id')
+      .notNull()
+      .references(() => jobs.id),
+    /** Set for a proposal Stage's. */
+    stageRunId: text('stage_run_id').references(() => stageRuns.id),
+    /** Set, with `attempt_id`, for an Attempt's. */
+    taskId: text('task_id').references(() => tasks.id),
+    attemptId: text('attempt_id').references(() => attempts.id),
+    stageId: text('stage_id').notNull(),
+    role: text('role').notNull(),
+    n: integer('n').notNull(),
+    /** `running | uncertain | finished | lost` (`HarnessRunState`). */
+    state: text('state').notNull(),
+    /** Its process files, which show whether its process stopped. */
+    spool: text('spool').notNull(),
+    /** The Budget whose hard limit asked to stop it (ADR-0095), saved before it is stopped. */
+    stopRequestedBy: text('stop_requested_by'),
+    /** Its process group, once it started; null when it isn't a process. */
+    pid: integer('pid'),
+    startedAt: text('started_at').notNull(),
+    finishedAt: text('finished_at'),
+    exitJson: text('exit_json'),
+    usageTag: text('usage_tag').notNull().default('unknown'),
+    /** Cache reads and writes included. */
+    inputTokens: integer('input_tokens'),
+    outputTokens: integer('output_tokens'),
+    cacheReadTokens: integer('cache_read_tokens'),
+    cacheWriteTokens: integer('cache_write_tokens'),
+    costUsd: real('cost_usd'),
+    costTag: text('cost_tag').notNull().default('unknown'),
+  },
+  (t) => [
+    index('harness_runs_job').on(t.jobId),
+    index('harness_runs_account').on(t.accountId),
+    index('harness_runs_state').on(t.state),
+  ],
+);
+
+/**
+ * A Harness Run from before Harness Accounts (ADR-0092), listed once, by the
+ * upgrade, from its event. It has no `harness_runs` row, so its usage counts as
+ * unknown in Budgets. Nothing else is known or invented about it.
+ */
+export const unrecordedHarnessRuns = sqliteTable(
+  'unrecorded_harness_runs',
+  {
+    executionId: text('execution_id').primaryKey(),
+    /** The account made from the settings it ran under. */
+    accountId: text('account_id')
+      .notNull()
+      .references(() => harnessAccounts.id),
+    jobId: text('job_id')
+      .notNull()
+      .references(() => jobs.id),
+    startedAt: text('started_at').notNull(),
+  },
+  (t) => [index('unrecorded_harness_runs_job').on(t.jobId)],
+);
+
+/**
+ * A Budget (ADR-0095): the limits a human set on one unit for a Job, a Project
+ * or a Harness Account. Every limit is optional; null is off.
+ */
+export const budgets = sqliteTable(
+  'budgets',
+  {
+    id: text('id').primaryKey(),
+    /** `job | project | account` (`BudgetScope`). */
+    scope: text('scope').notNull(),
+    subjectId: text('subject_id').notNull(),
+    /** `tokens | usd` (`BudgetUnit`). */
+    unit: text('unit').notNull(),
+    warn: real('warn'),
+    soft: real('soft'),
+    hard: real('hard'),
+    cancelOnHard: integer('cancel_on_hard', { mode: 'boolean' }).notNull(),
+    version: integer('version').notNull(),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (t) => [uniqueIndex('budgets_subject').on(t.scope, t.subjectId, t.unit)],
+);
+
+/**
+ * What happened in one period of a Budget (`job`, or a month such as
+ * `2026-11`): what a human authorized, and its one warning. What it used is
+ * read from `harness_runs`.
+ */
+export const budgetPeriods = sqliteTable(
+  'budget_periods',
+  {
+    budgetId: text('budget_id')
+      .notNull()
+      .references(() => budgets.id),
+    period: text('period').notNull(),
+    /** Added to the soft and hard limits. */
+    added: real('added').notNull(),
+    /** How many Harness Runs with unknown usage a human accepted. */
+    acceptedUnknownRuns: integer('accepted_unknown_runs').notNull(),
+    /** A human accepted going on with a limit that can't be enforced. */
+    acceptedUnenforceable: integer('accepted_unenforceable', { mode: 'boolean' }).notNull(),
+    warnedAt: text('warned_at'),
+  },
+  (t) => [primaryKey({ columns: [t.budgetId, t.period] })],
+);
+
+/**
+ * A change of the Harness Account (ADR-0096): confirmed by a human, then
+ * withdrawn, or made `active` at a start. At most one is pending.
+ */
+export const accountChanges = sqliteTable(
+  'account_changes',
+  {
+    id: text('id').primaryKey(),
+    /** `pending | withdrawn | active`. */
+    state: text('state').notNull(),
+    fromAccountId: text('from_account_id')
+      .notNull()
+      .references(() => harnessAccounts.id),
+    /** Null until it is active, for a new account. */
+    toAccountId: text('to_account_id').references(() => harnessAccounts.id),
+    toName: text('to_name').notNull(),
+    /** The Harness settings it changes to (`HarnessConfig`). No credential. */
+    harnessJson: text('harness_json').notNull(),
+    confirmedBy: text('confirmed_by').notNull(),
+    confirmedAt: text('confirmed_at').notNull(),
+    endedAt: text('ended_at'),
+    /** Why the last start didn't apply it. */
+    failedCheck: text('failed_check'),
+    /** `config.json` has its settings, or a human changed it since. Finished at the next start after a crash. */
+    configWritten: integer('config_written', { mode: 'boolean' }).notNull(),
+  },
+  (t) => [
+    uniqueIndex('account_changes_pending')
+      .on(t.state)
+      .where(sql`"state" = 'pending'`),
+  ],
+);

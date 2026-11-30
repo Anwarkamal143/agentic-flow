@@ -440,6 +440,22 @@ function ItemActions({ item, returnTo }: { item: Approval; returnTo: string }) {
             />
           </div>
         )}
+        {item.kind === 'budget' && (
+          <div>
+            <label htmlFor={`amount-${item.id}`} className="block text-xs text-muted-foreground">
+              Amount to add, in tokens or dollars (used by “
+              {item.options.find((o) => o.id === 'authorize')?.label}”)
+            </label>
+            <input
+              id={`amount-${item.id}`}
+              type="number"
+              name="amount"
+              min={0}
+              step="any"
+              className="block w-40 rounded-md border bg-background p-2 text-sm"
+            />
+          </div>
+        )}
         <div className="flex flex-wrap gap-2">
           {item.options.map((o) => (
             <button

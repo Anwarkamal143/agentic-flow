@@ -23,6 +23,7 @@ import {
   PriceTableSchema,
   TokenReferenceTextSchema,
   tokenReferenceOf,
+  type AccountSettings,
   type TokenReference,
 } from '@factory/domain';
 import { z } from 'zod';
@@ -115,6 +116,14 @@ export const HarnessConfigSchema = z.discriminatedUnion('id', [
 ]);
 export type HarnessConfig = z.infer<typeof HarnessConfigSchema>;
 
+/** The settings that say which Harness Account Harness Runs use (ADR-0092). */
+export function accountSettings(harness: HarnessConfig): AccountSettings {
+  return {
+    harnessId: harness.id,
+    billing: harness.id === 'claude-code' ? harness.billing : null,
+  };
+}
+
 export const FactoryConfigSchema = z.object({
   version: z.literal(1),
   workspaceRoot: z.string().min(1),
@@ -204,6 +213,19 @@ export function writeConfig(home: FactoryHome, config: FactoryConfig): void {
       mode: 0o600,
     },
   );
+}
+
+/**
+ * Replaces only `config.json`'s Harness settings (an account change, ADR-0096);
+ * everything else in it stays as it is. Renamed into place, so a crash leaves
+ * the old file or the new one.
+ */
+export function writeHarnessConfig(home: FactoryHome, harness: HarnessConfig): void {
+  const config = JSON.parse(readFileSync(home.configPath, 'utf8')) as Record<string, unknown>;
+  const next = `${home.configPath}.new`;
+  const content = { ...config, harness: HarnessConfigSchema.parse(harness) };
+  writeFileSync(next, JSON.stringify(content, null, 2) + '\n', { mode: 0o600 });
+  renameSync(next, home.configPath);
 }
 
 // ---- token ----------------------------------------------------------------

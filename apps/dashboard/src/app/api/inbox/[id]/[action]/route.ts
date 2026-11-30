@@ -60,15 +60,23 @@ const FORMS = {
         .string()
         .regex(/^\d{0,3}$/)
         .optional(),
+      /** A Budget's authorized amount; the runtime checks it (ADR-0095). */
+      amount: z
+        .string()
+        .regex(/^(\d{1,16}(\.\d{1,6})?)?$/)
+        .optional(),
       /** A rebuild's heads, as JSON, exactly as the page showed them (ADR-0089). */
       heads: z.string().max(100_000).transform(parseHeads).pipe(RebuildHeadsSchema).optional(),
     })
     // The grant field is on the whole form, so it is sent only with the grant option.
-    // So are the heads, with the rebuild option.
-    .transform(({ grant, heads, ...rest }) => ({
+    // So are the amount, with authorize, and the heads, with the rebuild option.
+    .transform(({ grant, amount, heads, ...rest }) => ({
       ...rest,
       ...(rest.option === 'grant' && grant !== undefined && grant !== ''
         ? { grant: Number(grant) }
+        : {}),
+      ...(rest.option === 'authorize' && amount !== undefined && amount !== ''
+        ? { amount: Number(amount) }
         : {}),
       ...(rest.option === 'rebuild' && heads !== undefined ? { heads } : {}),
     })),

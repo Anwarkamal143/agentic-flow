@@ -1,0 +1,1 @@
+ALTER TABLE `harness_accounts` ADD `pause_json` text;

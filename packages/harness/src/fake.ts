@@ -17,6 +17,8 @@
  *       - output: { … }
  *       - exitCode: 2                                        # a crashing Run
  *         delayMs: 100                                       # before it ends
+ *         usage: { inputTokens: 10, outputTokens: 2 }        # any response; not given: unknown
+ *         limit: { kind: usage_window, resetAt: null }       # any response: a structured limit ends the Run
  *   tasks:                                                   # developer Harness Runs, by Task key
  *     add-sum:
  *       - steps:                                             # in the Worktree, in order
@@ -48,7 +50,12 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { StageIdSchema } from '@factory/domain';
+import {
+  CostTagSchema,
+  HarnessLimitSchema,
+  StageIdSchema,
+  type HarnessLimit,
+} from '@factory/domain';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import type {
@@ -60,8 +67,21 @@ import type {
   HarnessReattachInput,
   HarnessRun,
   HarnessStartInput,
+  HarnessUsage,
 } from './index.js';
 import { attachGuarded, spawnGuarded, type GuardedProcess } from './guardrail.js';
+
+/** What the Run reports using. A count not given is unknown. */
+const FakeUsageSchema = z
+  .object({
+    inputTokens: z.number().int().min(0).nullable().default(null),
+    outputTokens: z.number().int().min(0).nullable().default(null),
+    cacheReadTokens: z.number().int().min(0).nullable().default(null),
+    cacheWriteTokens: z.number().int().min(0).nullable().default(null),
+    costUsd: z.number().min(0).nullable().default(null),
+    costTag: CostTagSchema.default('unknown'),
+  })
+  .strict();
 
 const FakeResponseSchema = z
   .object({
@@ -71,6 +91,9 @@ const FakeResponseSchema = z
     raw: z.string().optional(),
     exitCode: z.number().int().min(0).max(255).default(0),
     delayMs: z.number().int().min(0).max(600_000).default(0),
+    usage: FakeUsageSchema.optional(),
+    /** A structured limit that ends the Run, which then fails. */
+    limit: HarnessLimitSchema.optional(),
   })
   .strict()
   .refine((r) => r.output === undefined || r.raw === undefined, {
@@ -94,6 +117,9 @@ const FakeTaskResponseSchema = z
     resultRaw: z.string().optional(),
     exitCode: z.number().int().min(0).max(255).default(0),
     delayMs: z.number().int().min(0).max(600_000).default(0),
+    usage: FakeUsageSchema.optional(),
+    /** A structured limit that ends the Run, which then fails. */
+    limit: HarnessLimitSchema.optional(),
   })
   .strict()
   .refine((r) => r.result === undefined || r.resultRaw === undefined, {
@@ -110,6 +136,9 @@ const FakeReviewResponseSchema = z
     raw: z.string().optional(),
     exitCode: z.number().int().min(0).max(255).default(0),
     delayMs: z.number().int().min(0).max(600_000).default(0),
+    usage: FakeUsageSchema.optional(),
+    /** A structured limit that ends the Run, which then fails. */
+    limit: HarnessLimitSchema.optional(),
   })
   .strict()
   .refine((r) => r.output === undefined || r.raw === undefined, {
@@ -276,6 +305,7 @@ export class FakeHarness implements AgentHarness {
                 )
               : '',
         }),
+        response,
         (exit, processOutput) =>
           exit.kind === 'exited' && exit.code === 0 && response !== undefined
             ? output
@@ -293,6 +323,7 @@ export class FakeHarness implements AgentHarness {
             ? exhausted(`${FAKE_SCRIPT_EXHAUSTED} #${String(n)} for task ${taskKey}\n`)
             : '',
       }),
+      response,
       (_exit, processOutput) => processOutput,
     );
   }
@@ -335,9 +366,9 @@ function scriptedRun(
   );
 
   const result: Promise<HarnessRawResult> = ended.then((exit) => ({
-    exit,
+    exit: withLimit(exit, response?.limit),
     output: exit.kind === 'exited' ? output : '',
-    usage: { tag: 'unknown', inputTokens: null, outputTokens: null, costUsd: null },
+    usage: usageOf(exit, response?.usage),
     durationMs: Date.now() - started,
   }));
 
@@ -379,11 +410,32 @@ function newSessionRef(): string {
   return `fake-session_${randomBytes(8).toString('hex')}`;
 }
 
+/** A Run that ended by itself with a scripted limit failed on it. */
+function withLimit(exit: HarnessExit, limit: HarnessLimit | undefined): HarnessExit {
+  return exit.kind !== 'exited' || limit === undefined
+    ? exit
+    : { ...exit, code: exit.code === 0 ? 1 : exit.code, reason: 'a scripted limit', limit };
+}
+
+/** The scripted usage; a Run that was stopped reports none, like a real Harness. */
+function usageOf(
+  exit: HarnessExit,
+  usage: z.infer<typeof FakeUsageSchema> | undefined,
+): HarnessUsage {
+  return exit.kind !== 'exited' || usage === undefined
+    ? { tag: 'unknown', inputTokens: null, outputTokens: null, costUsd: null }
+    : {
+        tag: usage.inputTokens === null || usage.outputTokens === null ? 'unknown' : 'actual',
+        ...usage,
+      };
+}
+
 /** A Task's Run, from its guarded process. */
 function guardedRun(
   token: RunToken,
   wallClockMs: number,
   proc: GuardedProcess,
+  reported: Pick<FakeTaskResponse, 'usage' | 'limit'> | undefined,
   outputOf: (exit: HarnessExit, processOutput: string) => string,
 ): HarnessRun {
   const result: Promise<HarnessRawResult> = proc.exit.then((e) => {
@@ -393,9 +445,9 @@ function guardedRun(
         ? { kind: 'timed_out', afterMs: wallClockMs }
         : { kind: 'exited', code: e.code ?? 128 };
     return {
-      exit,
+      exit: withLimit(exit, reported?.limit),
       output: outputOf(exit, e.output),
-      usage: { tag: 'unknown', inputTokens: null, outputTokens: null, costUsd: null },
+      usage: usageOf(exit, reported?.usage),
       durationMs: e.durationMs,
     };
   });

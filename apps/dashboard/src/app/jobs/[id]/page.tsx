@@ -4,6 +4,7 @@ import {
   AcceptanceCriteria,
   JobOverview,
   PullRequests,
+  HarnessRunUsage,
   SecretScans,
   StageRuns,
   Tasks,
@@ -11,11 +12,16 @@ import {
 import { EffectiveConfigCard } from '@/components/effective-config';
 import { JobTimeline } from '@/components/live';
 import { PlanViewCard } from '@/components/plan-view';
-import { GitHubPauseNotice, RuntimeUnavailableNotice } from '@/components/states';
+import {
+  AccountPauseNotice,
+  GitHubPauseNotice,
+  RuntimeUnavailableNotice,
+} from '@/components/states';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import type { GitHubState, PlanView } from '@factory/domain';
+import type { GitHubState, HarnessAccount, PlanView } from '@factory/domain';
 import {
   githubState,
+  harnessAccounts,
   jobDetail,
   planView,
   RuntimeApiError,
@@ -29,24 +35,28 @@ export default async function JobPage({ params }: { params: Promise<{ id: string
   let detail: JobDetail;
   let plan: PlanView | null;
   let github: GitHubState;
+  let accounts: HarnessAccount[];
   try {
     detail = await jobDetail(id);
-    [plan, github] = await Promise.all([planView(id), githubState()]);
+    [plan, github, accounts] = await Promise.all([planView(id), githubState(), harnessAccounts()]);
   } catch (err) {
     if (err instanceof RuntimeApiError && err.status === 404) notFound();
     if (err instanceof RuntimeUnavailable)
       return <RuntimeUnavailableNotice message={err.message} />;
     throw err;
   }
-  const { job, criteria, tasks, attempts, reviews, pullRequests, secretScans, events } = detail;
+  const { job, criteria, tasks, attempts, reviews, pullRequests, secretScans, usage, events } =
+    detail;
 
   return (
     <div className="space-y-6">
+      <AccountPauseNotice accounts={accounts} />
       <GitHubPauseNotice github={github} />
       <JobOverview job={job} />
       <StageRuns job={job} />
       <PullRequests pullRequests={pullRequests} />
       <SecretScans scans={secretScans} />
+      <HarnessRunUsage usage={usage} />
       <AcceptanceCriteria criteria={criteria} />
       <EffectiveConfigCard
         config={job.effectiveConfig}

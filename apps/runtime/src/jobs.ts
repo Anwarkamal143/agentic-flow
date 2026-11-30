@@ -37,6 +37,7 @@ import {
   WorkflowSnapshotSchema,
   type AcceptanceCriterion,
   type CancelJobInput,
+  type ResumeJobInput,
   type CreateJobInput,
   type RequestReplanInput,
   type Job,
@@ -52,6 +53,7 @@ import {
 import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import { pullRequestsOf } from './pull-request.js';
 import { changeJob, changeJobIn, readJobState, stepTask, type JobState } from './engine.js';
+import { recordAudit } from './audit.js';
 import { ApiFailure } from './errors.js';
 import { attemptFindings } from './findings.js';
 import type { ArtifactStore } from './artifacts.js';
@@ -311,6 +313,33 @@ export class JobService {
       cancelOpenItems(tx, id, OPERATOR);
       openCleanupItem(tx, id, OPERATOR);
     });
+    this.onCommit();
+    return this.get(id);
+  }
+
+  /** A human lets a Job held by an account change use the new account (ADR-0096). */
+  resume(id: string, input: ResumeJobInput, actor: string): Job {
+    changeJob(
+      this.db,
+      { jobId: id, expectedVersion: input.expectedVersion, actor },
+      (tx, { job }) => {
+        const change = job.heldByAccountChange;
+        if (change === null) throw new ApiFailure(409, 'job_not_held', `Job ${id} is not held`);
+        tx.update(schema.jobs)
+          .set({ heldByAccountChange: null })
+          .where(eq(schema.jobs.id, id))
+          .run();
+        const auditId = recordAudit(tx, {
+          ...{ actor, action: 'job.resumed', target: `job:${id}`, jobId: id },
+          ...{ before: { heldByAccountChange: change }, after: { heldByAccountChange: null } },
+          correlationId: change,
+        });
+        appendEvent(tx, {
+          ...{ entityKind: 'job', entityId: id, jobId: id },
+          ...{ type: 'job.resumed', actor, payload: { auditId, accountChangeId: change } },
+        });
+      },
+    );
     this.onCommit();
     return this.get(id);
   }

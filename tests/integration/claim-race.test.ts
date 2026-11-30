@@ -321,7 +321,152 @@ describe('two dispatchers racing for ready Tasks', () => {
     expect(proposalRounds).toBeGreaterThan(0);
     expect(taskRounds).toBeGreaterThan(0);
   });
+
+  it(`never lets an account exceed its limit, Tasks and proposal Stages racing, ${String(ROUNDS)} rounds`, async () => {
+    const accountId = 'hac_race';
+    const limit = 3;
+    handle.db
+      .insert(schema.harnessAccounts)
+      .values({
+        id: accountId,
+        name: 'race',
+        harnessId: 'fake',
+        billing: null,
+        active: true,
+        maxConcurrentRuns: limit,
+        createdAt: new Date().toISOString(),
+        version: 1,
+      })
+      .run();
+    const { seedRun, removeRun } = openRunOf(accountId);
+    let proposalRounds = 0;
+    let taskRounds = 0;
+    for (let round = 4 * ROUNDS; round < 5 * ROUNDS; round++) {
+      // Three Tasks and three proposal Stages want the two places one running Harness Run leaves.
+      const { jobId, taskIds } = seedReadyJob(handle, round, 3, { perRepository: 16, perJob: 16 });
+      const proposals = [0, 1, 2].map((tag) =>
+        seedProposalJob(handle, round, tag, { projectId, repositoryId }),
+      );
+      seedRun(jobId);
+      const { claims, proposalClaims } = await raceAll(round, 16);
+
+      expect(claims.length + proposalClaims.length).toBe(limit - 1);
+      const reserved = handle.db
+        .select()
+        .from(schema.leases)
+        .where(eq(schema.leases.resourceKind, CAPACITY_RESOURCE.account))
+        .all();
+      expect(reserved).toHaveLength(limit - 1);
+      if (proposalClaims.length > 0) proposalRounds++;
+      if (claims.length > 0) taskRounds++;
+
+      releaseAll(claims);
+      expect(
+        handle.db
+          .select()
+          .from(schema.leases)
+          .where(eq(schema.leases.resourceKind, CAPACITY_RESOURCE.account))
+          .all(),
+        'a Task gives its place back with its claim',
+      ).toHaveLength(proposalClaims.length);
+      finishProposals(proposalClaims);
+      handle.db
+        .delete(schema.leases)
+        .where(eq(schema.leases.resourceKind, CAPACITY_RESOURCE.account))
+        .run();
+      removeRun();
+      handle.db
+        .update(schema.tasks)
+        .set({ state: 'cancelled' })
+        .where(and(inArray(schema.tasks.id, taskIds), eq(schema.tasks.state, 'ready')))
+        .run();
+      handle.db
+        .update(schema.stageRuns)
+        .set({ state: 'cancelled' })
+        .where(
+          and(
+            inArray(
+              schema.stageRuns.id,
+              proposals.map((j) => j.stageRunId),
+            ),
+            eq(schema.stageRuns.state, 'queued'),
+          ),
+        )
+        .run();
+    }
+    expect(proposalRounds).toBeGreaterThan(0);
+    expect(taskRounds).toBeGreaterThan(0);
+  });
+
+  it(`tries exactly one Harness Run after an estimated wait, both claim paths racing, ${String(ROUNDS)} rounds`, async () => {
+    const past = new Date(Date.now() - 60_000).toISOString();
+    const pause = {
+      ...{ kind: 'usage_window', since: past, until: past },
+      ...{ estimated: true, failedTries: 0, triedRunId: null },
+    };
+    handle.db
+      .update(schema.harnessAccounts)
+      .set({ maxConcurrentRuns: null, pauseJson: JSON.stringify(pause) })
+      .run();
+    let proposalRounds = 0;
+    let taskRounds = 0;
+    for (let round = 5 * ROUNDS; round < 6 * ROUNDS; round++) {
+      const { taskIds } = seedReadyJob(handle, round, 2, { perRepository: 16, perJob: 16 });
+      const proposals = [0, 1].map((tag) =>
+        seedProposalJob(handle, round, tag, { projectId, repositoryId }),
+      );
+      const { claims, proposalClaims } = await raceAll(round, 16);
+      expect(claims.length + proposalClaims.length).toBe(1);
+      if (proposalClaims.length > 0) proposalRounds++;
+      if (claims.length > 0) taskRounds++;
+
+      releaseAll(claims);
+      finishProposals(proposalClaims);
+      handle.db
+        .delete(schema.leases)
+        .where(eq(schema.leases.resourceKind, CAPACITY_RESOURCE.account))
+        .run();
+      handle.db
+        .update(schema.tasks)
+        .set({ state: 'cancelled' })
+        .where(and(inArray(schema.tasks.id, taskIds), eq(schema.tasks.state, 'ready')))
+        .run();
+      handle.db
+        .update(schema.stageRuns)
+        .set({ state: 'cancelled' })
+        .where(
+          and(
+            inArray(
+              schema.stageRuns.id,
+              proposals.map((j) => j.stageRunId),
+            ),
+            eq(schema.stageRuns.state, 'queued'),
+          ),
+        )
+        .run();
+    }
+    expect(proposalRounds + taskRounds).toBe(ROUNDS);
+  });
 });
+
+/** A Harness Run of the account that is already running, seeded for each round. */
+function openRunOf(accountId: string) {
+  const id = 'hr_race';
+  return {
+    seedRun: (jobId: string) => {
+      handle.db
+        .insert(schema.harnessRuns)
+        .values({
+          ...{ id, accountId, jobId, stageId: 'triage', role: 'triager', n: 1 },
+          ...{ state: 'running', spool: join(dir, 'none'), startedAt: new Date().toISOString() },
+        })
+        .run();
+    },
+    removeRun: () => {
+      handle.db.delete(schema.harnessRuns).where(eq(schema.harnessRuns.id, id)).run();
+    },
+  };
+}
 
 /** Every held Project slot, as `<resource-id>@<lease-id>`, sorted. */
 function projectSlots(): string[] {
@@ -499,6 +644,7 @@ function seedProposalJob(
   h: DatabaseHandle,
   round: number,
   tag: number,
+  at: { projectId: string; repositoryId: string } = limited,
 ): { jobId: string; stageRunId: string } {
   const suffix = `${String(round)}_p${String(tag)}`;
   const { jobId } = seedJob(h, {
@@ -506,7 +652,7 @@ function seedProposalJob(
     queued: 'triage',
     taskCount: 0,
     concurrency: { perRepository: 16, perJob: 2 },
-    ...limited,
+    ...at,
   });
   const triageAt = FEATURE_RECIPE.stages.findIndex((s) => s.id === 'triage');
   return { jobId, stageRunId: `stg_race_${suffix}_${String(triageAt)}` };

@@ -20,6 +20,11 @@ export const CAPACITY_RESOURCE = {
    * a claim, while it has work in flight, under the lease id `projectSlotLeaseId`.
    */
   project: 'capacity.project',
+  /**
+   * A place in the active Harness Account, `<account-id>:<place>` (ADR-0093):
+   * reserved by a claim that will start a Harness Run, until that run starts.
+   */
+  account: 'capacity.account',
 } as const;
 
 /** The lease id of the Project slot a Job holds while it has work in flight. */
@@ -88,4 +93,13 @@ export function claimCapacity(input: {
     tokens.push({ resourceKind: scope.kind, resourceId: `${scope.prefix}${String(slot)}` });
   }
   return { kind: 'granted', tokens };
+}
+
+/** Whether an account has room for one more Harness Run. `limit` `null`: unlimited. Pure. */
+export function accountRoom(input: {
+  limit: number | null;
+  inUse: number;
+}): { kind: 'free' } | { kind: 'full'; inUse: number; limit: number } {
+  const { limit, inUse } = input;
+  return limit === null || inUse < limit ? { kind: 'free' } : { kind: 'full', inUse, limit };
 }

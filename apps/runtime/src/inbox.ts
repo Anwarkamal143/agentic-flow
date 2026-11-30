@@ -69,6 +69,8 @@ import {
   type AnyApprovalRow,
   type ApprovalRow,
 } from './inbox-items.js';
+import { budgetProject, decideBudget } from './budgets.js';
+import type { Clock } from './clock.js';
 import { startContractJob, type CreateJobIn } from './contract-job.js';
 import { decideIssueJob, intakeOfItem } from './issue-intake.js';
 import { latestArtifact, openPlanItem, queueNextStage, startReplan } from './plan-approval.js';
@@ -111,6 +113,8 @@ export class InboxService {
     private readonly createJob: CreateJobIn,
     /** The secret-scan Gate, for a Blocker Approval's `rebuild` (ADR-0089). */
     scan: SecretScanDeps,
+    /** The clock of Budget periods (ADR-0091). */
+    private readonly clock: Clock,
   ) {
     this.decisions = new ItemDecisions(db, artifacts, onCommit, cancelJob);
     this.blockers = new BlockerDecisions(this.decisions, github, scan);
@@ -166,6 +170,19 @@ export class InboxService {
     if (kind !== 'blocker' && input.grant !== undefined) {
       throw new ApiFailure(400, 'invalid_grant', `a ${kind} item takes no grant size`);
     }
+    if (kind !== 'budget' && input.amount !== undefined) {
+      throw new ApiFailure(400, 'invalid_amount', `a ${kind} item takes no amount`);
+    }
+    if (kind === 'budget') {
+      this.db.transaction(
+        (tx) => {
+          decideBudget(tx, requireAnyItem(tx, id), input, { actor, now: this.clock.now() });
+        },
+        { behavior: 'immediate' },
+      );
+      this.onCommit();
+      return this.get(id);
+    }
     if (kind === 'issue_job') return this.decideIssueJob(item, input, actor);
     return this.deciders[kind](jobBound(item), input, actor);
   }
@@ -199,8 +216,10 @@ export class InboxService {
     return this.get(item.id);
   }
 
-  /** How each kind of item of a Job is decided (`issue_job` has no Job yet: `decideIssueJob`). */
-  private readonly deciders: Readonly<Record<Exclude<ApprovalKind, 'issue_job'>, Decider>> = {
+  /** How each kind of item of a Job is decided (`issue_job` and `budget` need none: see `decide`). */
+  private readonly deciders: Readonly<
+    Record<Exclude<ApprovalKind, 'issue_job' | 'budget'>, Decider>
+  > = {
     blocker: async (item, input, actor) => {
       await this.blockers.decide(item, input, actor);
       return this.get(item.id);
@@ -701,7 +720,7 @@ export class InboxService {
       id: row.id,
       jobId: row.jobId,
       jobTitle: job?.title ?? null,
-      projectId: job?.projectId ?? intake?.projectId ?? '',
+      projectId: job?.projectId ?? intake?.projectId ?? budgetProject(this.db, row) ?? '',
       repositoryId: link?.repositoryId ?? intake?.repositoryId ?? '',
       taskId: row.taskId,
       stageId: stage?.stageId ?? null,

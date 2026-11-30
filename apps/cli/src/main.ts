@@ -1,7 +1,15 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
 import { MergePolicySchema } from '@factory/domain';
+import {
+  accountChange,
+  accountList,
+  accountResume,
+  accountSet,
+  accountWithdraw,
+} from './commands/account.js';
 import { activity, DEFAULT_TAIL_LINES } from './commands/activity.js';
+import { budgetList, budgetSet } from './commands/budget.js';
 import { configExport, configImport, configSet, configShow } from './commands/config.js';
 import { doctor } from './commands/doctor.js';
 import {
@@ -19,6 +27,7 @@ import {
   jobCreateFromIssue,
   jobList,
   jobReplan,
+  jobResume,
   jobShow,
 } from './commands/job.js';
 import { logs } from './commands/logs.js';
@@ -35,6 +44,27 @@ Commands:
   status [--json]                 Report whether the runtime is running
   stop                            Stop the runtime cleanly
   doctor [--json]                 Check tools and credential presence (via the runtime)
+  account list [--json]           Show each Harness Account and what it used
+  account set <account> <key> <value> [--expect-version <n>]
+                                  Change one Harness Account setting: name, or
+                                  maxConcurrentRuns (1-64, or unlimited)
+  account resume <account> [--expect-version <n>]
+                                  End an account's pause, once what caused it is fixed
+  account change (--to <account> | --new <name> [--billing subscription|api_key])
+                 [--from-config] [--confirm <preview>] [--json]
+                                  Preview a change of account: both accounts, the
+                                  unfinished Jobs, the Budgets and the limits; --confirm
+                                  records it, and the next restart applies it.
+                                  --from-config confirms a hand edit of config.json
+  account withdraw                Withdraw the pending change
+  budget list [--json]            Show each Budget, what its period used and its limits
+  budget set <job|project|account> <id|name> <tokens|usd> [--warn <n|off>]
+             [--soft <n|off>] [--hard <n|off>] [--cancel-on-hard true|false]
+             [--expect-version <n>]
+                                  Set a Budget's limits (audited, off by default); a
+                                  limit already reached is raised only through its
+                                  Inbox Item; Project and account Budgets start again
+                                  each month (timezone: budgets.timezone)
   config show [--json]            Show the Factory Level (factory-wide configuration):
                                   its version, each key's value and source
   config set <key> <value> [--expect-version <n>]
@@ -99,6 +129,7 @@ Commands:
   job show <id> [--json]          Show a Job: status, Stages, Workflow Snapshot, config
   job cancel <id> [--reason <text>]
                                   Cancel a Job, stopping its running work
+  job resume <id>                 Let a Job go on after the Harness Account changed
   job replan <id> --feedback <text>
                                   Ask for a Replan during execution: nothing new is
                                   dispatched, planning starts once no Attempt is in
@@ -117,6 +148,7 @@ Commands:
   inbox [--all] [--json]          List open Inbox Items (--all: every item, deferred too)
   inbox show <id> [--json]        Show an Inbox Item, its version and options
   inbox decide <id> <option> --expect-version <n> [--subject <ref>] [--comment <text>] [--grant <n>]
+               [--amount <n>]   (a Budget's authorize only: how many more tokens or dollars)
                [--head <task>=<sha|none>]...   (rebuild only: every head 'inbox show' lists)
                                   Decide an item (a stale version or subject is refused)
   inbox answer <id> (--answer [<q>=]<text>... | --file <answers.json>) [--expect-version <n>]
@@ -203,6 +235,10 @@ async function main(argv: string[]): Promise<number> {
         yes: values.yes === true,
       });
     }
+    case 'account':
+      return account(rest);
+    case 'budget':
+      return budget(rest);
     case 'config':
       return config(rest);
     case 'project':
@@ -248,6 +284,75 @@ async function main(argv: string[]): Promise<number> {
       process.stderr.write(`factory: unknown command '${command}'\n\n${USAGE}`);
       return 2;
   }
+}
+
+function budget(args: string[]): Promise<number> {
+  const [sub, ...rest] = args;
+  const { values, positionals } = parseArgs({
+    args: rest,
+    allowPositionals: true,
+    options: {
+      json: { type: 'boolean' },
+      warn: { type: 'string' },
+      soft: { type: 'string' },
+      hard: { type: 'string' },
+      'cancel-on-hard': { type: 'string' },
+      'expect-version': { type: 'string' },
+    },
+  });
+  if (sub === 'list' && positionals.length === 0) return budgetList({ json: values.json === true });
+  if (sub === 'set' && positionals.length === 3) return budgetSet(positionals, values);
+  process.stderr.write(`factory: usage: budget list | budget set …\n\n${USAGE}`);
+  return Promise.resolve(2);
+}
+
+function account(args: string[]): Promise<number> {
+  const [sub, ...rest] = args;
+  const { values, positionals } = parseArgs({
+    args: rest,
+    allowPositionals: true,
+    options: {
+      json: { type: 'boolean' },
+      'expect-version': { type: 'string' },
+      to: { type: 'string' },
+      new: { type: 'string' },
+      billing: { type: 'string' },
+      'from-config': { type: 'boolean' },
+      confirm: { type: 'string' },
+    },
+  });
+  if (sub === 'change' && positionals.length === 0) return accountChange(values);
+  if (sub === 'withdraw' && positionals.length === 0) return accountWithdraw();
+  if (sub === 'list' && positionals.length === 0)
+    return accountList({ json: values.json === true });
+  const [id, key, value] = positionals;
+  const version = values['expect-version'];
+  if (
+    sub === 'set' &&
+    positionals.length === 3 &&
+    id !== undefined &&
+    key !== undefined &&
+    value !== undefined &&
+    (version === undefined || /^[1-9]\d*$/.test(version))
+  ) {
+    return accountSet(id, {
+      key,
+      value,
+      ...(version === undefined ? {} : { expectVersion: Number(version) }),
+    });
+  }
+  if (
+    sub === 'resume' &&
+    positionals.length === 1 &&
+    id !== undefined &&
+    (version === undefined || /^[1-9]\d*$/.test(version))
+  ) {
+    return accountResume(id, version === undefined ? undefined : Number(version));
+  }
+  process.stderr.write(
+    `factory: usage: account list | account set <account> <key> <value> | account resume <account> | account change … | account withdraw\n\n${USAGE}`,
+  );
+  return Promise.resolve(2);
 }
 
 function config(argv: string[]): Promise<number> | number {
@@ -492,6 +597,7 @@ function job(argv: string[]): Promise<number> | number {
       return jobReplan(id, { feedback: values.feedback });
     }
     case 'show':
+    case 'resume':
     case 'cancel': {
       const { values, positionals } = parseArgs({
         args,
@@ -503,6 +609,7 @@ function job(argv: string[]): Promise<number> | number {
         process.stderr.write(`factory: job ${sub} takes exactly one Job id\n\n${USAGE}`);
         return 2;
       }
+      if (sub === 'resume') return jobResume(id);
       return sub === 'show'
         ? jobShow(id, { json: values.json === true })
         : jobCancel(id, { reason: values.reason });
@@ -562,6 +669,7 @@ function inbox(argv: string[]): Promise<number> | number {
       subject: { type: 'string' },
       comment: { type: 'string' },
       grant: { type: 'string' },
+      amount: { type: 'string' },
       head: { type: 'string', multiple: true },
       answer: { type: 'string', multiple: true },
       file: { type: 'string' },
@@ -636,6 +744,7 @@ function inbox(argv: string[]): Promise<number> | number {
         subject: values.subject,
         comment: values.comment,
         grant,
+        amount: values.amount === undefined ? undefined : Number(values.amount),
       });
     }
     default:

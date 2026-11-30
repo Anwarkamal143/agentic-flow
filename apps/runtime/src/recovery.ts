@@ -14,31 +14,49 @@
  */
 import { existsSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { schema, type FactoryDb } from '@factory/db';
+import { appendEvent, schema, type FactoryDb } from '@factory/db';
 import {
   AttemptStateSchema,
   decideRecovery,
   type Blocker,
+  type HarnessExit,
   type RecoveredProcess,
   type RecoveredWorktree,
 } from '@factory/domain';
 import { resolveCommit, uncommittedPaths } from '@factory/git';
 import { attachGuarded, inspectSpool } from '@factory/harness';
 import { and, eq, inArray } from 'drizzle-orm';
-import { takeOverClaim } from './claim.js';
+import { takeOverClaim, taskLeaseId } from './claim.js';
 import { changeJob, stepAttempt, stepTask, stepWorktree } from './engine.js';
 import { leaseExpiry, parseProcess, settleExecution, type Resumption } from './execution.js';
+import { openRuns } from './harness-accounts.js';
+import { parseWait, releaseAllPlaces } from './harness-admission.js';
+import { processStopped, type HarnessRuns } from './harness-runs.js';
 import { latestStageRunOfTask } from './task-stage.js';
 import { releaseAttemptTokens, requireWorktree } from './worktree.js';
 
 const ACTOR = 'system:recovery';
 const IN_PROGRESS = ['running', 'verifying', 'in_review'];
 
+const UNCONFIRMED = {
+  kind: 'blocked',
+  quarantine: false,
+  blocker: {
+    kind: 'recovery',
+    reason: 'recovery_uncertain',
+    detail:
+      'after the runtime stopped, nothing proves that the Harness process stopped (its spool has no readable pid)',
+    requiredAction:
+      'check whether the process is still running before the Task goes on; the factory never starts a second one beside it',
+  },
+} as const satisfies ReturnType<typeof decideRecovery>;
+
 export interface RecoveryOptions {
   db: FactoryDb;
   /** The new runtime's lease holder; it takes over the leases of what it carries on with. */
   holder: string;
   spoolRoot: string;
+  harnessRuns: HarnessRuns;
   onCommit: () => void;
   log: (message: string) => void;
 }
@@ -47,6 +65,7 @@ export interface RecoveryOptions {
 export async function recoverTasks(opts: RecoveryOptions): Promise<Resumption[]> {
   const { db } = opts;
   const resumptions: Resumption[] = [];
+  releaseAllPlaces(db);
   const tasks = db
     .select()
     .from(schema.tasks)
@@ -74,6 +93,37 @@ export async function recoverTasks(opts: RecoveryOptions): Promise<Resumption[]>
       continue;
     }
 
+    if (attempt.waitJson !== null && attempt.processJson === null && !cancelled) {
+      // It waits for its next Harness Run, with nothing running: it is claimed again for it.
+      const { portBase } = requireWorktree(db, attempt.worktreeId);
+      const wait = parseWait(attempt.waitJson);
+      db.transaction((tx) => {
+        // A crash came before it gave back its claim.
+        if (taskLeaseId(tx, task.id) === undefined) return;
+        releaseAttemptTokens(tx, task.id, portBase);
+        appendEvent(tx, {
+          ...{ entityKind: 'attempt', entityId: attempt.id, jobId: task.jobId },
+          ...{ type: 'attempt.waiting', actor: ACTOR },
+          payload: { taskId: task.id, n: attempt.n, role: wait.role, run: wait.run },
+        });
+      });
+      continue;
+    }
+
+    if (
+      attempt.state === 'running' &&
+      attempt.processJson === null &&
+      attempt.developerExitJson !== null &&
+      !cancelled
+    ) {
+      // Its developer ended on a limit, which was recorded: it goes on to keep that work
+      // (ADR-0094). Not a Retry.
+      const { portBase } = requireWorktree(db, attempt.worktreeId);
+      takeOverLeases(db, opts.holder, task.id, attempt.id, portBase);
+      resumptions.push({ kind: 'resume', from: 'verification', attemptId: attempt.id });
+      continue;
+    }
+
     const recorded = attempt.processJson === null ? undefined : parseProcess(attempt.processJson);
     const spool = recorded === undefined ? undefined : inspectSpool(recorded.spool);
     let process: RecoveredProcess = spool?.state ?? 'none';
@@ -92,6 +142,42 @@ export async function recoverTasks(opts: RecoveryOptions): Promise<Resumption[]>
     const worktree = await worktreeStatus(worktreeRow.path);
     const state = AttemptStateSchema.parse(attempt.state);
     if (state !== 'running' && state !== 'verifying' && state !== 'in_review') continue;
+    const run =
+      recorded?.harnessRunId === undefined
+        ? undefined
+        : db
+            .select()
+            .from(schema.harnessRuns)
+            .where(eq(schema.harnessRuns.id, recorded.harnessRunId))
+            .get();
+    /** Its spool can't show whether its process stopped, and nothing else does (ADR-0092). */
+    const unconfirmed = process === 'none' && run !== undefined && !processStopped(run);
+    if (
+      run?.stopRequestedBy != null &&
+      state === 'running' &&
+      (process === 'dead' || process === 'none') &&
+      !unconfirmed &&
+      !cancelled &&
+      worktree !== 'unknown'
+    ) {
+      // A Budget's hard limit stopped it, and the crash hid that: its work is kept, and it is
+      // not a Retry (ADR-0095).
+      const exit: HarnessExit = { kind: 'cancelled', stoppedBy: 'budget' };
+      db.transaction((tx) => {
+        tx.update(schema.attempts)
+          .set({ processJson: null, developerExitJson: JSON.stringify(exit) })
+          .where(eq(schema.attempts.id, attempt.id))
+          .run();
+        appendEvent(tx, {
+          ...{ entityKind: 'attempt', entityId: attempt.id, jobId: task.jobId },
+          ...{ type: 'attempt.stop_confirmed', actor: ACTOR },
+          payload: { taskId: task.id, harnessRunId: run.id, budgetId: run.stopRequestedBy, exit },
+        });
+      });
+      takeOverLeases(db, opts.holder, task.id, attempt.id, worktreeRow.portBase);
+      resumptions.push({ kind: 'resume', from: 'verification', attemptId: attempt.id });
+      continue;
+    }
     if (recorded?.kind === 'setup' && !cancelled && worktree !== 'unknown') {
       // The factory's own setup was cut short (ADR-0047): no agent ran since, and an
       // unfinished run is never recorded, so resuming the Attempt sets the Worktree up again.
@@ -109,13 +195,15 @@ export async function recoverTasks(opts: RecoveryOptions): Promise<Resumption[]>
       .all().length;
     const decision = cancelled
       ? ({ kind: 'cancel' } as const)
-      : decideRecovery({
-          attemptState: state,
-          process,
-          worktree,
-          retriesUsed,
-          maxRetries: task.maxRetries,
-        });
+      : unconfirmed
+        ? UNCONFIRMED
+        : decideRecovery({
+            attemptState: state,
+            process,
+            worktree,
+            retriesUsed,
+            maxRetries: task.maxRetries,
+          });
     opts.log(
       `recovery: Attempt ${attempt.id} (${state}, process ${process}, Worktree ${worktree}): ${decision.kind}`,
     );
@@ -157,7 +245,8 @@ export async function recoverTasks(opts: RecoveryOptions): Promise<Resumption[]>
             state: 'interrupted',
             exitReason: 'interrupted',
             exitDetail: detail,
-            processJson: null,
+            // An unconfirmed process stays on record, for whoever checks it again.
+            ...(unconfirmed ? {} : { processJson: null }),
             ...(head === undefined ? {} : { headSha: head }),
             finishedAt: new Date().toISOString(),
           },
@@ -195,7 +284,7 @@ export async function recoverTasks(opts: RecoveryOptions): Promise<Resumption[]>
     );
     opts.onCommit();
   }
-  await removeStaleSpools(db, opts.spoolRoot);
+  await removeStaleSpools(opts);
   return resumptions;
 }
 
@@ -254,10 +343,15 @@ export async function stopIfAlive(spool: string, startedAt: number): Promise<voi
 /**
  * Removes every spool no Attempt in progress still refers to (they hold raw
  * output), such as a proposal Harness Run's, whose Stage starts again. A
- * process still alive in one is stopped first, so it can't run beside the restart.
+ * process still alive in one is stopped first, so it can't run beside the
+ * restart. One that can't be proven stopped keeps its spool (ADR-0092).
  */
-async function removeStaleSpools(db: FactoryDb, spoolRoot: string): Promise<void> {
-  if (!existsSync(spoolRoot)) return;
+async function removeStaleSpools(opts: RecoveryOptions): Promise<void> {
+  const { db, spoolRoot, harnessRuns } = opts;
+  if (!existsSync(spoolRoot)) {
+    harnessRuns.check();
+    return;
+  }
   const live = new Set(
     db
       .select({ id: schema.attempts.id })
@@ -266,12 +360,19 @@ async function removeStaleSpools(db: FactoryDb, spoolRoot: string): Promise<void
       .all()
       .map((a) => a.id),
   );
-  for (const entry of readdirSync(spoolRoot)) {
-    if (live.has(entry)) continue;
+  const stale = readdirSync(spoolRoot).filter((entry) => !live.has(entry));
+  for (const entry of stale) {
     const dir = join(spoolRoot, entry);
     // An Attempt's directory holds one spool per process; a proposal Run's is the spool itself.
     const spools = existsSync(join(dir, 'pid')) ? [dir] : readdirSync(dir).map((d) => join(dir, d));
     for (const spool of spools) await stopIfAlive(spool, Date.now());
+  }
+  // Read before anything is removed; what can't be proven stopped keeps its spool.
+  harnessRuns.check();
+  const open = openRuns(db).map((r) => r.spool);
+  for (const entry of stale) {
+    const dir = join(spoolRoot, entry);
+    if (open.some((spool) => spool === dir || spool.startsWith(`${dir}/`))) continue;
     rmSync(dir, { recursive: true, force: true });
   }
 }

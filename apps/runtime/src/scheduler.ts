@@ -10,16 +10,18 @@
  * the same transaction that completes the Stage Run, so a finished Stage is
  * never run (or generated) again.
  */
-import { rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { appendEvent, schema, type FactoryDb, type Tx } from '@factory/db';
+import { schema, type FactoryDb, type Tx } from '@factory/db';
 import {
   ClarificationQuestionSchema,
+  outsideExitReason,
   PlanProposalSchema,
   schemaIssues,
   SpecificationProposalSchema,
   TriageProposalSchema,
   type ArtifactKind,
+  type HarnessWaitReason,
+  type HarnessWaitState,
   type PlanContext,
   type RuleIssue,
   type StageFailure,
@@ -39,6 +41,8 @@ import { z } from 'zod';
 import { claimNextProposalStage, resumeProposalSlot } from './claim.js';
 import type { ArtifactStore } from './artifacts.js';
 import { changeJob, readJobState, stepTask, type JobState } from './engine.js';
+import { parseWait, releasePlace, stagePlace } from './harness-admission.js';
+import type { HarnessRuns } from './harness-runs.js';
 import { newId } from './ids.js';
 import { PassLoop } from './pass-loop.js';
 import {
@@ -93,6 +97,8 @@ export interface SchedulerOptions {
   holder: string;
   /** `undefined`: no Harness is configured, so queued Stages wait. */
   harness: AgentHarness | undefined;
+  /** Starts and finishes every Harness Run; shared with the Task scheduler. */
+  harnessRuns: HarnessRuns;
   artifacts: ArtifactStore;
   onCommit: () => void;
   /** Where each Harness Run's spool directory goes (ADR-0012). */
@@ -109,7 +115,9 @@ type StageRunRow = typeof schema.stageRuns.$inferSelect;
 type Outcome =
   | { kind: 'valid'; value: unknown }
   | { kind: 'invalid'; issues: RuleIssue[] }
-  | { kind: 'harness_failed'; message: string };
+  | { kind: 'harness_failed'; message: string }
+  /** The Harness Run can't start yet. */
+  | { kind: 'waiting'; reasons: HarnessWaitReason[] };
 
 /**
  * What a proposal Harness Run is asked besides its Stage: why the previous
@@ -200,6 +208,7 @@ export class StageScheduler {
       try {
         await done;
       } finally {
+        releasePlace(this.opts.db, stagePlace(stageRunId));
         this.inflight = undefined;
       }
       return true;
@@ -234,6 +243,7 @@ export class StageScheduler {
     const claimed = claimNextProposalStage(this.opts.db, {
       holder: this.opts.holder,
       actor: ACTOR,
+      now: this.opts.harnessRuns.clockNow(),
     });
     if (claimed === undefined) return undefined;
     this.opts.onCommit();
@@ -296,8 +306,10 @@ export class StageScheduler {
     const profiles =
       stage.stageId === 'planning' ? this.promptProfiles(job, repositories) : undefined;
 
-    let rejected: RuleIssue[] | undefined;
-    for (let n = 1; n <= MAX_RUNS; n++) {
+    // It may have waited to start its re-prompt (ADR-0093).
+    const wait = run.waitJson === null ? undefined : parseWait(run.waitJson);
+    let rejected = wait?.rejected;
+    for (let n = wait?.run ?? 1; n <= MAX_RUNS; n++) {
       const prompt = renderPrompt(stage, {
         job,
         repositories,
@@ -320,6 +332,10 @@ export class StageScheduler {
       });
       if (this.closed) return; // shutdown: left running, resumed at the next start
       if (this.stageRun(stageRunId).state !== 'running') return; // the Job was cancelled
+      if (outcome.kind === 'waiting') {
+        this.waitForHarness(run, { role: stage.role, run: n, rejected }, outcome.reasons);
+        return;
+      }
       if (outcome.kind === 'valid') {
         this.succeed(run, stage, outcome.value, respec);
         return;
@@ -356,11 +372,14 @@ export class StageScheduler {
     const { rejected, replan, respec, rounds } = input.context;
     const clarification = roundsSummary(rounds);
     // A proposal Run is never re-attached: a Stage Run left running starts again.
-    const spool = join(this.opts.spoolRoot, `${run.id}-${String(input.n)}`);
-    rmSync(spool, { recursive: true, force: true });
-    let started: HarnessRun;
-    try {
-      started = await harness.start({
+    // Its spool is its own: an earlier one may still show whether its process stopped.
+    const spool = join(this.opts.spoolRoot, newId('proposal'));
+    const subject = { stageRunId: run.id, n: input.n };
+    const started = await this.opts.harnessRuns.start(harness, {
+      owner: { stageRunId: run.id },
+      n: input.n,
+      place: stagePlace(run.id),
+      start: {
         role: stage.role,
         prompt: input.prompt,
         cwd: input.cwd,
@@ -369,65 +388,96 @@ export class StageScheduler {
         limits: { wallClockMs: this.opts.wallClockMs ?? 600_000, maxTurns: PROPOSAL_MAX_TURNS },
         policy: input.policy,
         spool,
-      });
-    } catch (err) {
+      },
+      payload: {
+        ...subject,
+        template: { id: PROMPT_TEMPLATE_ID, hash: PROMPT_TEMPLATE_HASH },
+        ...(rejected === undefined ? {} : { reprompt: { issues: rejected } }),
+        ...(clarification === undefined ? {} : { clarification }),
+        ...(replan === undefined ? {} : { replan }),
+        ...(respec === undefined
+          ? {}
+          : {
+              respec: {
+                specArtifactId: respec.specArtifactId,
+                feedback: respec.feedback,
+                requestArtifactId: respec.requestArtifactId,
+              },
+            }),
+      },
+      starting: (tx) => {
+        tx.update(schema.stageRuns)
+          .set({ waitJson: null })
+          .where(eq(schema.stageRuns.id, run.id))
+          .run();
+      },
+    });
+    if (started.kind === 'waiting') return started;
+    if (started.kind === 'not_started') {
       return {
         kind: 'harness_failed',
-        message: `the ${harness.id} Harness did not start: ${err instanceof Error ? err.message : String(err)}`,
+        message: `the ${harness.id} Harness did not start: ${started.message}`,
       };
     }
-    this.current = started;
-    this.event(run, started.executionId, 'harness_run.started', {
-      stageRunId: run.id,
-      stageId: run.stageId,
-      role: stage.role,
-      harnessId: harness.id,
-      n: input.n,
-      template: { id: PROMPT_TEMPLATE_ID, hash: PROMPT_TEMPLATE_HASH },
-      ...(started.sessionRef === undefined ? {} : { sessionRef: started.sessionRef }),
-      ...(rejected === undefined ? {} : { reprompt: { issues: rejected } }),
-      ...(clarification === undefined ? {} : { clarification }),
-      ...(replan === undefined ? {} : { replan }),
-      ...(respec === undefined
-        ? {}
-        : {
-            respec: {
-              specArtifactId: respec.specArtifactId,
-              feedback: respec.feedback,
-              requestArtifactId: respec.requestArtifactId,
-            },
+    const { result, judged: outcome } = await this.opts.harnessRuns.finish(harness, {
+      id: started.id,
+      jobId: run.jobId,
+      run: started.run,
+      spool,
+      payload: { ...subject, stageId: run.stageId },
+      inFlight: (current) => {
+        this.current = current;
+      },
+      judge: async (result) =>
+        respecAsks(
+          this.evaluate(stage, result, {
+            ...(await this.planContext(stage, run, input.repositories)),
+            repositoryCandidates: input.candidates,
           }),
+          respec,
+        ),
+      record: (tx, result, judged) => {
+        if (outsideExitReason(result.exit) !== undefined) {
+          // Saved with its end, so a crash now still repeats only this Harness Run.
+          const wait: HarnessWaitState = { role: stage.role, run: input.n, rejected };
+          tx.update(schema.stageRuns)
+            .set({ waitJson: JSON.stringify(wait) })
+            .where(eq(schema.stageRuns.id, run.id))
+            .run();
+          return { outcome: 'interrupted' };
+        }
+        return {
+          outcome: judged.kind,
+          ...(judged.kind === 'invalid' ? { issues: judged.issues } : {}),
+        };
+      },
     });
-    // Progress isn't stored yet, only counted; draining keeps the stream from backing up.
-    const drained = (async () => {
-      let count = 0;
-      for await (const event of started.events) if (event.kind !== 'usage') count++;
-      return count;
-    })();
-    const result = await started.result;
-    const eventCount = await drained;
-    this.current = undefined;
-    rmSync(spool, { recursive: true, force: true });
-    const outcome = respecAsks(
-      this.evaluate(stage, result, {
-        ...(await this.planContext(stage, run, input.repositories)),
-        repositoryCandidates: input.candidates,
-      }),
-      respec,
+    if (outsideExitReason(result.exit) === undefined) return outcome;
+    const reasons = this.opts.harnessRuns.waitReasons({ jobId: run.jobId, stageRunId: run.id });
+    return { kind: 'waiting', reasons };
+  }
+
+  /** The Stage's next Harness Run can't start yet: it is queued again, at that Harness Run (ADR-0093). */
+  private waitForHarness(
+    run: StageRunRow,
+    wait: HarnessWaitState,
+    reasons: readonly HarnessWaitReason[],
+  ): void {
+    changeJob(
+      this.opts.db,
+      { jobId: run.jobId, expectedVersion: 'current', actor: ACTOR },
+      (tx, state, step) => {
+        tx.update(schema.stageRuns)
+          .set({ waitJson: JSON.stringify(wait) })
+          .where(eq(schema.stageRuns.id, run.id))
+          .run();
+        step(requireStageRun(state, run.id, 'running'), 'queued', {
+          reason: 'waits_for_harness',
+          detail: { role: wait.role, run: wait.run, reasons },
+        });
+      },
     );
-    this.event(run, started.executionId, 'harness_run.finished', {
-      stageRunId: run.id,
-      stageId: run.stageId,
-      harnessId: harness.id,
-      n: input.n,
-      exit: result.exit,
-      durationMs: result.durationMs,
-      events: eventCount,
-      usage: result.usage,
-      outcome: outcome.kind,
-      ...(outcome.kind === 'invalid' ? { issues: outcome.issues } : {}),
-    });
-    return outcome;
+    this.opts.onCommit();
   }
 
   private promptProfiles(
@@ -612,25 +662,6 @@ export class StageScheduler {
         if (run.stageId === 'planning') cancelUnfinishedTasks(tx, run.jobId, ACTOR);
       },
     );
-    this.opts.onCommit();
-  }
-
-  private event(
-    run: StageRunRow,
-    executionId: string,
-    type: string,
-    payload: Record<string, unknown>,
-  ): void {
-    this.opts.db.transaction((tx) => {
-      appendEvent(tx, {
-        entityKind: 'harness_run',
-        entityId: executionId,
-        jobId: run.jobId,
-        type,
-        actor: ACTOR,
-        payload,
-      });
-    });
     this.opts.onCommit();
   }
 

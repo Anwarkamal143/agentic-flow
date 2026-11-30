@@ -3,7 +3,7 @@
  * total is only as trustworthy as its least trusted part. Pure; tested
  * through `@factory/domain`.
  */
-import { addUsage, costTagOf, type Usage } from '@factory/domain';
+import { addUsage, costTagOf, describeUsageTotals, usageTotals, type Usage } from '@factory/domain';
 import { describe, expect, it } from 'vitest';
 
 const actual: Usage = {
@@ -76,5 +76,40 @@ describe('addUsage', () => {
   it('reads usage recorded before cost tags existed by its one tag', () => {
     expect(costTagOf({ tag: 'estimated' })).toBe('estimated');
     expect(addUsage(actual, { ...actual, tag: 'unknown' }).costTag).toBe('unknown');
+  });
+});
+
+describe('usageTotals', () => {
+  const run = (inputTokens: number | null, costUsd: number | null) => ({
+    state: 'finished' as const,
+    usage: { inputTokens, outputTokens: 5, costUsd },
+  });
+
+  it('adds up what is known and counts what is not, never as zero', () => {
+    expect(usageTotals([run(10, 0.5), run(null, null), run(0, 0)])).toEqual({
+      runs: 3,
+      tokens: 20,
+      unknownTokenRuns: 1,
+      costUsd: 0.5,
+      unknownCostRuns: 1,
+    });
+  });
+
+  it('counts a lost or uncertain Harness Run as unknown, and leaves out a running one', () => {
+    const usage = { inputTokens: null, outputTokens: null, costUsd: null };
+    expect(
+      usageTotals([
+        { state: 'running', usage },
+        { state: 'lost', usage },
+        { state: 'uncertain', usage },
+      ]),
+    ).toMatchObject({ runs: 2, tokens: 0, unknownTokenRuns: 2 });
+  });
+
+  it('says which totals are incomplete', () => {
+    expect(describeUsageTotals(usageTotals([run(10, 0.5), run(null, 0.25)]))).toBe(
+      '15 tokens known, 1 of 2 Harness Runs unknown; cost $0.7500',
+    );
+    expect(describeUsageTotals(usageTotals([run(10, null)]))).toBe('15 tokens; cost unknown');
   });
 });

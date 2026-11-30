@@ -29,6 +29,9 @@ import {
   resultAsks,
   UsageSchema,
   type HarnessExit,
+  type HarnessWaitReason,
+  type HarnessWaitState,
+  outsideExitReason,
   routeFailedAttempt,
   foreignPushAdoption,
   type AttemptCause,
@@ -99,10 +102,10 @@ import {
   type HarnessRawResult,
   type HarnessRun,
 } from '@factory/harness';
-import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNotNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { ArtifactStore, StoredContent } from './artifacts.js';
-import { claimNextTask, heartbeatIntervalMs, leaseExpiry } from './claim.js';
+import { claimNextTask, heartbeatIntervalMs, leaseExpiry, taskLeaseId } from './claim.js';
 import { heartbeatTick, sweptAttempt } from './sweeper.js';
 import { criteriaCoveredBy, currentSpec } from './criteria.js';
 import { blockOnBaseConflict, makeDependencyBase } from './dependency-base.js';
@@ -133,6 +136,8 @@ import {
   type JobState,
   type StageRunStepper,
 } from './engine.js';
+import { parseWait } from './harness-admission.js';
+import type { HarnessRuns } from './harness-runs.js';
 import { newId } from './ids.js';
 import { latestStageRunOfTask, stageIdOfTask } from './task-stage.js';
 import { PassLoop } from './pass-loop.js';
@@ -161,6 +166,8 @@ import {
   mergeBaseIn,
   passedAttemptOf,
 } from './base-change.js';
+import { FACTORY_MADE, latestAttempt, repeats } from './attempt-plan.js';
+import { parseProcess, type AttemptProcess } from './attempt-process.js';
 import { withCloneLock } from './clone-lock.js';
 import { blockOnForeignRewrite } from './foreign-push.js';
 import {
@@ -207,13 +214,6 @@ const DEVELOPER_RUNS = 2;
 const TIER: SecurityTier = 'local';
 /** A merge Attempt's `harness_id`: the factory merged, no Harness ran (ADR-0034). */
 const MERGE_HARNESS_ID = 'factory';
-/** The Attempts the factory makes itself, with no Harness: verified again in place when interrupted. */
-const FACTORY_MADE = new Set<AttemptCause>([
-  'merge',
-  'base_merge',
-  'foreign_push',
-  'rebuild_merge',
-]);
 /** A merge Attempt sends no prompt: its template is recorded as none. */
 const MERGE_TEMPLATE = { id: 'none', hash: 'none' };
 
@@ -224,6 +224,8 @@ export interface TaskSchedulerOptions {
   db: FactoryDb;
   /** `undefined`: no Harness is configured, so ready Tasks wait. */
   harness: AgentHarness | undefined;
+  /** Starts and finishes every Harness Run; shared with the proposal-Stage scheduler. */
+  harnessRuns: HarnessRuns;
   /** The Factory Level's `concurrency.global`, read at each claim: Tasks in flight at once, over every Job. */
   globalConcurrency: () => number;
   harnessVersion: string | null;
@@ -271,9 +273,6 @@ export type Resumption =
   | { kind: 'closure'; stageRunId: string; jobId: string }
   | { kind: 'pull_request'; stageRunId: string; jobId: string };
 
-/** See {@link AttemptProcessSchema}. */
-export type AttemptProcess = z.infer<typeof AttemptProcessSchema>;
-
 /**
  * One unit of work in flight (an Attempt or a closure), and the process it
  * waits on now, so a cancel or a shutdown can stop it.
@@ -300,7 +299,17 @@ interface AttemptContext {
   worktreeId: string;
   env: Record<string, string>;
   packet: TaskPacket;
+  /** It now waits for its next Harness Run (ADR-0093): its slot records nothing more. */
+  waiting?: boolean;
 }
+
+/**
+ * Where an Attempt's Harness Run loop goes on: at a re-attached Harness Run, or
+ * at the one it waited to start, with what was wrong with the output before it.
+ */
+type GoOnFrom =
+  | { kind: 'reattached'; run: number; reattached: HarnessRun | undefined }
+  | { kind: 'waited'; run: number; rejected: RuleIssue[] | undefined };
 
 type TaskRow = typeof schema.tasks.$inferSelect;
 
@@ -378,28 +387,7 @@ interface RunInput {
   reprompt?: readonly RuleIssue[];
 }
 
-/**
- * The process an Attempt is waiting on, recorded on the Attempt
- * (`process_json`) before it starts and cleared once its end is recorded.
- * `run`: the Harness Run's number in its loop (2 for the re-prompt).
- * `startedAt`: ms since the epoch. `token`: the Harness's re-attach token.
- */
-const AttemptProcessSchema = z.object({
-  kind: z.enum(['harness', 'verification', 'setup']),
-  role: z.enum(['developer', 'reviewer']).optional(),
-  run: z.number().int().optional(),
-  spool: z.string(),
-  startedAt: z.number(),
-  wallClockMs: z.number(),
-  executionId: z.string().optional(),
-  token: z.string().optional(),
-  pid: z.number().int().optional(),
-});
-
-/** An Attempt's `process_json`. */
-export function parseProcess(json: string): AttemptProcess {
-  return AttemptProcessSchema.parse(JSON.parse(json));
-}
+export { parseProcess } from './attempt-process.js';
 
 type Outcome = AttemptOutcome;
 
@@ -504,6 +492,14 @@ export class TaskScheduler {
     const slots = [...this.slots.values()].filter((s) => s.jobId === jobId);
     await Promise.all(slots.map((s) => Promise.all([s.run?.cancel(), s.proc?.cancel()])));
     await Promise.all(slots.map((s) => s.done));
+    // One that waits for its next Harness Run has no slot (ADR-0093).
+    const waiting = this.opts.db
+      .select({ id: schema.attempts.id })
+      .from(schema.attempts)
+      .innerJoin(schema.tasks, eq(schema.tasks.id, schema.attempts.taskId))
+      .where(and(eq(schema.tasks.jobId, jobId), isNotNull(schema.attempts.waitJson)))
+      .all();
+    for (const { id } of waiting) await this.recordCancelled(id);
   }
 
   /** The heartbeat tick: renews every lease this runtime holds, then sweeps expired ones (ADR-0024). */
@@ -518,6 +514,7 @@ export class TaskScheduler {
       onCommit: this.opts.onCommit,
       log: this.opts.log,
     });
+    this.opts.harnessRuns.check();
   }
 
   private jobOf(r: Resumption): string | undefined {
@@ -599,13 +596,21 @@ export class TaskScheduler {
         holder: this.holder,
         globalLimit: this.opts.globalConcurrency(),
         actor: ACTOR,
+        now: this.opts.harnessRuns.clockNow(),
       });
       if (claimed === undefined) break;
       this.opts.onCommit();
       started = true;
-      const { jobId, taskId } = claimed;
+      const { jobId, taskId, attemptId } = claimed;
       this.launch(taskId, jobId, (slot) =>
-        this.guard(jobId, () => this.runAttempt(harness, taskId, slot), { taskId }),
+        this.guard(
+          jobId,
+          () =>
+            attemptId === undefined
+              ? this.runAttempt(harness, taskId, slot)
+              : this.goOnWaiting(harness, attemptId, slot),
+          { taskId },
+        ),
       );
     }
     return started;
@@ -696,6 +701,7 @@ export class TaskScheduler {
    * recorded `cancelled` first; on shutdown it is left as it is.
    */
   private async stopped(ctx: AttemptContext): Promise<boolean> {
+    if (ctx.waiting === true) return true; // it holds nothing now: the next claim goes on with it
     if (sweptAttempt(ctx.attemptId)) return true; // its lease expired: the sweeper ends it (ADR-0024)
     const reason = this.stopReason(ctx.job.id, ctx.task.id);
     if (reason === undefined) return false;
@@ -719,12 +725,7 @@ export class TaskScheduler {
       throw new Error(`Task ${taskId} has no Job or Repository`);
 
     // The Task's earlier Attempt, if any: this one is then Rework, in the same Worktree.
-    const latest = db
-      .select()
-      .from(schema.attempts)
-      .where(eq(schema.attempts.taskId, taskId))
-      .orderBy(desc(schema.attempts.n))
-      .get();
+    const latest = latestAttempt(db, taskId);
     // An approved rebuild starts over (ADR-0089): nothing of the earlier Attempts reaches this one.
     const replaced =
       latest === undefined || task.rebuildApprovalId === null
@@ -765,21 +766,9 @@ export class TaskScheduler {
     const n = (latest?.n ?? 0) + 1;
     // A Retry redoes an interrupted Attempt, and an answer Attempt goes on from one that
     // asked: both carry its packet's Findings, none of its own (it raised none).
-    // A merge Attempt interrupted before its Gates finished is verified again in its own
-    // Worktree, as a new merge Attempt: it is never handed to a Harness (ADR-0034).
-    // So is a base merge Attempt, in the Worktree its merge-in already moved (ADR-0041).
-    // So is a foreign push Attempt, in the Worktree already moved to the foreign head (ADR-0042).
-    // A failed setup is not a verdict on the work: its Retry is redone the same way (ADR-0047).
-    const setupFailed = previous?.exitReason === 'setup_failed';
-    // Nor is a secret scan that couldn't finish: only the factory's checks run again (ADR-0088).
-    const scanFailed =
-      previous?.exitReason === 'secret_scan_failed' ||
-      (previous?.state === 'interrupted' && previous.cause === 'rescan');
-    const remerge =
-      previous !== undefined &&
-      FACTORY_MADE.has(AttemptCauseSchema.parse(previous.cause)) &&
-      (previous.state === 'interrupted' || setupFailed || scanFailed);
-    const rescan = scanFailed && !remerge ? previous : undefined;
+    const repeat = repeats(previous);
+    const { setupFailed, remerge } = repeat;
+    const rescan = repeat.rescan ? previous : undefined;
     const cause: AttemptCause =
       previous === undefined
         ? replaced === undefined
@@ -789,17 +778,19 @@ export class TaskScheduler {
           ? AttemptCauseSchema.parse(previous.cause)
           : rescan !== undefined
             ? 'rescan'
-            : previous.state === 'interrupted' || setupFailed
-              ? 'retry'
-              : previous.state === 'needs_decision'
-                ? 'answer'
-                : 'rework';
+            : repeat.continued
+              ? 'continue'
+              : previous.state === 'interrupted' || setupFailed
+                ? 'retry'
+                : previous.state === 'needs_decision'
+                  ? 'answer'
+                  : 'rework';
     const priorFindings =
       previous === undefined
         ? replaced === undefined
           ? []
           : [secretFinding(replaced, rebuildFinding(db, replaced.approvalId))]
-        : cause === 'retry' || cause === 'answer' || cause === 'rescan'
+        : cause === 'retry' || cause === 'answer' || cause === 'rescan' || cause === 'continue'
           ? TaskPacketSchema.parse(JSON.parse(previous.packetJson)).context.priorFindings
           : attemptFindings(db, previous);
     // Every question asked so far on this Task, with the human's answers (ADR-0023).
@@ -993,8 +984,8 @@ export class TaskScheduler {
             commitsJson: '[]',
             protocolViolationsJson: '[]',
             // A foreign push verified again in place keeps the foreign commits it fetched (ADR-0042).
-            foreignCommitsJson: remerge ? previous.foreignCommitsJson : null,
-            droppedCommitsJson: remerge ? previous.droppedCommitsJson : null,
+            foreignCommitsJson: remerge ? (previous?.foreignCommitsJson ?? null) : null,
+            droppedCommitsJson: remerge ? (previous?.droppedCommitsJson ?? null) : null,
             startedAt: now,
             version: 0,
           })
@@ -1802,20 +1793,91 @@ export class TaskScheduler {
     const recorded = attempt.processJson === null ? undefined : parseProcess(attempt.processJson);
     if (r.kind === 'reattach' && recorded?.kind === 'harness') {
       const reattached = await this.reattachRun(harness, ctx, recorded);
-      if (recorded.role === 'developer') {
-        await this.develop(ctx, { run: recorded.run ?? 1, reattached });
-      } else {
-        await this.reviewStep(ctx, { run: recorded.run ?? 1, reattached });
-      }
+      const from = { kind: 'reattached' as const, run: recorded.run ?? 1, reattached };
+      if (recorded.role === 'developer') await this.develop(ctx, from);
+      else await this.reviewStep(ctx, from);
       return;
     }
-    if (attempt.state === 'running') {
-      await this.develop(ctx);
+    await this.goOn(ctx, attempt);
+  }
+
+  /** Goes on with an Attempt in progress from its step, at the Harness Run it waited for, if any. */
+  private async goOn(
+    ctx: AttemptContext,
+    attempt: typeof schema.attempts.$inferSelect,
+  ): Promise<void> {
+    const wait = attempt.waitJson === null ? undefined : parseWait(attempt.waitJson);
+    const from: GoOnFrom | undefined =
+      wait === undefined ? undefined : { kind: 'waited', run: wait.run, rejected: wait.rejected };
+    if (attempt.state === 'running' && attempt.developerExitJson !== null) {
+      this.toVerifying(ctx, attempt.developerExitJson);
+      await this.verifyStep(ctx);
+    } else if (attempt.state === 'running') {
+      await this.develop(ctx, from);
     } else if (attempt.state === 'verifying') {
       await this.verifyStep(ctx);
     } else {
-      await this.reviewStep(ctx);
+      await this.reviewStep(ctx, from);
     }
+  }
+
+  /**
+   * Goes on with an Attempt claimed again because its next Harness Run can now
+   * start (ADR-0093): new ports for its Worktree, then that Harness Run.
+   */
+  private async goOnWaiting(harness: AgentHarness, attemptId: string, slot: Slot): Promise<void> {
+    const { db } = this.opts;
+    const attempt = requireAttempt(db, attemptId);
+    db.transaction(
+      (tx) => {
+        const portBase = allocatePortBlock(tx, {
+          holder: `${this.holder}/${attemptId}`,
+          expiresAt: leaseExpiry(),
+        });
+        tx.update(schema.worktrees)
+          .set({ portBase })
+          .where(eq(schema.worktrees.id, attempt.worktreeId))
+          .run();
+      },
+      { behavior: 'immediate' },
+    );
+    const ctx = this.contextOf(harness, attemptId, slot);
+    if (await this.stopped(ctx)) return;
+    await this.goOn(ctx, attempt);
+  }
+
+  /**
+   * The Attempt's next Harness Run can't start yet: it saves which one that is
+   * and gives back its Lease, capacity tokens and ports (ADR-0093). Its
+   * Worktree stays as it is, and the claim that finds nothing in its way goes on.
+   */
+  private waitForHarness(
+    ctx: AttemptContext,
+    wait: HarnessWaitState,
+    reasons: readonly HarnessWaitReason[],
+  ): void {
+    // Shutting down or cancelled: `stopped` ends it instead.
+    if (sweptAttempt(ctx.attemptId) || this.stopReason(ctx.job.id, ctx.task.id) !== undefined) {
+      return;
+    }
+    ctx.waiting = true;
+    const jobId = ctx.job.id;
+    changeJob(this.opts.db, { jobId, expectedVersion: 'current', actor: ACTOR }, (tx) => {
+      tx.update(schema.attempts)
+        .set({ waitJson: JSON.stringify(wait) })
+        .where(eq(schema.attempts.id, ctx.attemptId))
+        .run();
+      appendEvent(tx, {
+        entityKind: 'attempt',
+        entityId: ctx.attemptId,
+        jobId,
+        type: 'attempt.waiting',
+        actor: ACTOR,
+        payload: { taskId: ctx.task.id, n: ctx.n, role: wait.role, run: wait.run, reasons },
+      });
+      releaseAttemptTokens(tx, ctx.task.id, requireWorktree(tx, ctx.worktreeId).portBase);
+    });
+    this.opts.onCommit();
   }
 
   /** The Attempt's context, rebuilt from its rows and its Task Packet. */
@@ -1861,14 +1923,11 @@ export class TaskScheduler {
   /**
    * The developer Harness Runs: one, plus one re-prompt (a new Session, same
    * Attempt) when it exits cleanly without a valid Task Result. The re-prompt
-   * carries the violated rules. `from`: a re-attached Run to take as Run `run`.
+   * carries the violated rules. `from`: the Harness Run to go on at.
    */
-  private async develop(
-    ctx: AttemptContext,
-    from?: { run: number; reattached: HarnessRun | undefined },
-  ): Promise<void> {
+  private async develop(ctx: AttemptContext, from?: GoOnFrom): Promise<void> {
     const { path } = ctx;
-    if (from === undefined) {
+    if (from?.kind !== 'reattached') {
       // The developer works on installed dependencies, as verification does (ADR-0047).
       const setup = await this.setup(ctx);
       if (setup.kind === 'stopped') return;
@@ -1878,7 +1937,7 @@ export class TaskScheduler {
       }
     }
     let result: HarnessRawResult | undefined;
-    let rejected: RuleIssue[] | undefined;
+    let rejected = from?.kind === 'waited' ? from.rejected : undefined;
     for (let run = from?.run ?? 1; run <= DEVELOPER_RUNS; run++) {
       /** What is wrong with this Harness Run's Task Result; `undefined` when it did not exit 0. */
       let issues: RuleIssue[] | undefined;
@@ -1896,7 +1955,7 @@ export class TaskScheduler {
         ...(rejected === undefined ? {} : { reprompt: rejected }),
       };
       ({ result } =
-        run === from?.run
+        from?.kind === 'reattached' && run === from.run
           ? await this.finishRun(ctx, input, from.reattached, evaluate)
           : await this.harnessRun(ctx, input, evaluate));
       if (await this.stopped(ctx)) return;
@@ -1930,6 +1989,7 @@ export class TaskScheduler {
     const usage =
       attempt.usageJson === null ? null : UsageSchema.parse(JSON.parse(attempt.usageJson));
     const cleanExit = developerExit?.kind === 'exited' && developerExit.code === 0;
+    const outside = outsideExitReason(developerExit);
 
     // Trust nothing the Harness said: read the Worktree and git.
     const inspection = await inspect(path, baseSha, attemptId);
@@ -1959,6 +2019,12 @@ export class TaskScheduler {
     const stopped = await this.secretGate(ctx, inspection.headSha);
     if (stopped !== undefined) {
       outcome = stopped;
+    } else if (outside !== undefined) {
+      outcome = {
+        state: 'interrupted',
+        exitReason: outside,
+        detail: `the ${harness.id} Harness Run ${outside === 'budget_stopped' ? "was stopped by a Budget's hard limit" : 'met a limit on its account'}; its work is kept, and the next Attempt continues it`,
+      };
     } else if (!cleanExit) {
       outcome = {
         state: 'failed',
@@ -2075,13 +2141,10 @@ export class TaskScheduler {
   /**
    * The independent review of an Attempt in `in_review`, then its end. Reads
    * the reviewed head and the factory's verification from the database, so a
-   * resumed review (the same head) starts here too. `from`: a re-attached
-   * reviewer Run to take as Run `run`.
+   * resumed review (the same head) starts here too, with no reviewer if the
+   * Worktree no longer matches it. `from`: the Harness Run to go on at.
    */
-  private async reviewStep(
-    ctx: AttemptContext,
-    from?: { run: number; reattached: HarnessRun | undefined },
-  ): Promise<void> {
+  private async reviewStep(ctx: AttemptContext, from?: GoOnFrom): Promise<void> {
     const attempt = requireAttempt(this.opts.db, ctx.attemptId);
     if (attempt.headSha === null) throw new Error(`Attempt ${ctx.attemptId} has no reviewed head`);
     const facts: GitFacts = {
@@ -2111,7 +2174,9 @@ export class TaskScheduler {
             reason: anchored.reason,
             patchId: anchored.patchIdAfter,
           }
-        : await this.runReviewer(ctx, facts.headSha, scope, from);
+        : from?.kind === 'waited' && (await this.reviewIsStale(ctx, facts.headSha))
+          ? { kind: 'stale' }
+          : await this.runReviewer(ctx, facts.headSha, scope, from);
     if (reviewed === undefined) return; // stopped during the review
     // The rules may have changed while the reviewer ran.
     const at = { headSha: facts.headSha, baseSha: ctx.baseSha };
@@ -2152,6 +2217,14 @@ export class TaskScheduler {
       },
     );
     this.dropSpools(ctx.attemptId);
+  }
+
+  /** Whether the Worktree changed while its review waited: a review of the old head would be stale. */
+  private async reviewIsStale(ctx: AttemptContext, headSha: string): Promise<boolean> {
+    return (
+      (await resolveCommit(ctx.path, 'HEAD')) !== headSha ||
+      (await worktreeProblems(ctx.path, headSha, 'reviewer')).length > 0
+    );
   }
 
   private get scanDeps(): SecretScanDeps {
@@ -2280,7 +2353,7 @@ export class TaskScheduler {
     ctx: AttemptContext,
     headSha: string,
     scope: 'integration' | 'task',
-    from: { run: number; reattached: HarnessRun | undefined } | undefined,
+    from: GoOnFrom | undefined,
   ): Promise<Reviewed | undefined> {
     return runReview(
       this.opts,
@@ -2298,11 +2371,12 @@ export class TaskScheduler {
         harnessId: ctx.harness.id,
         wallClockMs: this.reviewWallClockMs,
         firstRun: from?.run ?? 1,
+        rejected: from?.kind === 'waited' ? from.rejected : undefined,
         scope,
       },
       {
         run: (input, evaluate) =>
-          input.run === from?.run
+          from?.kind === 'reattached' && input.run === from.run
             ? this.finishRun(ctx, input, from.reattached, evaluate)
             : this.harnessRun(ctx, input, evaluate),
         stopped: () => this.stopped(ctx),
@@ -2420,7 +2494,6 @@ export class TaskScheduler {
   ): Promise<{ result: HarnessRawResult | undefined; sessionRef: string | undefined }> {
     const { harness } = ctx;
     const spool = this.spoolOf(ctx.attemptId, `${input.role}-${String(input.run)}`);
-    rmSync(spool, { recursive: true, force: true });
     const record: AttemptProcess = {
       kind: 'harness',
       role: input.role,
@@ -2428,11 +2501,13 @@ export class TaskScheduler {
       spool,
       startedAt: Date.now(),
       wallClockMs: input.wallClockMs,
+      ...(input.reprompt === undefined ? {} : { rejected: [...input.reprompt] }),
     };
-    this.recordProcess(this.opts.db, ctx.attemptId, record);
-    let started: HarnessRun;
-    try {
-      started = await harness.start({
+    const started = await this.opts.harnessRuns.start(harness, {
+      owner: { taskId: ctx.task.id, attemptId: ctx.attemptId },
+      n: input.run,
+      place: taskLeaseId(this.opts.db, ctx.task.id),
+      start: {
         role: input.role,
         prompt: input.prompt,
         cwd: ctx.path,
@@ -2445,48 +2520,51 @@ export class TaskScheduler {
         limits: { wallClockMs: input.wallClockMs, maxTurns: MAX_TURNS },
         policy: toolPolicyOf(ctx.job.configSnapshotJson, input.role),
         spool,
-      });
-    } catch (err) {
-      this.opts.log(`task scheduler: the ${harness.id} Harness did not start: ${String(err)}`);
+      },
+      payload: {
+        attemptId: ctx.attemptId,
+        taskId: ctx.task.id,
+        template: input.template,
+        ...(input.reprompt === undefined ? {} : { reprompt: { issues: input.reprompt } }),
+      },
+      starting: (tx, harnessRunId) => {
+        this.recordProcess(tx, ctx.attemptId, { ...record, harnessRunId });
+        tx.update(schema.attempts)
+          .set({ waitJson: null })
+          .where(eq(schema.attempts.id, ctx.attemptId))
+          .run();
+      },
+      started: (tx, harnessRunId, run) => {
+        if (input.role === 'developer' && run.sessionRef !== undefined) {
+          tx.update(schema.attempts)
+            .set({ sessionRef: run.sessionRef })
+            .where(eq(schema.attempts.id, ctx.attemptId))
+            .run();
+        }
+        this.recordProcess(tx, ctx.attemptId, {
+          ...record,
+          harnessRunId,
+          executionId: run.executionId,
+          ...(run.process === undefined ? {} : { pid: run.process.pid, token: run.process.token }),
+        });
+        return run.pid === undefined ? {} : { pid: run.pid };
+      },
+    });
+    if (started.kind === 'waiting') {
+      const { role, run, reprompt } = input;
+      this.waitForHarness(
+        ctx,
+        { role, run, ...(reprompt === undefined ? {} : { rejected: [...reprompt] }) },
+        started.reasons,
+      );
+      return { result: undefined, sessionRef: undefined };
+    }
+    if (started.kind === 'not_started') {
+      this.opts.log(`task scheduler: the ${harness.id} Harness did not start: ${started.message}`);
       this.recordProcess(this.opts.db, ctx.attemptId, undefined);
       return { result: undefined, sessionRef: undefined };
     }
-    this.opts.db.transaction((tx) => {
-      if (input.role === 'developer' && started.sessionRef !== undefined) {
-        tx.update(schema.attempts)
-          .set({ sessionRef: started.sessionRef })
-          .where(eq(schema.attempts.id, ctx.attemptId))
-          .run();
-      }
-      this.recordProcess(tx, ctx.attemptId, {
-        ...record,
-        executionId: started.executionId,
-        ...(started.process === undefined
-          ? {}
-          : { pid: started.process.pid, token: started.process.token }),
-      });
-      appendEvent(tx, {
-        entityKind: 'harness_run',
-        entityId: started.executionId,
-        jobId: ctx.job.id,
-        type: 'harness_run.started',
-        actor: ACTOR,
-        payload: {
-          attemptId: ctx.attemptId,
-          taskId: ctx.task.id,
-          stageId: stageIdOfTask(this.opts.db, ctx.task.id),
-          role: input.role,
-          harnessId: harness.id,
-          n: input.run,
-          template: input.template,
-          ...(started.sessionRef === undefined ? {} : { sessionRef: started.sessionRef }),
-          ...(started.pid === undefined ? {} : { pid: started.pid }),
-          ...(input.reprompt === undefined ? {} : { reprompt: { issues: input.reprompt } }),
-        },
-      });
-    });
-    this.opts.onCommit();
-    return this.finishRun(ctx, input, started, evaluate);
+    return this.finishRun(ctx, input, started.run, evaluate);
   }
 
   /**
@@ -2536,85 +2614,96 @@ export class TaskScheduler {
   ): Promise<{ result: HarnessRawResult | undefined; sessionRef: string | undefined }> {
     const { harness } = ctx;
     const recorded = requireAttempt(this.opts.db, ctx.attemptId).processJson;
-    const spool = recorded === null ? undefined : parseProcess(recorded).spool;
+    const process = recorded === null ? undefined : parseProcess(recorded);
+    const spool = process?.spool;
     if (started === undefined) {
       this.recordProcess(this.opts.db, ctx.attemptId, undefined);
+      this.opts.harnessRuns.check();
       if (spool !== undefined) rmSync(spool, { recursive: true, force: true });
       return { result: undefined, sessionRef: undefined };
     }
-    ctx.slot.run = started;
-    // Progress events are counted; the Run's output is stored as its log (below).
-    const drained = (async () => {
-      let count = 0;
-      for await (const event of started.events) if (event.kind !== 'usage') count++;
-      return count;
-    })();
-    const result = await started.result;
-    const events = await drained;
-    ctx.slot.run = undefined;
-    const judged = evaluate?.(result);
-    // The Run's output, redacted on write like every Artifact (ADR-0011), for `factory logs`.
-    const content = this.opts.artifacts.writeContent({
-      source: 'harness',
+    if (process?.harnessRunId === undefined) {
+      throw new Error(`Attempt ${ctx.attemptId} has no record of its Harness Run`);
+    }
+    /** The same Harness Run again, if it is a review that something outside it ends. */
+    const wait: HarnessWaitState = {
       role: input.role,
-      n: input.run,
-      harnessId: harness.id,
-      executionId: started.executionId,
-      exit: result.exit,
-      durationMs: result.durationMs,
-      output: result.output,
-    } satisfies HarnessLogContent);
-    this.opts.db.transaction((tx) => {
-      const log = this.opts.artifacts.record(
-        tx,
-        {
-          jobId: ctx.job.id,
-          taskId: ctx.task.id,
-          attemptId: ctx.attemptId,
-          kind: 'log',
-          content,
-        },
-        ACTOR,
-      );
-      const attempt = requireAttempt(tx, ctx.attemptId);
-      tx.update(schema.attempts)
-        .set({
-          processJson: null,
-          ...(input.role === 'developer'
-            ? {
-                usageJson: JSON.stringify(
-                  attempt.usageJson === null
-                    ? usageOf(result)
-                    : addUsage(UsageSchema.parse(JSON.parse(attempt.usageJson)), usageOf(result)),
-                ),
-              }
-            : {}),
-        })
-        .where(eq(schema.attempts.id, ctx.attemptId))
-        .run();
-      appendEvent(tx, {
-        entityKind: 'harness_run',
-        entityId: started.executionId,
-        jobId: ctx.job.id,
-        type: 'harness_run.finished',
-        actor: ACTOR,
-        payload: {
-          attemptId: ctx.attemptId,
-          taskId: ctx.task.id,
+      run: input.run,
+      rejected: process.rejected,
+    };
+    const { result } = await this.opts.harnessRuns.finish(harness, {
+      id: process.harnessRunId,
+      jobId: ctx.job.id,
+      run: started,
+      spool,
+      payload: {
+        attemptId: ctx.attemptId,
+        taskId: ctx.task.id,
+        role: input.role,
+        n: input.run,
+      },
+      inFlight: (run) => {
+        ctx.slot.run = run;
+      },
+      judge: (result) => ({
+        outcome: evaluate?.(result),
+        // The Run's output, redacted on write like every Artifact (ADR-0011), for `factory logs`.
+        content: this.opts.artifacts.writeContent({
+          source: 'harness',
           role: input.role,
-          harnessId: harness.id,
           n: input.run,
+          harnessId: harness.id,
+          executionId: started.executionId,
           exit: result.exit,
           durationMs: result.durationMs,
-          events,
-          usage: result.usage,
+          output: result.output,
+        } satisfies HarnessLogContent),
+      }),
+      record: (tx, result, { outcome, content }) => {
+        const log = this.opts.artifacts.record(
+          tx,
+          {
+            jobId: ctx.job.id,
+            taskId: ctx.task.id,
+            attemptId: ctx.attemptId,
+            kind: 'log',
+            content,
+          },
+          ACTOR,
+        );
+        const attempt = requireAttempt(tx, ctx.attemptId);
+        tx.update(schema.attempts)
+          .set({
+            processJson: null,
+            // Saved with its end, so after a crash now a review repeats only this Harness Run,
+            // and the developer's work is kept (ADR-0094).
+            ...(outsideExitReason(result.exit) === undefined
+              ? {}
+              : input.role === 'reviewer'
+                ? { waitJson: JSON.stringify(wait) }
+                : { developerExitJson: JSON.stringify(result.exit) }),
+            ...(input.role === 'developer'
+              ? {
+                  usageJson: JSON.stringify(
+                    attempt.usageJson === null
+                      ? usageOf(result)
+                      : addUsage(UsageSchema.parse(JSON.parse(attempt.usageJson)), usageOf(result)),
+                  ),
+                }
+              : {}),
+          })
+          .where(eq(schema.attempts.id, ctx.attemptId))
+          .run();
+        return {
           outputArtifactId: log.id,
-          ...(judged === undefined ? {} : judged),
-        },
-      });
+          ...(outsideExitReason(result.exit) === undefined ? outcome : { outcome: 'interrupted' }),
+        };
+      },
     });
-    this.opts.onCommit();
-    if (spool !== undefined) rmSync(spool, { recursive: true, force: true });
+    if (input.role === 'reviewer' && outsideExitReason(result.exit) !== undefined) {
+      const subject = { jobId: ctx.job.id, taskId: ctx.task.id };
+      this.waitForHarness(ctx, wait, this.opts.harnessRuns.waitReasons(subject));
+    }
     return { result, sessionRef: started.sessionRef };
   }
 
@@ -3536,6 +3625,9 @@ function endAttempt(
   if (outcome.state === 'passed') {
     stepTask(tx, op, task, 'approved', { reason, payload });
     readyDependents(tx, op, taskId);
+  } else if (outcome.state === 'interrupted') {
+    // Neither a Retry nor Rework: the next Attempt continues the work, once the account can.
+    stepTask(tx, op, task, 'ready', { reason, payload });
   } else {
     const attempt = requireAttempt(tx, attemptId);
     const route: ReworkRoute =

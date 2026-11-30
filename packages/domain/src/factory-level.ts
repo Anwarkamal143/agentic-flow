@@ -6,6 +6,7 @@
  * Pure rules, shared by the runtime and the CLI.
  */
 import { z } from 'zod';
+import { TimezoneSchema } from './budget.js';
 import { DEFAULT_GLOBAL_CONCURRENCY } from './capacity.js';
 import { LEVEL_CONFIG_SHAPE } from './config-levels.js';
 import { ProjectJobLimitSchema, SchedulingConfigSchema } from './scheduling.js';
@@ -55,6 +56,8 @@ export const FactoryLevelConfigSchema = z
       .optional(),
     /** The fair-scheduling aging constants (ADR-0050), read at each claim. */
     scheduling: SchedulingConfigSchema.optional(),
+    /** The timezone of the months that Project and account Budgets use (ADR-0095), read live. */
+    budgets: z.object({ timezone: TimezoneSchema.optional() }).strict().optional(),
     /** Read by the runtime's redactor at start and on each change, never frozen into a Job. */
     redaction: z.object({ secretVariables: SecretVariablesSchema.optional() }).strict().optional(),
   })

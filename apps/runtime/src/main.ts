@@ -21,6 +21,7 @@ import {
   removeRuntimeRecord,
   resolveHome,
   writeRuntimeRecord,
+  type HarnessConfig,
 } from '@factory/home';
 import {
   ClaudeCodeHarness,
@@ -29,16 +30,22 @@ import {
   loadFakeScript,
   redactingHarness,
   type AgentHarness,
-  type ClaudeCodeBilling,
+  type HarnessDetection,
 } from '@factory/harness';
 import {
   API_KEY_MISSING,
+  describeAccountChangeState,
   createLearningRedactor,
   secretsFromEnv,
   FEATURE_RECIPE_VERSIONS,
-  type Billing,
 } from '@factory/domain';
 import { GitHubPort, TokenSource } from '@factory/github';
+import { BudgetService } from './budgets.js';
+import { accountChangeState, AccountChangeService, settleAccounts } from './account-change.js';
+import { AccountPauseTimer } from './account-pause.js';
+import { HarnessAccountService } from './harness-accounts.js';
+import { HarnessRuns } from './harness-runs.js';
+import { clockFromEnv } from './clock.js';
 import { createApp, type RuntimeStatus } from './app.js';
 import { InboxService } from './inbox.js';
 import { ArtifactStore } from './artifacts.js';
@@ -79,6 +86,11 @@ function fail(message: string): never {
 const leaseKnobs = parseLeaseKnobs(process.env);
 if (!leaseKnobs.ok) fail(leaseKnobs.error);
 applyLeaseKnobs(leaseKnobs.knobs);
+
+/** The clock of the long waits; a scenario may move it (ADR-0091). */
+const clockChoice = clockFromEnv(process.env);
+if (!clockChoice.ok) fail(clockChoice.error);
+const { clock } = clockChoice;
 
 const home = resolveHome();
 const config = (() => {
@@ -150,17 +162,6 @@ if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 655
   fail(`invalid port: ${String(portEnv)}`);
 }
 
-/**
- * API-key billing is a permission expansion (ADR-0015): the runtime's key
- * reaches every Claude Code Harness Run. Without a key it can't be honoured.
- */
-function claudeCodeBilling(billing: Billing): ClaudeCodeBilling {
-  if (billing === 'subscription') return { kind: 'subscription' };
-  const apiKey = process.env['ANTHROPIC_API_KEY'] ?? '';
-  if (apiKey === '') fail(`harness 'claude-code': ${API_KEY_MISSING}`);
-  return { kind: 'api_key', apiKey };
-}
-
 const database = openDatabase(home.dbPath, { redact });
 // The Factory Level (ADR-0056): created on the first start, `config.json`'s concurrency.global copied in once.
 const factoryLevel = new FactoryLevelService(database.db, () => {
@@ -174,47 +175,124 @@ const learnMarked = () => {
 learnMarked();
 const configChanged = () => {
   learnMarked();
+  budgets.startPeriods();
   notify();
 };
 
-/** The Harness comes from runtime configuration only; there is no other switch. */
-function configuredHarness(): AgentHarness | undefined {
-  const harness = config?.harness;
-  if (harness === undefined) return undefined;
-  if (harness.id === 'claude-code') {
-    return redactingHarness(
-      new ClaudeCodeHarness({
-        command: harness.command,
-        ...(harness.model === undefined ? {} : { model: harness.model }),
-        env: process.env,
-        billing: claudeCodeBilling(harness.billing),
-        ...(harness.prices === undefined ? {} : { prices: harness.prices }),
-      }),
-      redact,
-    );
+/**
+ * The Harness with these settings, or why there can't be one. API-key billing
+ * is a permission expansion (ADR-0015): the runtime's key reaches every Claude
+ * Code Harness Run, so without a key it can't be honoured.
+ */
+function buildHarness(
+  settings: HarnessConfig,
+): { ok: true; harness: AgentHarness } | { ok: false; problem: string } {
+  if (settings.id === 'claude-code') {
+    const apiKey = process.env['ANTHROPIC_API_KEY'] ?? '';
+    if (settings.billing === 'api_key' && apiKey === '') {
+      return { ok: false, problem: `harness 'claude-code': ${API_KEY_MISSING}` };
+    }
+    const harness = new ClaudeCodeHarness({
+      command: settings.command,
+      ...(settings.model === undefined ? {} : { model: settings.model }),
+      env: process.env,
+      billing:
+        settings.billing === 'api_key' ? { kind: 'api_key', apiKey } : { kind: 'subscription' },
+      ...(settings.prices === undefined ? {} : { prices: settings.prices }),
+    });
+    return { ok: true, harness: redactingHarness(harness, redact) };
   }
   try {
     // The Run counts survive a restart, so a restarted runtime goes on with the next response.
-    return redactingHarness(
-      new FakeHarness(loadFakeScript(harness.script), `${harness.script}.runs.json`),
-      redact,
+    const harness = new FakeHarness(
+      loadFakeScript(settings.script),
+      `${settings.script}.runs.json`,
     );
+    return { ok: true, harness: redactingHarness(harness, redact) };
   } catch (err) {
-    if (err instanceof FakeScriptError) fail(`harness 'fake': ${err.message}`);
+    if (err instanceof FakeScriptError) {
+      return { ok: false, problem: `harness 'fake': ${err.message}` };
+    }
     throw err;
   }
 }
-const harness = configuredHarness();
-const detection = await harness?.detect();
-// A configured Harness that can't be driven is a configuration error: no Run would be honest.
-if (harness !== undefined && detection !== undefined) {
-  if (!detection.installed)
-    fail(`harness '${harness.id}' is not installed: ${detection.problems.join('; ')}`);
-  if (detection.problems.length > 0) {
-    fail(
-      `harness '${harness.id}' ${detection.version ?? ''} can't be used: ${detection.problems.join('; ')}`,
-    );
-  }
+
+/** Why a detected Harness can't be driven: no Run would be honest. */
+function detectionProblem(id: string, found: HarnessDetection): string | undefined {
+  if (!found.installed) return `harness '${id}' is not installed: ${found.problems.join('; ')}`;
+  return found.problems.length === 0
+    ? undefined
+    : `harness '${id}' ${found.version ?? ''} can't be used: ${found.problems.join('; ')}`;
+}
+
+async function usableHarness(
+  settings: HarnessConfig,
+): Promise<
+  { ok: true; harness: AgentHarness; detection: HarnessDetection } | { ok: false; problem: string }
+> {
+  const built = buildHarness(settings);
+  if (!built.ok) return built;
+  const { harness } = built;
+  const detection = await harness.detect();
+  const problem = detectionProblem(harness.id, detection);
+  return problem === undefined ? { ok: true, harness, detection } : { ok: false, problem };
+}
+
+/** Set once every part the runtime wakes exists. */
+let notify = (): void => undefined;
+/** Test-only fault injection (ADR-0012); an unknown point is refused, never ignored. */
+const crashEnv = process.env['FACTORY_TEST_CRASH_AT'];
+const crashAt = CRASH_POINTS.find((p) => p === crashEnv);
+if (crashEnv !== undefined && crashAt === undefined) {
+  fail(`unknown FACTORY_TEST_CRASH_AT: ${crashEnv}`);
+}
+const harnessRuns = new HarnessRuns({
+  db: database.db,
+  crashAt,
+  clock,
+  onCommit: () => {
+    notify();
+  },
+  log,
+});
+const accounts = new HarnessAccountService(database.db, clock, () => {
+  notify();
+});
+/**
+ * The Harness comes from runtime configuration only, and from the active Harness
+ * Account: an account change is applied here, before recovery reads what was
+ * left running, and a hand edit is never adopted (ADR-0096).
+ */
+const harnessConfig =
+  config.harness === undefined
+    ? undefined
+    : await settleAccounts({
+        db: database.db,
+        home,
+        accounts,
+        file: config.harness,
+        checkRuns: () => {
+          harnessRuns.check();
+        },
+        problem: async (settings) => {
+          const found = await usableHarness(settings);
+          return found.ok ? undefined : found.problem;
+        },
+        crash: () => {
+          if (crashAt === 'account_change.after_activate') process.kill(process.pid, 'SIGKILL');
+        },
+        log,
+      });
+/** Nothing may start a Harness Run now, so a Harness that can't be used must not stop the runtime. */
+const harnessHeld = describeAccountChangeState(accountChangeState(database.db)) !== undefined;
+const usable = harnessConfig === undefined ? undefined : await usableHarness(harnessConfig);
+if (usable?.ok === false) {
+  if (!harnessHeld) fail(usable.problem);
+  log(`${usable.problem}; no Harness is used until the account change or hand edit is settled`);
+}
+const { harness, detection } =
+  usable?.ok === true ? usable : { harness: undefined, detection: undefined };
+if (harness !== undefined) {
   if (detection.credentials === 'absent') {
     log(`warning: harness '${harness.id}' reports no login; its Runs will fail until there is one`);
   }
@@ -227,7 +305,16 @@ let port = 0;
 const outbox = new Outbox(database.db);
 const artifacts = new ArtifactStore(database.db, home.root, redact);
 const holder = `runtime:${String(process.pid)}`;
-
+const accountPause = new AccountPauseTimer({
+  db: database.db,
+  clock,
+  onChange: () => {
+    notify();
+  },
+});
+const budgets = new BudgetService(database.db, clock, () => {
+  notify();
+});
 /**
  * Crash recovery (ADR-0012), before anything is scheduled and before the API
  * listens: every Task a previous runtime left in progress is re-attached,
@@ -240,19 +327,13 @@ const recovered =
         db: database.db,
         holder,
         spoolRoot: home.spoolDir,
+        harnessRuns,
         onCommit: () => undefined,
         log,
       });
 
 /** A cancel a crash cut short opens its cleanup item now (ADR-0027). */
 openMissingCleanupItems(database.db);
-
-/** Test-only fault injection (ADR-0012); an unknown point is refused, never ignored. */
-const crashEnv = process.env['FACTORY_TEST_CRASH_AT'];
-const crashAt = CRASH_POINTS.find((p) => p === crashEnv);
-if (crashEnv !== undefined && crashAt === undefined) {
-  fail(`unknown FACTORY_TEST_CRASH_AT: ${crashEnv}`);
-}
 
 /** Test-only (ADR-0034): new Jobs freeze this earlier `feature` Recipe version; unknown is refused. */
 const recipeEnv = process.env['FACTORY_TEST_RECIPE_VERSION'];
@@ -265,6 +346,7 @@ const scheduler = new StageScheduler({
   db: database.db,
   holder,
   harness,
+  harnessRuns,
   artifacts,
   spoolRoot: home.spoolDir,
   onCommit: () => {
@@ -275,6 +357,7 @@ const scheduler = new StageScheduler({
 // A rate limit pauses every GitHub call until the reset (ADR-0045).
 const githubPause = new GitHubPauseGate({
   db: database.db,
+  clock,
   onChange: () => {
     notify();
     poller.wake();
@@ -300,6 +383,7 @@ const cleanup = new CleanupWorker(
 const tasks = new TaskScheduler({
   db: database.db,
   harness,
+  harnessRuns,
   harnessVersion: detection?.version ?? null,
   globalConcurrency: () => factoryLevel.globalConcurrency(),
   artifacts,
@@ -365,7 +449,10 @@ const merger = new Merger({
   },
   log,
 });
-const notify = () => {
+notify = () => {
+  accountPause.schedule();
+  harnessRuns.enforceBudgets();
+  budgets.closeFinished();
   outbox.notify();
   scheduler.wake();
   tasks.wake();
@@ -388,8 +475,8 @@ const doctor = () =>
   runDoctor(
     process.env,
     { token: githubToken, apiBaseUrl: github.apiBaseUrl },
-    config.harness?.id === 'claude-code' ? config.harness.command : 'claude',
-    config.harness?.id === 'claude-code' ? config.harness.billing : undefined,
+    harnessConfig?.id === 'claude-code' ? harnessConfig.command : 'claude',
+    harnessConfig?.id === 'claude-code' ? harnessConfig.billing : undefined,
     staleConfigKeys(home, factoryLevel.show()),
     repositories.undetectedProfiles(),
   );
@@ -401,6 +488,15 @@ const onboarding = new OnboardingService(
   notify,
 );
 onboarding.ensure();
+const accountChanges = new AccountChangeService({
+  db: database.db,
+  home,
+  accounts,
+  budgets,
+  onCommit: () => {
+    notify();
+  },
+});
 const app = createApp({
   token,
   status: () => ({
@@ -415,19 +511,24 @@ const app = createApp({
     workspaceRoot: config.workspaceRoot,
     database: { journalMode: database.journalMode, migrations: database.appliedMigrations },
     harness:
-      harness === undefined || detection === undefined
+      harness === undefined
         ? null
         : {
             id: harness.id,
             version: detection.version,
             installed: detection.installed,
             credentials: detection.credentials,
-            billing: config.harness?.id === 'claude-code' ? config.harness.billing : null,
+            billing: harnessConfig?.id === 'claude-code' ? harnessConfig.billing : null,
           },
+    account: accounts.activePause(),
+    accountChange: accountChanges.state(),
     github: { pause: githubPause.state() },
     onboarding: onboarding.show(),
   }),
   github: () => ({ pause: githubPause.state() }),
+  accounts,
+  accountChanges,
+  budgets,
   doctor,
   factoryLevel,
   onboarding,
@@ -451,13 +552,14 @@ const app = createApp({
     database.db,
     artifacts,
     notify,
-    config.harness?.id === 'claude-code' ? config.harness.billing : null,
+    harnessConfig?.id === 'claude-code' ? harnessConfig.billing : null,
     // A Blocker Approval's "cancel the Job" is the cancel operation itself (ADR-0026).
     (jobId, input) => jobs.cancel(jobId, input),
     githubPort,
     // A contract step's follow-up Job (#110): created with the decision, by its decider.
     (tx, input, opts) => jobs.createIn(tx, input, opts),
     scan,
+    clock,
   ),
   artifacts,
   logs: (jobId) => jobLogs(database.db, artifacts, jobId),
@@ -487,6 +589,8 @@ const server = serve({ fetch: app.fetch, hostname: RUNTIME_HOST, port: requested
   tasks.start();
   cleanup.start();
   githubPause.start();
+  accountPause.schedule();
+  budgets.startPeriods();
   poller.start();
   intake.start();
   merger.start();
@@ -518,6 +622,8 @@ function shutdown(reason: string): void {
   // Ends every SSE stream; events written from here on are released at the next start.
   outbox.close();
   githubPause.close();
+  accountPause.close();
+  budgets.close();
   // A Harness Run in flight is cancelled; its Stage Run is resumed at the next start.
   // So is a developer Harness Run or verification command; its Attempt is recovered at the next start.
   const stopped = Promise.all([

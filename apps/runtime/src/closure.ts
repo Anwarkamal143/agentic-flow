@@ -19,7 +19,9 @@ const ACTOR = 'system:scheduler';
 
 /** Where the test-only fault injection (`FACTORY_TEST_CRASH_AT`) can kill the runtime. */
 export const CRASH_POINTS = [
+  'account_change.after_activate',
   'attempt.after_inspect',
+  'budget.after_stop_requested',
   'closure.after_report',
   'rebuild.after_worktree',
   'rebuild.after_merge',
@@ -35,7 +37,10 @@ export interface ClosureDeps {
   onCommit: () => void;
   /**
    * Test-only fault injection: the runtime kills itself (SIGKILL) at this
-   * point. Unset in normal use. `closure.after_report`: once the Delivery
+   * point. Unset in normal use. `account_change.after_activate`: the account
+   * changed, but `config.json` isn't written yet (ADR-0096). `budget.after_stop_requested`: a Budget's
+   * hard limit asked to stop a Harness Run, which still runs (ADR-0095).
+   * `closure.after_report`: once the Delivery
    * Report is recorded. `rebuild.after_worktree` and `rebuild.after_merge`:
    * git has the rebuilt Task's or Integration Branch's new Worktree, but its
    * Attempt is not recorded yet (ADR-0089). `secret_scan.after_published`: a

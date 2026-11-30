@@ -66,6 +66,8 @@ export async function inboxDecide(
     comment: string | undefined;
     /** A Blocker Approval's grant size (+1 to +5; the runtime's default is +1). */
     grant?: number | undefined;
+    /** A `budget` item's `authorize`: how much more (ADR-0095). */
+    amount?: number | undefined;
     /** `rebuild`: each affected Task's head, as `inbox show` printed it. */
     heads?: RebuildHeads | undefined;
   },
@@ -80,6 +82,7 @@ export async function inboxDecide(
     option,
     ...(opts.comment === undefined ? {} : { comment: opts.comment }),
     ...(opts.grant === undefined ? {} : { grant: opts.grant }),
+    ...(opts.amount === undefined ? {} : { amount: opts.amount }),
     ...(opts.heads === undefined ? {} : { heads: opts.heads }),
   };
   const decided = await refused(() =>
@@ -348,7 +351,7 @@ function writeItem(i: Approval): void {
   ];
   if (i.decision !== null) {
     lines.push(
-      `  decided:    ${i.decision.option}${i.decision.grant === undefined ? '' : ` +${String(i.decision.grant)}`} by ${i.decidedBy ?? '?'} at ${i.decidedAt ?? '?'}` +
+      `  decided:    ${i.decision.option}${i.decision.grant === undefined ? '' : ` +${String(i.decision.grant)}`}${i.decision.amount === undefined ? '' : ` ${String(i.decision.amount)}`} by ${i.decidedBy ?? '?'} at ${i.decidedAt ?? '?'}` +
         (i.decision.comment === null ? '' : `: ${i.decision.comment}`),
       ...(i.decision.followUpJobId === undefined
         ? []

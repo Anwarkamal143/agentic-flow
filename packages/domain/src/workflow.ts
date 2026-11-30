@@ -41,7 +41,8 @@ export const STAGE_RUN_TRANSITIONS: Readonly<Record<StageRunState, readonly Stag
   // `→ superseded` from queued, running or blocked: a requested Replan replaces `execution` once
   // no Attempt is in flight; a new Stage Run of it waits on the new Plan (ADR-0029).
   queued: ['running', 'cancelled', 'superseded'],
-  running: ['succeeded', 'failed', 'blocked', 'waiting_human', 'cancelled', 'superseded'],
+  // `→ queued`: a proposal Stage whose next Harness Run can't start yet waits for it (ADR-0093).
+  running: ['queued', 'succeeded', 'failed', 'blocked', 'waiting_human', 'cancelled', 'superseded'],
   blocked: ['queued', 'cancelled', 'superseded'],
   // `→ succeeded | rejected`: a human decided a Stage that waits only on that decision (plan_approval).
   // `→ superseded`: a human requested changes to the Plan; a new Stage Run of it waits on the new Plan (ADR-0019).

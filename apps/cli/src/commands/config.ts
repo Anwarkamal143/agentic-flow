@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import YAML from 'yaml';
 import {
+  DEFAULT_BUDGET_TIMEZONE,
   factoryConfigKeys,
   factoryGlobalConcurrency,
   FAIRNESS_DEFAULTS,
@@ -42,6 +43,7 @@ export async function configShow(opts: { json: boolean }): Promise<number> {
     'concurrency.perRepository': RECIPE_DEFAULTS.concurrency.perRepository,
     'concurrency.perJob': RECIPE_DEFAULTS.concurrency.perJob,
     'concurrency.perProjectJobs': 'unlimited',
+    'budgets.timezone': DEFAULT_BUDGET_TIMEZONE,
     [SECRET_VARIABLES]: 'none besides *_TOKEN, *_SECRET, *_PASSWORD, *_API_KEY and the like',
     'scheduling.agingStep': FAIRNESS_DEFAULTS.agingStep,
     'scheduling.agingIntervalSeconds': FAIRNESS_DEFAULTS.agingIntervalSeconds,
@@ -60,6 +62,7 @@ export async function configShow(opts: { json: boolean }): Promise<number> {
 /** Keys read at each claim, never frozen into a Job (ADR-0056, ADR-0058). */
 export const READ_AT_CLAIM = new Set([
   'concurrency.global',
+  'budgets.timezone',
   'concurrency.perProjectJobs',
   'scheduling.agingStep',
   'scheduling.agingIntervalSeconds',

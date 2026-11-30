@@ -10,7 +10,9 @@ import type {
   CreateJobInput,
   CreateJobFromIssueInput,
   Job,
+  JobUsage,
   RequestReplanInput,
+  ResumeJobInput,
   JobSummary,
   PullRequestRecord,
   Repository,
@@ -21,8 +23,11 @@ import type {
 import {
   API_KEY_BILLING_NOTE,
   costTagOf,
+  describeHarnessWait,
+  describeRunUsage,
   describeSecretMatch,
   describeSecretScan,
+  describeUsageTotals,
   emptyDeliveryNote,
   SECURITY_TIER_LABELS,
 } from '@factory/domain';
@@ -170,22 +175,34 @@ export async function jobShow(id: string, opts: { json: boolean }): Promise<numb
     return 0;
   }
   const path = `/v1/jobs/${encodeURIComponent(id)}`;
-  const [criteria, tasks, attempts, worktrees, artifacts, reviews, pullRequests, scans, github] =
-    await Promise.all([
-      api.json<AcceptanceCriterion[]>('GET', `${path}/acceptance-criteria`),
-      api.json<Task[]>('GET', `${path}/tasks`),
-      api.json<Attempt[]>('GET', `${path}/attempts`),
-      api.json<Worktree[]>('GET', `${path}/worktrees`),
-      api.json<Artifact[]>('GET', `${path}/artifacts`),
-      api.json<Review[]>('GET', `${path}/reviews`),
-      api.json<PullRequestRecord[]>('GET', `${path}/pull-requests`),
-      api.json<SecretScan[]>('GET', `${path}/secret-scans`),
-      api.json<GitHubState>('GET', '/v1/github'),
-    ]);
+  const [
+    criteria,
+    tasks,
+    attempts,
+    worktrees,
+    artifacts,
+    reviews,
+    pullRequests,
+    scans,
+    usage,
+    github,
+  ] = await Promise.all([
+    api.json<AcceptanceCriterion[]>('GET', `${path}/acceptance-criteria`),
+    api.json<Task[]>('GET', `${path}/tasks`),
+    api.json<Attempt[]>('GET', `${path}/attempts`),
+    api.json<Worktree[]>('GET', `${path}/worktrees`),
+    api.json<Artifact[]>('GET', `${path}/artifacts`),
+    api.json<Review[]>('GET', `${path}/reviews`),
+    api.json<PullRequestRecord[]>('GET', `${path}/pull-requests`),
+    api.json<SecretScan[]>('GET', `${path}/secret-scans`),
+    api.json<JobUsage>('GET', `${path}/usage`),
+    api.json<GitHubState>('GET', '/v1/github'),
+  ]);
   writeJob(job);
   writePlan(criteria, tasks);
   writeAttempts(tasks, attempts, worktrees, reviews);
   writeSecretScans(scans);
+  writeUsage(usage);
   writePullRequests(pullRequests, github);
   // The newest: closure writes another once a held Repository was checked again (ADR-0068).
   const report = artifacts.filter((a) => a.kind === 'report').at(-1);
@@ -233,6 +250,18 @@ export async function jobCancel(id: string, opts: { reason: string | undefined }
       if (!conflict || attempt >= CANCEL_TRIES) throw err;
     }
   }
+}
+
+/** `factory job resume <job>`: lets a Job held by an account change use the new account (ADR-0096). */
+export async function jobResume(id: string): Promise<number> {
+  const api = client();
+  if (api === undefined) return EXIT_NOT_RUNNING;
+  const job = await getJob(api, id);
+  if (job === undefined) return 1;
+  const body: ResumeJobInput = { expectedVersion: job.version };
+  await api.json<Job>('POST', `/v1/jobs/${encodeURIComponent(id)}/resume`, { body });
+  process.stdout.write(`Job ${id} goes on, on the Harness Account active now.\n`);
+  return 0;
 }
 
 /**
@@ -580,6 +609,18 @@ function writeAttempts(
         );
       }
     }
+  }
+  process.stdout.write(lines.join('\n') + '\n');
+}
+
+/** Every Harness Run's usage (ADR-0092); what isn't known is never counted as zero. */
+function writeUsage(usage: JobUsage): void {
+  const lines = [
+    ...usage.waits.map((w) => oneLine(describeHarnessWait(w))),
+    `Usage: ${describeUsageTotals(usage.totals)}`,
+  ];
+  for (const r of usage.runs) {
+    lines.push(`  ${`${r.role} #${String(r.n)}`.padEnd(14)} ${describeRunUsage(r)}`);
   }
   process.stdout.write(lines.join('\n') + '\n');
 }

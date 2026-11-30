@@ -12,6 +12,12 @@ import {
   InspectRepositoryInputSchema,
   CreateProjectInputSchema,
   ProjectConfigSchema,
+  ResumeAccountInputSchema,
+  AccountChangeTargetSchema,
+  ConfirmAccountChangeInputSchema,
+  ResumeJobInputSchema,
+  SetAccountInputSchema,
+  SetBudgetInputSchema,
   SetFactoryConfigInputSchema,
   ImportConfigInputSchema,
   SetProjectConfigInputSchema,
@@ -21,6 +27,8 @@ import {
   SetIntakeLabelInputSchema,
   CreateJobFromIssueInputSchema,
   type CreateJobFromIssueInput,
+  type AccountChangeState,
+  type AccountPause,
   type ApiError,
   type Billing,
   type GitHubState,
@@ -37,6 +45,9 @@ import { Hono, type Context } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
 import type { HarnessCredentials } from '@factory/harness';
+import type { AccountChangeService } from './account-change.js';
+import type { BudgetService } from './budgets.js';
+import type { HarnessAccountService } from './harness-accounts.js';
 import type { ActivityService } from './activity.js';
 import type { ArtifactStore } from './artifacts.js';
 import type { DoctorReport } from './doctor.js';
@@ -71,6 +82,10 @@ export interface RuntimeStatus {
     /** Claude Code's billing (ADR-0015); `null` for a Harness without one. */
     billing: Billing | null;
   } | null;
+  /** The active Harness Account and its pause, if any (ADR-0094); `null` before a Harness is configured. */
+  account: { id: string; name: string; pause: AccountPause | null } | null;
+  /** A pending account change or a hand edit, which stops every Harness Run (ADR-0096). */
+  accountChange: AccountChangeState;
   /** The GitHub-wide state: the rate-limit pause in force, if any (ADR-0045). */
   github: GitHubState;
   /** The onboarding wizard's progress (ADR-0074). */
@@ -99,6 +114,12 @@ export interface AppDeps {
   artifacts: ArtifactStore;
   /** The (redacted) Harness and verification output of a Job's Attempts. */
   logs(jobId: string): JobLogEntry[];
+  /** Account changes: previewed, confirmed or withdrawn (ADR-0096). */
+  accountChanges: AccountChangeService;
+  /** Budgets and where their periods stand (ADR-0095). */
+  budgets: BudgetService;
+  /** The Harness Accounts, and what each Harness Run used (ADR-0092). */
+  accounts: HarnessAccountService;
   /** The Job's secret scans: rules and places, never values (ADR-0088). */
   secretScans(jobId: string): SecretScan[];
   /** The running Attempts and their redacted tails (ADR-0018). */
@@ -142,6 +163,36 @@ export function createApp(deps: AppDeps): Hono {
 
   app.get('/v1/status', (c) => c.json(deps.status()));
   app.get('/v1/github', (c) => c.json(deps.github()));
+
+  app.get('/v1/harness-accounts', (c) => c.json(deps.accounts.list()));
+  app.post('/v1/harness-accounts/:id/set', async (c) => {
+    const input = await parseBody(c, SetAccountInputSchema);
+    return c.json(deps.accounts.set(c.req.param('id'), input, OPERATOR));
+  });
+  app.post('/v1/harness-accounts/:id/resume', async (c) => {
+    const input = await parseBody(c, ResumeAccountInputSchema);
+    return c.json(deps.accounts.resume(c.req.param('id'), input, OPERATOR));
+  });
+  app.get('/v1/harness-accounts/:id/audit', (c) => c.json(deps.accounts.audit(c.req.param('id'))));
+
+  app.get('/v1/account-changes', (c) => c.json(deps.accountChanges.state()));
+  app.get('/v1/account-changes/audit', (c) => c.json(deps.accountChanges.audit()));
+  app.post('/v1/account-changes/preview', async (c) => {
+    const target = await parseBody(c, AccountChangeTargetSchema);
+    return c.json(deps.accountChanges.preview(target));
+  });
+  app.post('/v1/account-changes/confirm', async (c) => {
+    const input = await parseBody(c, ConfirmAccountChangeInputSchema);
+    return c.json(deps.accountChanges.confirm(input, OPERATOR));
+  });
+  app.post('/v1/account-changes/withdraw', (c) => c.json(deps.accountChanges.withdraw(OPERATOR)));
+
+  app.get('/v1/budgets', (c) => c.json(deps.budgets.list()));
+  app.post('/v1/budgets/set', async (c) => {
+    const input = await parseBody(c, SetBudgetInputSchema);
+    return c.json(deps.budgets.set(input, OPERATOR));
+  });
+  app.get('/v1/budgets/:id/audit', (c) => c.json(deps.budgets.audit(c.req.param('id'))));
 
   app.get('/v1/doctor', async (c) => c.json(await deps.doctor()));
 
@@ -240,6 +291,11 @@ export function createApp(deps: AppDeps): Hono {
     deps.jobs.get(id); // 404 for an unknown Job
     return c.json(deps.logs(id));
   });
+  app.get('/v1/jobs/:id/usage', (c) => {
+    const id = c.req.param('id');
+    deps.jobs.get(id); // 404 for an unknown Job
+    return c.json(deps.accounts.jobUsage(id));
+  });
   app.get('/v1/jobs/:id/secret-scans', (c) => {
     const id = c.req.param('id');
     deps.jobs.get(id); // 404 for an unknown Job
@@ -314,6 +370,10 @@ export function createApp(deps: AppDeps): Hono {
   app.post('/v1/jobs/:id/cancel', async (c) => {
     const input = await parseBody(c, CancelJobInputSchema);
     return c.json(await deps.jobs.cancel(c.req.param('id'), input));
+  });
+  app.post('/v1/jobs/:id/resume', async (c) => {
+    const input = await parseBody(c, ResumeJobInputSchema);
+    return c.json(deps.jobs.resume(c.req.param('id'), input, OPERATOR));
   });
   // `requestReplan` (ADR-0029): the Job, with `capApprovalId` when maxReplans held the request.
   app.post('/v1/jobs/:id/replan', async (c) => {
